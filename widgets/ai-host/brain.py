@@ -19,8 +19,8 @@ def parse(raw):
     except ValueError: return None
     if not isinstance(d,dict): return None
     t=clean(d.get('say') or '')
-    if len(t)>70:                       # 太長就停在完整的一句
-        cut=max(t.rfind(c,0,70) for c in '。！？!?')
+    if len(t)>56:                       # 太長就停在完整的一句
+        cut=max(t.rfind(c,0,56) for c in '。！？!?')
         if cut<8: return None
         t=t[:cut+1]
     if BAD.search(t): return None

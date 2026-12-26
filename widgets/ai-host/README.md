@@ -24,7 +24,15 @@ python server.py
 
 - **改個性和詞彙**：編輯 `persona.md`，重開伺服器。
 - **換模型**：設定環境變數 `HOST_MODEL`，預設 `claude-haiku-5-5`。
-- **接直播平台**：把留言用 `POST /comment` 送進來，內容 `{"name":"名字","text":"留言"}`，加上標頭 `X-Live: 1`。YouTube、Twitch 還沒接。
+- **接直播平台**：把留言用 `POST /comment` 送進來，內容 `{"name":"名字","text":"留言"}`，加上標頭 `X-Live: 1`。Twitch 還沒接。
+
+## 接 YouTube 留言
+
+1. 環境變數 `YOUTUBE_API_KEY` 放 YouTube Data API v3 的金鑰，不要寫進檔案。
+2. 在 YouTube 建立直播，瀏覽權限選**不公開**；選「私人」會讀不到。還沒開播的預定直播也能測聊天室。
+3. 按直播頁的「YouTube」貼上網址，或啟動時直接帶：`python server.py <直播網址>`。
+
+只讀留言，不會在 YouTube 上發言。接上之前的舊留言不回；斷線會自動重連。官方免費額度每天 10,000 點、讀一次 5 點，所以熱鬧時約 4 秒讀一次、安靜時約 10 秒，額度不夠時放慢到約 18 秒，讓 8 小時直播用得完。可用 `YOUTUBE_UNITS`、`YOUTUBE_HOURS` 調整。
 
 ## 安全
 
