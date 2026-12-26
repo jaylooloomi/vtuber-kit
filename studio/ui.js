@@ -26,13 +26,14 @@ function showList() {
   const term = $('#search').value.trim().toLowerCase()
   const list = $('#list')
   list.replaceChildren()
-  avatars.forEach(({name,src}, i) => {
+  avatars.forEach(({name,src,style='Q版'}, i) => {
     if (starred && !favorites.has(i)) return
-    if (!(number(i) + ' ' + name.toLowerCase()).includes(term)) return
+    const label = [number(i), name, style].join(' ')
+    if (!label.toLowerCase().includes(term)) return
     const button = document.createElement('button')
     button.dataset.id = i
     button.classList.toggle('active', i === current)
-    button.title = number(i) + ' ' + name
+    button.title = label
     const img = new Image()
     img.loading = 'lazy'
     img.alt = ''

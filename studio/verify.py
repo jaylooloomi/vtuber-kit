@@ -5,17 +5,17 @@ with sync_playwright() as p:
     page=b.new_page()
     errors=[]
     page.on('pageerror',lambda e:errors.append(str(e)))
-    page.goto('http://localhost:8833/?obs=1&avatar=50')
+    page.goto('http://localhost:8833/?obs=1&avatar=80')
     page.wait_for_timeout(500)
     assert page.locator('canvas').evaluate("c=>c.toDataURL().length>20000")
     print(page.evaluate("""async()=>{
       const {avatars}=await import('./avatars.js'),{motions}=await import('./motions.js'),{draw}=await import('./render.js')
-      if(avatars.length!==50||new Set(motions).size!==50)throw Error('count')
+      if(avatars.length!==80||new Set(motions).size!==50)throw Error('count')
       const canvas=document.createElement('canvas')
       canvas.width=640;canvas.height=800
       const ctx=canvas.getContext('2d',{willReadFrequently:true})
       const sheet=document.createElement('canvas')
-      sheet.width=1200;sheet.height=750
+      sheet.width=1200;sheet.height=1200
       const sc=sheet.getContext('2d')
       document.body.replaceChildren(sheet)
       sheet.id='sheet'
