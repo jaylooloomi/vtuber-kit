@@ -1,0 +1,86 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>貪食蛇直播間（本機測試）</title>
+<style>
+*{box-sizing:border-box}body{margin:0;height:100vh;overflow:hidden;font-family:"Microsoft JhengHei",sans-serif;background:#10131f;color:#fff;display:grid;grid-template-columns:1fr 27vw}
+#game{width:100%;height:100vh;border:0;display:block}
+#side{position:relative;overflow:hidden;background:linear-gradient(165deg,#ffe2b8,#ffac52 62%,#30355c 62.3%)}
+#host{position:absolute;left:0;top:3vh;width:100%;height:78vh;transform:scale(1.9);transform-origin:50% 0;border:0;color-scheme:dark;pointer-events:none}
+#cap{position:absolute;left:14px;right:14px;bottom:130px;min-height:104px;display:grid;place-items:center;background:#fffdf7;color:#2b2d4a;border:4px solid #2b2d4a;border-radius:16px;padding:12px 14px;font-size:clamp(16px,1.65vw,28px);font-weight:700;line-height:1.45;text-align:center;visibility:hidden}
+#bub{position:absolute;left:14px;right:14px;top:14px;background:#30355c;border-radius:14px;padding:9px 13px;font-size:clamp(14px,1.25vw,21px);line-height:1.4;visibility:hidden;overflow-wrap:anywhere}#bub b{color:#ffc07a;margin-right:8px}
+#talk{position:absolute;left:14px;right:14px;bottom:70px;display:flex;gap:6px}#talk input{font:16px "Microsoft JhengHei";border:2px solid #2b2d4a;border-radius:10px;padding:9px;min-width:0;background:#fffdf7;color:#2b2d4a}#nm{flex:0 0 27%}#tx{flex:1}#talk button{flex:0 0 58px}
+body.obs #bar,body.obs #talk{display:none}body.obs #cap{bottom:24px}
+#bar{position:absolute;left:14px;right:14px;bottom:16px;display:flex;gap:8px}
+button{font:700 15px "Microsoft JhengHei";border:2px solid #2b2d4a;border-radius:10px;background:#fffdf7;color:#2b2d4a;padding:10px 6px;cursor:pointer;flex:1}
+button[aria-pressed=true]{background:#ff7a1a;color:#2b1600;border-color:#ff7a1a}button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#go{position:fixed;inset:0;margin:auto;width:300px;height:84px;font-size:26px;border:0;border-radius:18px;background:#ff7a1a;color:#2b1600;z-index:5}
+#warn{position:absolute;top:84px;left:14px;right:14px;color:#7a1500;font-weight:700;font-size:14px}
+</style>
+<iframe id="game" title="貪食蛇對戰" src="snake.html" allow="autoplay"></iframe>
+<div id="side"><iframe id="host" title="主持人" src="rig/index.html?obs=1&model=host.psd"></iframe><div id="warn" role="status"></div><div id="cap" aria-live="polite"></div>
+<div id="bub"></div><form id="talk"><input id="nm" aria-label="觀眾名字" maxlength="16" value="阿明"><input id="tx" aria-label="留言" maxlength="100" placeholder="假裝你是觀眾，留個言" autocomplete="off"><button>送出</button></form>
+<div id="bar"><button data-v="xiaoyi" aria-pressed="true">曉伊</button><button data-v="xiaoxiao" aria-pressed="false">曉曉</button><button id="me" aria-pressed="false">我來玩</button></div></div>
+<button id="go" disabled>載入中…</button>
+<script src="commentary.js"></script>
+<script>
+// 主持人 30 fps 就夠順，把顯示卡留給遊戲
+function slowHost(){const w=document.getElementById('host').contentWindow;if(!w||!w.Anime25D)return setTimeout(slowHost,150);const raf=w.requestAnimationFrame.bind(w);w.requestAnimationFrame=cb=>raf(()=>raf(cb))}
+slowHost();
+const $=i=>document.getElementById(i),now=()=>performance.now()/1000,C=new Commentator(),ch=new BroadcastChannel('anime25d-camera');
+let voice='xiaoyi',human=false,G,W,ctx,an,buf,cur=null,last=0,started=false,again=0,level=0,mood='calm',moodAt=0,look=0,blink=3,blinkAt=0;
+const AI={ready:null,busy:false,lastAt:-99,replies:[],pending:[],seen:0,recent:[],log:[]};let gap=3.5;
+const clips=new Map(),stats=window.stats={spoken:[],latency:[],fail:0,matches:0};
+async function clip(t,m='joy',v=voice){const k=v+m+t;if(!clips.has(k)){const p=fetch(`say?v=${v}&m=${m}&t=${encodeURIComponent(t)}`).then(r=>{if(!r.ok)throw Error(r.status);return r.arrayBuffer()}).then(b=>ctx.decodeAudioData(b));p.catch(()=>clips.delete(k));clips.set(k,p);if(clips.size>700)clips.delete(clips.keys().next().value)}return clips.get(k)}
+async function speak(q){const me=cur={p:q.p,src:null},t0=now();try{const b=await clip(q.text,q.mood);if(cur!==me)return;if(now()-q.at>4&&q.p<9&&!q.ai){cur=null;return}
+ const s=ctx.createBufferSource();s.buffer=b;s.connect(an);me.src=s;s.onended=()=>{if(cur===me){cur=null;last=now();gap=2+Math.random()*3.5;$('cap').style.visibility=$('bub').style.visibility='hidden';W.__vol(.45)}};s.start();stats.latency.push(+(now()-q.at).toFixed(2));stats.spoken.push(q.text);AI.recent.push(q.text);if(AI.recent.length>8)AI.recent.shift();if(q.ai)AI.log.push([q.kind,q.c?q.c.name+'：'+q.c.text:'',q.text]);AI.log.length>200&&AI.log.shift();bubble(q.c);if(stats.spoken.length>400){stats.spoken.shift();stats.latency.shift()}
+ mood=q.mood;moodAt=now();$('cap').textContent=q.text;$('cap').style.visibility='visible';$('warn').textContent='';W.__vol(.16)}
+ catch(e){stats.fail++;if(cur===me){cur=null;last=now()}$('warn').textContent='語音暫時連不上，會自動再試';}}
+function bubble(c){const b=$('bub');b.replaceChildren();if(c){const n=document.createElement('b');n.textContent=c.name;b.append(n,c.text)}b.style.visibility=c?'visible':'hidden'}
+function cut(){if(cur&&cur.src){cur.src.onended=null;try{cur.src.stop()}catch{}}cur=null}
+function begin(){const u=G.ui;u.store.players='bot';u.players='bot';u.botDiff=Math.random()<.5?'medium':'hard';u.h.onStart(u.mode,'standard',true,u.botDiff);G.bot0.reset(u.botDiff);stats.matches++;again=0}
+function setup(){W=$('game').contentWindow;const A=W.__APEX__;if(!A||!W.document.querySelector('#hud')){return setTimeout(setup,150)}
+ G=A;const g=A.game;A.bot0=new g.bot.constructor(0,'medium');const up=g.bot.update.bind(g.bot);
+ g.bot.update=(x,dt)=>{up(x,dt);if(!human)A.bot0.update(x,dt)};
+ const ev=g.onEvent;g.onEvent=(t,d)=>{ev(t,d);try{C.event(t,d||{},g,now());if(t==='start')AI.facts=[];if(FACT[t])(AI.facts??=[]).push(FACT[t](d));if(t==='matchEnd'){again=now()+13;AI.ready=null;setTimeout(()=>think('recap'),300)}}catch(e){console.error(e)}};
+ g.pause=()=>{};
+ // 掉幀時補足時間，遊戲速度維持正常
+ const gu=g.update.bind(g);let gl=0;g.update=()=>{const t=now();let d=Math.min(.3,gl?t-gl:.016);gl=t;while(d>1e-4){const h=Math.min(.05,d);gu(h);d-=h}};
+ A.lite=on=>{const w=A.world;w._r??=w.render.bind(w);w.render=on?()=>w.renderer.render(w.scene,A.cameraRig.camera):w._r};
+ A.lite(new URLSearchParams(location.search).get('fx')!=='1');A.ui.showPause=()=>{};const ap=A.ui.applyPlayerMode.bind(A.ui),T=(q,t)=>{const e=W.document.querySelector(q);if(e)e.textContent=t};
+ A.ui.applyPlayerMode=()=>{ap();T('.vs-badge .p1-c',human?'你':'小青');T('#vs-p2-tag','小粉');T('#p1-label',human?'你（小青）':'小青');T('#p2-score-label','小粉');T('.p1-energy .label','小青加速');T('#p2-energy-label','小粉加速');T('#p2-blade-label','⚔ 刀光')};
+ for(let i=0;i<4&&A.cameraRig.mode!=='tactical';i++)A.ui.h.onCameraToggle();
+ $('go').textContent='開始直播測試';$('go').disabled=false}
+$('game').addEventListener('load',setup);if($('game').contentDocument?.readyState==='complete')setup();
+$('go').onclick=async()=>{ctx=new AudioContext();await ctx.resume();an=ctx.createAnalyser();an.fftSize=1024;buf=new Float32Array(1024);an.connect(ctx.destination);$('go').remove();started=true;last=now();begin();warm();fetch('comments?after=0').then(r=>r.json()).then(l=>{AI.seen=l.length?l[l.length-1].id:0}).catch(()=>{}).finally(poll)};
+const post=(p,d)=>fetch(p,{method:'POST',headers:{'X-Live':'1','Content-Type':'application/json'},body:JSON.stringify(d)}).then(r=>r.ok?r.json():{});
+function state(){const g=G.game,[a,b]=g.players;return `小青${a.score}分${a.cells.length}節，小粉${b.score}分${b.cells.length}節，`+(g.status==='playing'?`剩${Math.ceil(g.remaining)}秒`:'這局打完了')+(human?'。小青現在由真人觀眾操控':'')+'。剛發生：'+(AI.facts||[]).slice(-5).join('、')}
+const FACT={bladeSlash:d=>`${nm(d.attackerId)}砍掉${nm(d.victimId)}${d.cutCount}節`,bladeHeadCut:d=>`${nm(d.attackerId)}正面砍倒${nm(d.victimId)}`,crash:d=>nm(d.playerId)+({wall:'撞牆',self:'咬到自己',rival:'撞到對手',hazard:'撞水晶',headOn:'跟對手頭對頭撞上'}[d.cause]||'撞毀'),matchEnd:d=>d.winner==='draw'?'平手':nm(d.winner)+'贏了'},nm=i=>['小青','小粉'][i];
+// AI 在背景想，想好才放進來；想不出來就用內建台詞，節目不會停
+async function think(kind,comments){if(AI.busy)return;AI.busy=true;AI.lastAt=now();const lead=C.leader;
+ try{const r=await post('think',{kind,comments,state:state(),recent:AI.recent});
+  if(comments){if(r.say){const c=comments.find(x=>x.name===r.to)||(comments.length===1?comments[0]:null);await clip(r.say,r.mood);AI.replies.push({kind:'reply',p:5,mood:r.mood,text:r.say,at:now(),until:now()+20,ai:true,c})}
+   else if(!('say' in r)){comments.forEach(c=>{c.tries=(c.tries||0)+1});AI.pending=comments.filter(c=>c.tries<3).concat(AI.pending);C.put('heard','heard',{},now())}}
+  else if(r.say){await clip(r.say,r.mood);AI.ready={kind,p:1,mood:r.mood,text:r.say,at:now(),until:now()+(kind==='recap'?8:9),ai:true,lead}}}
+ catch(e){}finally{AI.busy=false}}
+async function poll(){try{const l=await(await fetch('comments?after='+AI.seen)).json();for(const c of l){AI.seen=Math.max(AI.seen,c.id);AI.pending.push(c)}AI.pending=AI.pending.slice(-12)}catch{}setTimeout(poll,700)}
+$('talk').onsubmit=async e=>{e.preventDefault();const t=$('tx').value.trim();if(!t)return;$('tx').value='';const r=await post('comment',{name:$('nm').value,text:t}).catch(()=>({}));$('tx').placeholder={ok:'收到，她等等會回',spam:'太快或重複了，等一下再送',blocked:'這則被過濾掉了'}[r.result]||'送不出去'};
+if(new URLSearchParams(location.search).get('obs')==='1')document.body.classList.add('obs');
+let warmId=0;async function warm(){const id=++warmId,v=voice,list=Commentator.warm();let i=0;await Promise.all([0,1].map(async()=>{while(i<list.length&&id===warmId){const x=list[i++];try{await clip(x.t,x.m,v)}catch{await new Promise(r=>setTimeout(r,1500))}}}));if(id===warmId)stats.warm=list.length}
+document.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>{voice=b.dataset.v;document.querySelectorAll('[data-v]').forEach(x=>x.setAttribute('aria-pressed',x===b));if(started)warm()});
+$('me').onclick=()=>{human=!human;$('me').setAttribute('aria-pressed',human);if(started){cut();begin()}$('game').focus()};
+setInterval(()=>{const t=now();if(started){const g=G.game;
+ let q=C.take(t,cur);if(q&&!cur&&q.p<=2&&AI.ready&&AI.ready.kind==='chat'&&t<AI.ready.until&&AI.ready.lead===C.leader){q=AI.ready;AI.ready=null}AI.replies=AI.replies.filter(r=>t<r.until);
+ if(q){cut();bubble();speak(q)}
+ else if(!cur&&AI.replies.length&&!(g.status==='playing'&&g.remaining<=11)&&t-last>.35)speak(AI.replies.shift());
+ else if(!cur&&!C.q&&AI.ready&&t-last>(AI.ready.kind==='recap'?.5:gap)){const r=AI.ready;AI.ready=null;if(t<r.until&&(r.kind==='recap'?again>0:g.status==='playing'&&g.remaining>12&&r.lead===C.leader))speak(r)}
+ else if(!cur&&!C.q&&g.status==='playing'&&g.remaining>12&&t-last>gap+1.5)C.idle(g,t);
+ if(!AI.busy&&AI.pending.length&&AI.replies.length<2)think('reply',AI.pending.splice(0,AI.pending.length>3?4:1));
+ else if(!AI.busy&&!AI.ready&&!AI.pending.length&&g.status==='playing'&&g.remaining>16&&t-AI.lastAt>9)think('chat');
+ if(again&&t>again-3.5&&t<again-3.3&&!cur&&!C.q)C.put('again','again',{},t);
+ if(again&&t>again&&(!cur||t>again+8)){cut();begin()}}
+ // 表情與動作
+ let mic=0;if(cur&&cur.src&&an){an.getFloatTimeDomainData(buf);let s=0;for(const x of buf)s+=x*x;const r=Math.min(1,Math.sqrt(s/buf.length)*6);level+=(r-level)*(r>level?.7:.45);mic=level<.06?0:level}else level=0;
+ const e=Math.max(0,1-(t-moodAt)/3.5),wow=mood==='wow'?e:0,oops=mood==='oops'?e:0,joy=mood==='joy'?e:0;
+ const talk=cur?1:0,target=talk&&Math.sin(t*.7)>-.2?0:-.55;look+=(target-look)*.09;
+ if(t>blink){blinkAt=t;blink=t+2+Math.random()*3.5}const bl=t-blinkAt<.13?0:1;
+ ch.postMessage({type:'face',at:Date.now(),cam:{live:true,ax:look*.75+Math.sin(t*.9)*.08+Math.sin(t*3.1)*.05*talk,ay:Math.sin(t*1.3)*.07+mic*.16-oops*.25,az:Math.sin(t*.6)*.12+wow*.22*Math.sin(t*5)+oops*.22,eL:bl*(1-joy*.25),eR:bl*(1-joy*.25),mo:0,ex:look*.9,ey:0,br:wow*.9+joy*.4-oops*.35,mf:joy*.7+.15-oops*.4,mic,micw:Math.sin(t*9)*.3*mic}});
+},40);
+</script></html>

@@ -16,6 +16,10 @@ vtuber-kit/
 └── alerts/     # 訂閱、追隨、抖內通知動畫與音效素材
 ```
 
+## 已完成的元件
+
+- [`widgets/ai-host/`](widgets/ai-host/)：AI 主持人。即時講解貪食蛇、自己想台詞、回觀眾留言。
+
 ## OBS Browser Source 快速接入
 
 1. 在 OBS 來源列表新增 **「瀏覽器（Browser）」**。
