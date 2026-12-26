@@ -24,6 +24,13 @@ with sync_playwright() as p:
         const img=new Image()
         img.src=a.src
         await img.decode()
+        if(img.width<200||img.height<300)throw Error(a.name)
+        ctx.clearRect(0,0,640,800);ctx.drawImage(img,0,0)
+        const pixels=ctx.getImageData(0,0,img.width,img.height).data
+        for(let k=0;k<pixels.length/4;k++){
+          const x=k%img.width,y=Math.floor(k/img.width)
+          if((!x||!y||x===img.width-1||y===img.height-1)&&pixels[4*k+3])throw Error(a.name)
+        }
         draw(ctx,img,a,-1,0,0)
         sc.drawImage(canvas,i%10*120,Math.floor(i/10)*150,120,150)
         const unique=new Set()
@@ -48,6 +55,7 @@ with sync_playwright() as p:
       }
       return total
     }"""))
-    page.locator('#sheet').screenshot(path='/tmp/contact.png')
+    import base64, pathlib
+    pathlib.Path(__file__).with_name('contact.png').write_bytes(base64.b64decode(page.locator('#sheet').evaluate('c=>c.toDataURL().split(",")[1]')))
     assert not errors,errors
     b.close()
