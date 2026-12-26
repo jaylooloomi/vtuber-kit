@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>角色直播間 · 2am VTuber Kit</title>
+<script>if(new URLSearchParams(location.search).get("obs")==="1")document.documentElement.classList.add("clean")</script>
+<link rel="stylesheet" href="./style.css">
+<script type="module" src="./ui.js"></script>
+</head>
+<body>
+<header>
+  <h1><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="13" fill="#6546e9"/><path d="M22 8A12 12 0 1 0 32 23 12 12 0 0 1 22 8" fill="white"/><path d="m29 7 1.6 4.4L35 13l-4.4 1.6L29 19l-1.6-4.4L23 13l4.4-1.6Z" fill="#cbfd85"/></svg>2am <span>角色直播間</span></h1>
+  <button id="help">使用說明</button>
+  <button id="copy">複製 OBS 網址</button>
+</header>
+<main>
+  <section id="library">
+    <h2>角色庫 <small id="total"></small></h2>
+    <div class="line"><input type="search" id="search" placeholder="搜尋名稱或編號" aria-label="搜尋角色"><button id="stars" aria-label="只看收藏" title="只看收藏" aria-pressed="false">☆</button></div>
+    <div id="list"></div>
+    <p id="empty" hidden>沒有符合的角色。請調整搜尋或收藏篩選。</p>
+  </section>
+  <section id="preview">
+    <div id="stage">
+      <canvas width="640" height="800" aria-label="角色預覽"></canvas>
+      <div id="colors"><button data-bg="default" aria-label="柔紫背景"></button><button data-bg="dark" aria-label="深色背景"></button><button data-bg="green" aria-label="綠幕"></button></div>
+      <button id="expand" title="切換純畫面 (T)">純畫面 ↗</button>
+    </div>
+    <div id="caption"><button id="prev" title="上一位 (←)" aria-label="上一位">‹</button><h2 id="name"></h2><button id="fav" aria-label="收藏角色">☆</button><button id="next" title="下一位 (→)" aria-label="下一位">›</button></div>
+    <div class="line"><button id="camera" title="鏡頭追蹤 (C)">開啟鏡頭</button><button id="mic" title="收音嘴型 (M)">開啟麥克風</button></div>
+  </section>
+  <section id="actions">
+    <h2>動作盤 <small id="count"></small></h2>
+    <nav aria-label="動作分頁"></nav>
+    <div id="pad"></div>
+    <button id="stop">停止動作 <kbd>Esc</kbd></button>
+    <p>用 <kbd>[</kbd> <kbd>]</kbd> 換頁，按數字鍵播放動作。</p>
+  </section>
+</main>
+<dialog>
+  <form method="dialog"><button aria-label="關閉">✕</button></form>
+  <h2>準備開台</h2>
+  <p>選一位角色，按 ☆ 加入收藏。這個瀏覽器會記住你的角色與動作分頁。</p>
+  <h3>OBS 透明來源</h3>
+  <p>按「複製 OBS 網址」，在 OBS 新增「瀏覽器」來源，貼入網址，寬設為 640、高設為 800。更換角色後請重新複製網址。右鍵點選來源並開啟「互動」即可使用快捷鍵。</p>
+  <p>同瀏覽器、同網站的透明分頁會接收該角色的動作。OBS 使用獨立瀏覽器，鏡頭、麥克風授權與動作操作皆獨立。若 OBS 無法授權，請在一般瀏覽器開啟追蹤，選綠幕後切到純畫面，再用視窗擷取與色度鍵。</p>
+  <h3>快捷鍵</h3>
+  <p>← → 切換角色　[ ] 動作換頁<br>1–9、0 播放動作　Esc 停止<br>C 鏡頭　M 麥克風　T 切換純畫面</p>
+  <p>在純畫面中雙擊角色或按 T 即可返回。</p>
+</dialog>
+<div role="status" hidden></div>
+</body>
+</html>
