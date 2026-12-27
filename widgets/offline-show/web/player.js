@@ -266,13 +266,22 @@
 
   // 錄影同步標記（只給彩排錄影呼叫）：左上角亮一塊洋紅色方塊 400 毫秒，回傳瀏覽器時鐘（Date.now，毫秒）。
   // 錄影工具在影片裡找到這塊顏色的第一格，就能把瀏覽器時間換成影片時間，不用猜錄影的起點。
+  // 同步標記（錄影驗證用）：至少留在畫面上 400 毫秒、而且至少被畫過 12 個動畫影格才移除。
+  // 只用計時器移除會在主執行緒忙碌時「加上又移掉」，從來沒有被畫出來。
   window.__mark = () => {
     const m = document.createElement('div');
     m.id = 'mk';
     m.style.cssText = 'position:fixed;left:0;top:0;width:120px;height:120px;background:#ff00ff;z-index:99999;pointer-events:none';
     document.body.appendChild(m);
     const t = Date.now();
-    setTimeout(() => m.remove(), 400);
+    const t0 = performance.now();
+    let frames = 0;
+    const done = () => {
+      frames += 1;
+      if (performance.now() - t0 >= 400 && frames >= 12) m.remove();
+      else requestAnimationFrame(done);
+    };
+    requestAnimationFrame(done);
     return t;
   };
 

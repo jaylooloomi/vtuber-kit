@@ -22,7 +22,7 @@
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：字幕第一次出現的格，對上該句語音的聲音起點（不用播放紀錄量結果） |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，記錄整棵子行程樹的非本機連線與子行程數 |
 | `tools/remix_synced.py` | 依量到的偏移重新混聲音（畫面不動），用於無法重錄的場次 |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數（八個檔，共 110 項） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數（九個檔，共 123 項） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 開始
@@ -120,7 +120,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 授權：edge-tts 是非官方介面，曉伊能否用於公開或營利直播尚未確認。這次只用於本機彩排；開播前要由主人決定。
 
 彩排影片的聲音是依播放紀錄後製混入（`tools/rehearse.py` 用 `adelay` 把每句放在實際開始的時間），不是現場側錄。`tools/check_audio.py` 產生驗證數字（音訊串流、volumedetect、silencedetect、音字同步）。
-錄影時間軸以播出頁的同步標記對齊：開演前在畫面左上角閃一個 400 毫秒的洋紅方塊（`window.__mark()`），節目結束時再閃一次。兩個標記在 webm 裡找到第一格，中間的瀏覽器時鐘與錄影時鐘用線性對應（斜率由這兩點量出，不假設同速）。影片開頭裁到第一句語音前 0.3 秒，結尾裁到結束標記後 1 秒，所以本機 mp4 的最後一秒會看到結束的洋紅方塊。找不到標記就報錯，不會退回沒對齊的時間軸。
+錄影改用 CDP screencast：每一格畫面附上擷取時間（`metadata.timestamp`，與頁面 `Date.now()` 同一時鐘，已用探針證實），影片時間直接由這些時間組成（`tools/timeline.py`），不再用兩點線性對應。開演前、每 20 秒與節目結束時，畫面左上角會閃一個 400 毫秒（至少 12 個影格）的洋紅方塊（`window.__mark()`），只用來驗證：影格裡找到的標記數量與時間必須與頁面送出的一致，不一致就報失敗、不產出 mp4。影片開頭裁到第一句語音前 0.3 秒，結尾裁到結束後 1 秒。
 
 ## 音效與特效
 
@@ -175,10 +175,11 @@ python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應�
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
 python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease，8 項
+python tests/test_timeline.py        # 錄影時間軸：非線性時鐘的合成案例（兩點線性對應會錯、擷取時間就對）、影格去重與長度、同步標記驗證（數量、殘差）不過就報錯，13 項
 python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，11 項
 ```
 
-前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。八個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
+前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。九個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
 
 ## 彩排錄影
 
