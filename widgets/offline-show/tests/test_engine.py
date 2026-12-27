@@ -556,8 +556,8 @@ class LeadChangeTests(unittest.TestCase):
     def _harness(self):
         data = json.loads(EXAMPLE.read_text(encoding='utf-8'))
         data['events']['lead_change'] = {'cooldown': 8, 'lines': [
-            {'line': '欸，{a}什麼時候跑到前面的？', 'mood': 'wow'},
-            {'line': '{b}被反超了，我剛剛還在誇你。', 'mood': 'wow'}]}
+            {'line': '【合成】欸，{a}追上來了。', 'mood': 'wow'},
+            {'line': '【合成】{b}被超前了。', 'mood': 'wow'}]}
         h = Harness(script=data)
         h.show.start()
         while h.show.speaking_until > h.clock():   # 等前面的台詞播完，才輪到事件台詞
@@ -568,7 +568,7 @@ class LeadChangeTests(unittest.TestCase):
         h = self._harness()
         r = h.show.game_event('leadChange', {'a': '小粉', 'b': '小青'})
         self.assertEqual(r.get('line'), 'lead_change')
-        self.assertIn('欸，小粉什麼時候跑到前面的？', h.texts())
+        self.assertIn('【合成】欸，小粉追上來了。', h.texts())
 
     def test_lead_change_cooldown_skips_repeat(self):
         h = self._harness()
@@ -584,7 +584,7 @@ class LeadChangeTests(unittest.TestCase):
         h.show.game_event('leadChange', {'a': '小粉', 'b': '小青'})   # 這句還在播
         r = h.show.game_event('leadChange', {'a': '小青', 'b': '小粉'})
         self.assertTrue(r.get('skipped'))
-        self.assertNotIn('欸，小青什麼時候跑到前面的？', h.texts())
+        self.assertNotIn('【合成】欸，小青追上來了。', h.texts())
 
 
 def _stall_to_waiting(h, beat=None, beat_steps=40):
