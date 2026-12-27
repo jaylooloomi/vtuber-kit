@@ -103,14 +103,19 @@ def main(argv):
     names_seen = {}
     seen_ep = {}            # (pid, name, ip, port) → 第一次看到的時間（秒）
     samples = 0
+    cpu_vals = []           # 整機 CPU 使用率（每個取樣一筆，寫入 cpu.jsonl）
+    psutil.cpu_percent(interval=None)   # 第一次呼叫回傳無意義的 0，先丟掉
     try:
-        with (out / 'monitor.jsonl').open('w', encoding='utf-8') as log:
+        with (out / 'monitor.jsonl').open('w', encoding='utf-8') as log, (out / 'cpu.jsonl').open('w', encoding='utf-8') as cpu_log:
             while not stop.is_set() and psutil.pid_exists(root):
                 samples += 1
                 try:
                     conns = psutil.net_connections(kind='inet')
                 except (psutil.AccessDenied, OSError):
                     conns = []
+                cpu = psutil.cpu_percent(interval=None)
+                cpu_vals.append(cpu)
+                cpu_log.write(json.dumps({'t': round(time.time() - t_start, 2), 'cpu': cpu}) + '\n')
                 with lock:
                     desc, table, srv = shared['desc'], shared['table'], shared['server']
                 for c in conns:
@@ -148,6 +153,9 @@ def main(argv):
         'external_endpoints_total': len(ext),
         'external_by_process': sorted({name for name, _ip, _port in ext}),
         'claude_seen': any('claude' in n.lower() for n in names_seen),
+        'cpu_percent_mean': round(sum(cpu_vals) / len(cpu_vals), 1) if cpu_vals else None,
+        'cpu_percent_max': max(cpu_vals) if cpu_vals else None,
+        'cpu_file': 'cpu.jsonl',
         'note': '連線每 %.1f 秒取樣一次（僅限根行程的子樹）；行程表每約 %.0f 秒更新一次，子行程數以此為準。'
                 '比取樣間隔更短的連線會漏掉。' % (a.interval, SNAP_EVERY_S),
     }

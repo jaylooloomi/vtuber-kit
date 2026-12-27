@@ -235,7 +235,7 @@ def make_handler(srv):
                 if not S.VOICE_RE.match(name):
                     return self._send(400, {'error': 'voice'})
                 phase = str(d.get('phase', ''))[:8]
-                if phase not in ('sub', 'start', 'end', 'cut', 'error', 'blocked'):   # sub：字幕顯示的瀏覽器時間
+                if phase not in ('sub', 'paint', 'start', 'end', 'cut', 'error', 'blocked'):   # sub：字幕送出的瀏覽器時間；paint：字幕真的畫到螢幕的那一格
                     return self._send(400, {'error': 'phase'})
                 try:
                     ms = int(d.get('ms') or 0)

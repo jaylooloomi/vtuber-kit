@@ -72,7 +72,8 @@
     let a = voiceCache[name];
     if (a && a.readyState >= 2) { a.currentTime = 0; } else { a = new Audio('/voice/' + name); voiceCache[name] = a; }
     voiceName = name;
-    logVoice(name, 'sub');   // 字幕顯示的時間（與播放開始的時間差就是音字同步的誤差）
+    logVoice(name, 'sub');   // 字幕送出的時間（JS 改 DOM 的時刻）
+    requestAnimationFrame(() => logVoice(name, 'paint'));   // 字幕真的畫到螢幕的那一格（診斷用）
     a.onplay = () => logVoice(name, 'start');
     a.onended = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'end'); drainSubs(); };
     a.onerror = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'error'); drainSubs(); };

@@ -50,6 +50,11 @@ def standby():
     log(f'watch 結束碼 {w.returncode}')
     if w.returncode != 0:
         return w.returncode
+    # 錄影用：通知後故意慢一點才接手，讓備援畫面停留（預設 0 秒，不影響既有錄影）
+    hold = float(os.environ.get('OFFLINE_SHOW_STANDBY_HOLD_S', '0') or 0)
+    if hold > 0:
+        log(f'值班延後 {hold:g} 秒才接手（備援畫面停留）')
+        time.sleep(hold)
     ctl('sim-fault', '--clear')
     p = subprocess.run([sys.executable, str(CTL), 'recover', '--by', 'fake-director'],
                        capture_output=True, text=True, encoding='utf-8', timeout=300)
