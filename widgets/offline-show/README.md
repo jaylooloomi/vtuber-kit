@@ -2,8 +2,8 @@
 
 照腳本演出的貓耳主持人。看 3D 貪食蛇對戰，依節目腳本講解，遇到三種模擬突發事件會自己處理；處理不了時喚醒外部導播，導播接手後再交還。
 
-- 只聽 `127.0.0.1`，不連任何外部服務，不需要金鑰、不開直播。
-- 語音目前用靜音加字幕；有本機語音檔的句子才會播（見「語音」）。
+- 只聽 `127.0.0.1`，演出中不連任何外部服務，不需要金鑰、不開直播。
+- 語音：開演前用 edge-tts（曉伊）一次產好，演出時只播本機檔；缺檔就靜音加字幕（見「語音」）。
 - 不改 `widgets/ai-host/` 的行為：遊戲與主持人以引用方式使用（`/shared/...`），沒有複製或修改。
 
 ## 目錄
@@ -38,32 +38,47 @@ python server.py --script examples/synthetic-script.json
 同一時間只有一方有控制權：`program`（程式）或 `director`（導播）。導播接手要先 `take`，拿到帶期限的 lease；之後每個指令都要帶 lease。
 
 ```bash
-python control.py take --by director          # 接手（lease 存到 rehearsal-local/lease.json）
-python control.py goto_cue --cue C2           # 跳到某個 cue
+python control.py take --by director --ttl 60  # 接手；ttl 5～120 秒，預設 60（lease 存到 rehearsal-local/lease.json，只存 ID）
+python control.py goto_cue --cue C2           # 跳到某個 cue；之後 release 沒指定 --to 就從這裡接回
 python control.py say --text "現在換我講"       # 60 字以內
-python control.py scene --scene safe          # main / safe / ending
+python control.py scene --scene safe          # main / safe / fallback / ending
 python control.py reload_game                 # 重開遊戲，等播出頁回執
-python control.py renew                       # 續期（lease 預設 30 秒）
-python control.py release --to C1             # 交還，從指定 cue 接回（不指定就從最後的安全 cue）
+python control.py renew                       # 手動續期（其實每個有效指令都會自動續期）
+python control.py release --to C1             # 交還，從指定 cue 接回（不指定：有 goto_cue 就從它接回，否則從最後的安全 cue）
 python control.py stop                        # 緊急停止：任何時候、不論誰有控制權都有效
 python control.py status | log | handovers
 ```
 
-白名單：`take`、`renew`、`release`、`pause`、`resume`、`goto_cue`、`say`、`scene`、`reload_game`、`restart_show`、`stop`。白名單以外一律拒絕並寫進紀錄。每個指令要帶唯一 `cmd_id`，同一個 ID 只執行一次，回執狀態為 `accepted` / `done` / `failed` / `skipped`，並附原因。
+白名單：`take`、`renew`、`release`、`goto_cue`、`say`、`scene`、`reload_game`、`restart_show`、`stop`。白名單以外一律拒絕並寫進紀錄（`pause`、`resume` 已移除，因為在導播控制時主線本來就不前進，沒有實際作用）。每個指令要帶唯一 `cmd_id`，同一個 ID 只執行一次，回執狀態為 `accepted` / `done` / `failed` / `skipped`，並附原因。
 
+- lease 續期：每個通過檢查的導播指令都會把 lease 重新計算到 `ttl` 秒後，所以導播每步幾秒也不會掉線。
 - 導播 lease 過期未續：程式自動收回，安全畫面維持，並再次嘗試喚醒（同一個 lease 只一次）。
-- 沒有任何人接手：等 `wake_timeout_s`（預設 120 秒）後播 F4 並跳到收尾。
+- 沒有任何人接手：等 `wake_timeout_s`（預設 120 秒）後播 F4（在備援畫面上播），再跳到收尾。
 - 每次交接寫入紀錄：時間、原因、前後擁有者。
+- 控制 CLI 的端到端測試（`tests/test_control_cli.py`）用真的子行程跑完 take → renew → scene → say → reload_game → release，再 take → stop。
 
 ## 突發事件
 
 | 事件 | 偵測 | 處理 | 會不會叫模型 |
 | --- | --- | --- | --- |
-| 觀眾提問 | `POST /api/sim/question`（`--sim`）或之後接真實留言來源 | 先播接話句，再呼叫模型一次（3 秒限時、只傳那一則留言、無工具權限）；逾時或失敗就播備援句。同一 `event_id` 不再呼叫 | 是，最多一次（預算在 `budget`） |
-| 遊戲卡住 | 遊戲 5 秒沒有任何事件 | 播 F1、F2，請播出頁重開遊戲（等 `reload_timeout_s`）；成功就從開場重來，失敗就喚醒導播（只一次）並等 `wake_timeout_s` | 否 |
+| 觀眾提問 | `POST /api/sim/question`（`--sim`）或之後接真實留言來源 | 先播接話句，再問模型一次（3 秒限時、只傳那一則留言、無工具權限）；逾時或失敗就播備援句。同一 `event_id` 不再呼叫 | 是，最多一次（預算在 `budget`）。只有帶 `--model-session` 才會啟動常駐模型程序 |
+| 遊戲卡住 | 遊戲 5 秒沒有任何事件 | 切到備援畫面（主持人與字幕，遊戲藏起來），播 F1、F2，請播出頁重開遊戲（等 `reload_timeout_s`）；成功就從開場重來，失敗就喚醒導播（只一次）並等 `wake_timeout_s`，等候期間仍是備援畫面 | 否 |
 | 道具沒反應 | 道具 `timeout_s` 內沒有回執 | 第一次播 G1 並重試，再失敗播 G2 並本場停用該道具 | 否 |
 
 主線因突發事件而凍結，處理完接回。
+
+### 觀眾提問用的常駐模型程序
+
+- 只有啟動伺服器時帶 `--model-session` 才會啟動 `claude` 常駐程序（stream-json，做法與 ai-host 相同），啟動時**不送任何暖場訊息**。固定腳本（彩排 a）不帶這個旗標，因此不啟動任何模型程序。
+- 每題限時 3 秒；逾時後晚到的回覆會被丟掉，不會配到下一題。
+- 每次回答的實際秒數寫在紀錄的 `model_done`（欄位 `sec`、`limit_s`）。
+- `python tools/probe_model.py --questions N --idle S`：獨立量測（會用掉真模型呼叫，只在量測時手動跑），結果寫到 `rehearsal-local/probe-model.json`。
+
+### 遊戲觸發的 cue（C5）
+
+`cue` 可以設定 `on_game`（目前只支援 `tenSeconds`，即遊戲剩最後十秒）。這種 cue 不靠時間播，而是等遊戲事件；`time` 是最早可以播的時間，`by` 是最晚等到第幾秒（預設 30 秒，之後跳過）。`when: {"tie": true|false}` 依同分與否挑版本；同一時間點的兄弟分支只會播一個。
+
+播出頁在 `tenSeconds` 時會算出同分與否（兩位玩家分數相同），送給伺服器。
 
 ## 喚醒導播
 
@@ -78,9 +93,16 @@ python control.py status | log | handovers
 
 ## 語音
 
-每句台詞可以選填 `voice` 欄位（本機檔名，例如 `a01.mp3`）。檔案放在 `rehearsal-local/voice/`，有檔就播，沒檔就靜音，字幕照常。這個程式不產生任何語音，也不呼叫任何語音服務。
+每句台詞可以選填 `voice` 欄位（本機檔名，例如 `v0123abc….mp3`）。檔案放在 `rehearsal-local/voice/`，有檔就播，沒檔就靜音，字幕照常。播出程式（`server.py`、`show/`、`web/`）不產生語音，也不呼叫任何語音服務；演出中只讀本機檔案。
 
-目前沒有已授權的語音檔，所以彩排全部是靜音加字幕。
+語音分兩步：
+
+1. **開演前產檔（會連網）**：`python tools/make_voice.py <節目 JSON> ...`。這個工具用 edge-tts 的 `zh-CN-XiaoyiNeural`（曉伊），語速、音高沿用 `widgets/ai-host/server.py` 的 calm（+7%、+0Hz）。送出的只有台詞文字。每句最多重試 3 次，仍失敗就停止並印出原因，不會換成其他聲音。放不下的句子才加快語速（+20%、+35%），仍放不下就列出、不改台詞。產生的檔案與 `manifest.json`、`voice-report.json`、`produce-log.json` 都在 `rehearsal-local/voice/`，不進版控。
+2. **演出（不連網）**：`--voice` 讓伺服器載入 `manifest.json`；播出頁只播本機檔，回報每句的開始、結束、被切掉的時間（`voice` 紀錄）。缺檔就靜音加字幕並記錄，不臨時連線補產。
+
+授權：edge-tts 是非官方介面，曉伊能否用於公開或營利直播尚未確認。這次只用於本機彩排；開播前要由主人決定。
+
+彩排影片的聲音是依播放紀錄後製混入（`tools/rehearse.py` 用 `adelay` 把每句放在實際開始的時間），不是現場側錄。`tools/check_audio.py` 產生驗證數字（音訊串流、volumedetect、silencedetect、音字同步）。
 
 ## 音效與特效
 
@@ -89,41 +111,49 @@ python control.py status | log | handovers
 
 ## 接手演練（c）手動步驟
 
-1. 設定喚醒指令（換成你自己的喚醒程式，參數陣列，不經 shell）：
+目標：遊戲卡住，重開也失敗 → 程式喚醒導播 → 導播接手、清除故障、重開、交還 → 節目演到結尾。
+
+1. 設定喚醒指令（換成你自己的喚醒程式，參數陣列，不經 shell）。程式只會把事件 ID 放進環境變數 `OFFLINE_SHOW_EVENT_ID`，不會放觀眾留言：
    `OFFLINE_SHOW_WAKE_CMD='["<喚醒程式>", "<參數>"]'`（PowerShell 用 `$env:OFFLINE_SHOW_WAKE_CMD = '...'`）
-2. 啟動錄影與伺服器（一次一場，固定埠讓 CLI 連得上）：
-   `python tools/rehearse.py --run c --script rehearsal-local/show-v1-b.json --sim --port 8777 --max-s 420`
-   畫面出現「開始演出」後按下，或由錄影工具的流程點擊。
-3. 另開一個終端機，設定 `OFFLINE_SHOW_PORT=8777`，觸發「遊戲卡住 + 重開也失敗」：
-   `python control.py sim-fault --game-freeze --reload-fail`
-   約 5 秒後程式播 F1、請播出頁重開，重開失敗後送出喚醒指令，安全畫面撐著等導播。
-4. 導播接手並處理：
-   `python control.py take --by director`
+2. 啟動錄影與伺服器（一次一場，固定埠讓 CLI 連得上）。`--plan c` 會在第 40 秒注入「遊戲凍結 + 重開失敗」，之後故障由導播自己清除：
+   `python tools/rehearse.py --run c --plan c --script rehearsal-local/show-v1.json --sim --port 8777 --max-s 420`
+   錄影端會自動開始演出（按鈕只在主持人與遊戲都載入後才出現）。
+3. 等程式喚醒導播（畫面是備援畫面：主持人與字幕；F1、F2 播完後重開失敗，之後等導播）。另開一個終端機，設定 `OFFLINE_SHOW_PORT=8777`：
+   `python control.py take --by director --ttl 60`
    `python control.py sim-fault --clear`（模擬故障解除）
    `python control.py reload_game`
-   `python control.py release --to B4`
-5. 整理時間戳與安全畫面中斷次數：
+   `python control.py goto_cue --cue B4`（從 B4 重新開始比賽）
+   `python control.py release`（沒指定 `--to`，從 goto_cue 的 B4 接回）
+4. 不需要續期：每個有效指令都會自動續期；若中途停住超過 `--ttl` 秒，程式會自動收回並再喚醒一次（同一事件只一次）。
+5. 任何時候要緊急停止：`python control.py stop`。
+6. 整理時間戳與順序檢查（順序不對會以非零結束碼結束）：
    `python tools/c_timeline.py rehearsal-local/runs/c/show.jsonl rehearsal-local/runs/c/result.json`
 
-`tools/c_timeline.py` 會列出觸發、喚醒送出、take、第一個指令、release 的時間，以及安全畫面心跳中斷的次數。錄影存在 `rehearsal-local/runs/c/`。
+`tools/c_timeline.py` 列出：觸發、備援畫面、重開失敗、喚醒送出、take、第一個指令、reload 完成、goto、release、比賽重新開始、結尾，並檢查順序。自動化的假導播流程見 `tools/fake_director.py`（只透過本機 `control.py`，紀錄寫到 `OFFLINE_SHOW_DIRECTOR_LOG`）；`python tools/rehearse.py --run c-dry --plan c --sim --wake-cmd '[...,"tools/fake_director.py"]'` 會用它跑一次（輸出在 `rehearsal-local/runs/c-dry/`）。
 
 ## 測試
 
 ```bash
-python tests/test_engine.py    # 流程：假時鐘，28 項
-python tests/test_http.py      # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關
+python tests/test_engine.py          # 流程：假時鐘，39 項
+python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位
+python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop
 ```
 
-測試不會呼叫真模型，也不會連外網。
+前兩項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。三個測試檔可以平行執行。
 
 ## 彩排錄影
 
 ```bash
-python tools/rehearse.py --run a --script rehearsal-local/show-v1.json          # 固定腳本，真實時間
-python tools/rehearse.py --run b --script rehearsal-local/show-v1-b.json --sim  # 三種突發事件
+python tools/make_voice.py rehearsal-local/show-v1.json rehearsal-local/show-v1-b.json   # 開演前產檔（會連網，只送台詞文字）
+python tools/rehearse.py --run a --script rehearsal-local/show-v1.json --plan a              # 固定腳本，不啟動任何模型程序
+python tools/rehearse.py --run b --script rehearsal-local/show-v1-b.json --plan b --sim --model-session   # 三種突發事件，真模型只在這裡
+python tools/rehearse.py --run c-dry --script rehearsal-local/show-v1.json --plan c --sim --wake-cmd '["python","tools/fake_director.py"]'   # 假導播乾跑，不是 (c) 正式演練
+python tools/check_audio.py rehearsal-local/runs/a                                           # 聲音驗證數字 → audio-check.json
 ```
 
-錄影存到 `rehearsal-local/runs/<run>/`，產出 720p mp4，原始 webm 用完即刪。一次只跑一場。
+錄影存到 `rehearsal-local/runs/<run>/`，產出 720p mp4，原始 webm 用完即刪。每場都帶 `--voice`，瀏覽器以 `--mute-audio` 開啟（不出聲）；語音由播出頁回報每句的 `sub`（字幕顯示）、`start`（實際開始播放）、`end`／`cut`（播完或被切掉）時間，錄完後由 `tools/rehearse.py` 依 `start` 時間用 `adelay` 把語音混進 mp4（AAC），並寫出 `voice-timeline.json`。**聲音是依播放紀錄後製混入，不是現場側錄。**影片從按下「開始演出」前 0.3 秒起算，主持人載入的等待畫面已剪掉（`result.json` 的 `trim_start_s`）。一次只跑一場。錄影用有頭模式（視窗放在螢幕外），需要桌面工作階段。
+
+伺服器行程層級的計數（`/api/counters`）：`ext_connect` 對外 socket 連線、`ext_dns` DNS 查詢、`child_procs` 啟動的子行程（只計數，不記位址與參數）。(a) 三者都必須是 0。(b) 的常駐模型程序由伺服器啟動，會計入 `child_procs`（1 個）；它自己的網路連線發生在子行程裡，不在伺服器行程的稽核範圍內，所以 `ext_connect` 仍應為 0，這點要照實寫，不能當成「模型程序沒有連外」的證據。
 
 ## 限制
 
@@ -131,3 +161,8 @@ python tools/rehearse.py --run b --script rehearsal-local/show-v1-b.json --sim  
 - 目前沒有接真實直播留言來源，觀眾提問只能用模擬注入。
 - 遊戲卡住的偵測是「5 秒沒有事件」，不分辨遊戲是否真的凍結；卡住的原因（主執行緒忙碌、真實當機）都會被當成卡住。
 - 播出頁需要有硬體加速的瀏覽器，否則幀率太低，錄影會斷。
+- 語音：曉伊是 edge-tts（非官方介面）；能否用於公開或營利直播尚未確認，開播前要由主人決定。只用於本機彩排。
+- 語音只在開演前產檔。演出中若缺檔就靜音加字幕，不會臨時補產。
+- 字幕排隊：播出頁在上一句語音播放中收到新字幕時會等它播完才顯示，避免切掉語音（反應句如道具失敗、重開完成）。排隊的句子字幕與語音同時出現，但會比伺服器的計時晚，最長以上一句的長度為準。
+- 音字同步的實測：(a) 36 句中 36 句在 0.3 秒內（最大 0.011 秒）；(b) 49 句中 48 句在 0.3 秒內，有一句 0.47 秒（播放開始比字幕晚），原因未查明，可能是瀏覽器首次載入檔案。
+- 冷啟動模型：常駐的 claude 程序在第一次提問時超過 3 秒（實測 3.01 秒逾時，見 `rehearsal-local/probe-model.json`），因此第一則提問會落到備援句；之後的提問約 1 秒內回答。3 秒上限沒有放寬。

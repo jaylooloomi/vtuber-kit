@@ -17,7 +17,19 @@
   const ack = (s, status, reason = '') => post('/api/ack', { seq: s, status, reason });
 
   // ---- 場景 ----
-  function setScene(name) { document.body.dataset.scene = name; }
+  let everStarted = false;
+  function setTitleSub() { $('tsub').textContent = everStarted ? '比賽暫停中，請稍候' : '比賽即將開始'; }
+  function setScene(name) {
+    document.body.dataset.scene = name;
+    // 備援畫面：遊戲藏起來，露出標題底圖與主持人，字幕照常
+    if (name === 'fallback') document.body.classList.remove('game-on');
+    setTitleSub();
+  }
+  // 主持人載入完成（rig 的 state 有模型圖層）才算準備好，開始按鈕才出現
+  function hostReady() {
+    try { const w = $('host').contentWindow; return !!(w && w.Anime25D && w.Anime25D.state().layers > 0); }
+    catch (e) { return false; }
+  }
 
   // ---- 字幕（嘴型依字幕時間動） ----
   function caption(text, m, dur) {
@@ -31,15 +43,27 @@
   }
 
   // ---- 語音：有本機檔就播，沒有就靜音（只看字幕） ----
-  let voiceEl = null;
+  let voiceEl = null, voiceName = null;
+  // 語音的實際開始、結束、被切掉，用瀏覽器時鐘回報給伺服器（紀錄裡的 client_ms）
+  const logVoice = (name, phase) => post('/api/voice', { name, phase, ms: Date.now() });
   function playVoice(name) {
-    if (voiceEl) { voiceEl.pause(); voiceEl = null; }
+    if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
     if (!name) return;
     const a = new Audio('/voice/' + name);
-    a.onerror = () => { /* 沒有檔就靜音 */ };
-    a.play().catch(() => {});
+    voiceName = name;
+    logVoice(name, 'sub');   // 字幕顯示的時間（與播放開始的時間差就是音字同步的誤差）
+    a.onplay = () => logVoice(name, 'start');
+    a.onended = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'end'); drainSubs(); };
+    a.onerror = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'error'); drainSubs(); };
+    a.play().catch(() => { if (voiceEl === a) voiceEl = null; logVoice(name, 'blocked'); drainSubs(); });
     voiceEl = a;
   }
+
+  // 字幕排隊：上一句的語音還在播時，新字幕等它播完才顯示並開始播放（不切掉語音、不重疊）
+  let subQueue = [];
+  function showSub(d) { caption(d.text, d.mood, d.duration); playVoice(d.voice); }
+  function drainSubs() { while (subQueue.length && !voiceEl) showSub(subQueue.shift()); }
+  function queueSub(d) { subQueue.push(d); if (subQueue.length > 3) subQueue.shift(); drainSubs(); }
 
   // ---- 遊戲（沿用 ai-host 的做法：電腦對電腦，小青由 bot0 控制） ----
   function slowHost() {
@@ -88,6 +112,7 @@
     u.h.onStart(u.mode, 'standard', true, u.botDiff);
     G.bot0.reset(u.botDiff);
     matchOn = true;
+    everStarted = true; setTitleSub();
     document.body.classList.add('game-on');   // 比賽開始才露出遊戲畫面，之前是黑底
     post('/api/game', { name: 'start', data: {} });
   }
@@ -100,6 +125,10 @@
 
   function forward(t, d) {
     if (FAULT.game_freeze) return;
+    if (t === 'tenSeconds') {   // 比賽剩最後十秒：同分與否由這裡判斷，送給伺服器決定用哪一句
+      const p = G.game.players;
+      return post('/api/game', { name: 'tenSeconds', data: { tie: (p[0].score || 0) === (p[1].score || 0) } });
+    }
     if (t === 'matchEnd') {
       matchOn = false;
       const p = G.game.players;
@@ -150,8 +179,13 @@
   async function handle(d) {
     switch (d.kind) {
       case 'scene': setScene(d.scene); break;
-      case 'subtitle': caption(d.text, d.mood, d.duration); playVoice(d.voice); break;
-      case 'clear_subtitle': $('cap').classList.remove('on'); talkUntil = 0; break;
+      case 'subtitle': queueSub(d); break;
+      case 'clear_subtitle': {
+        subQueue = [];
+        $('cap').classList.remove('on'); talkUntil = 0;
+        if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
+        break;
+      }
       case 'start_match': begin(); break;
       case 'reload_game': reloadGame(d.seq); break;
       case 'fx': {
@@ -178,7 +212,8 @@
     try {
       const s = await getJSON('/api/state');
       Object.assign(FAULT, s.fault || {});
-      if (s.phase === 'ready') $('start').hidden = false; else $('start').hidden = true;
+      // 只有主持人與遊戲都載入完成，且還沒開演，才露出「開始演出」
+      $('start').hidden = !(s.phase === 'ready' && G && hostReady());
     } catch (e) { /* 忽略 */ }
     setTimeout(pollState, 500);
   }

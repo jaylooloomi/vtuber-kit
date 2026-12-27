@@ -8,7 +8,9 @@ REGISTRY = json.loads((HERE / 'registry.json').read_text(encoding='utf-8'))
 MAX_LINE = 60
 TOP_KEYS = {'show_id', 'version', 'cues', 'events', 'sudden'}
 CUE_KEYS = {'id', 'time', 'scene', 'line', 'mood', 'pose', 'prop', 'sfx', 'duration', 'voice',
-            'fallback', 'when', 'needs', 'start_match', 'safe', 'end'}
+            'fallback', 'when', 'needs', 'start_match', 'safe', 'end', 'on_game', 'by'}
+GAME_TRIGGERS = {'tenSeconds'}   # 遊戲送來的觸發事件；cue 會等這個事件，不靠時間
+DEFAULT_BY_S = 30.0              # on_game 的 cue 最晚等到 time + by，還沒事件就跳過
 LINE_KEYS = {'line', 'mood', 'pose', 'prop', 'sfx', 'duration', 'voice'}
 VOICE_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\.(mp3|ogg|wav)$')
 EVENT_KEYS = {'cooldown', 'lines'}
@@ -19,7 +21,7 @@ SUDDEN = {
     'game_stall': {'stall_s', 'first', 'second', 'after_reload', 'giveup', 'giveup_cue', 'reload_timeout_s', 'wake_timeout_s'},
     'prop_fail': {'timeout_s', 'first', 'second'},
 }
-WHEN_KEYS = {'result', 'close'}
+WHEN_KEYS = {'result', 'close', 'tie'}
 
 
 class ScriptError(ValueError):
@@ -89,11 +91,23 @@ def validate(data):
         if c.get('when') is not None:
             wh = c['when']
             if not isinstance(wh, dict) or set(wh) - WHEN_KEYS:
-                errors.append(f'{w}: when 只能含 result、close')
+                errors.append(f'{w}: when 只能含 result、close、tie')
             elif 'result' in wh and wh['result'] not in ('p1', 'p2', 'draw'):
                 errors.append(f'{w}: when.result 只能是 p1、p2、draw')
+            elif 'tie' in wh and not isinstance(wh['tie'], bool):
+                errors.append(f'{w}: when.tie 只能是 true 或 false')
         if c.get('needs') not in (None, 'match_result'):
             errors.append(f'{w}: needs 只能是 match_result')
+        if c.get('on_game') is not None:
+            if c['on_game'] not in GAME_TRIGGERS:
+                errors.append(f'{w}: on_game 只能是 {sorted(GAME_TRIGGERS)}')
+            if c.get('needs') or c.get('start_match'):
+                errors.append(f'{w}: on_game 不能和 needs、start_match 併用')
+            by = c.get('by', DEFAULT_BY_S)
+            if not isinstance(by, (int, float)) or by <= 0:
+                errors.append(f'{w}: by 須為正數秒')
+        elif 'by' in c:
+            errors.append(f'{w}: by 只能和 on_game 併用')
     for c in cues:
         if isinstance(c, dict) and c.get('fallback') is not None and c['fallback'] not in ids:
             errors.append(f'cue {c.get("id")}: fallback 指向不存在的 cue {c["fallback"]!r}')

@@ -1,11 +1,11 @@
 """本機控制 CLI（只打 127.0.0.1）。
 
 例：
-  python control.py take --by director          # 接手，lease 存到 rehearsal-local/lease.json
-  python control.py reload_game                 # 需要持有 lease
-  python control.py goto_cue --cue C2
+  python control.py take --by director --ttl 60  # 接手；ttl 5～120 秒，預設 60；lease 存到 rehearsal-local/lease.json
+  python control.py reload_game                 # 需要持有 lease；每個有效指令都會自動續期
+  python control.py goto_cue --cue C2           # 之後 release 沒指定 --to 時，從 C2 接回
   python control.py say --text "現在換我講"
-  python control.py release --to C1             # 交還，從 C1 接回
+  python control.py release --to C1             # 交還，從 C1 接回（沒指定就從 goto_cue 的 cue 接回）
   python control.py stop                        # 任何時候、不論誰有控制權都有效
   python control.py status | log | handovers
 模擬（伺服器需 --sim）：
@@ -22,10 +22,11 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LEASE_FILE = HERE / 'rehearsal-local' / 'lease.json'
+LEASE_FILE = Path(os.environ.get('OFFLINE_SHOW_LEASE_FILE') or (HERE / 'rehearsal-local' / 'lease.json'))
 PORT = int(os.environ.get('OFFLINE_SHOW_PORT', '8777'))
 BASE = f'http://127.0.0.1:{PORT}'
-CONTROL_CMDS = ['take', 'renew', 'release', 'pause', 'resume', 'goto_cue', 'say', 'scene', 'reload_game', 'restart_show', 'stop']
+TTL_DEFAULT = 60
+CONTROL_CMDS = ['take', 'renew', 'release', 'goto_cue', 'say', 'scene', 'reload_game', 'restart_show', 'stop']
 
 
 def req(method, path, body=None, timeout=15):
@@ -42,32 +43,39 @@ def req(method, path, body=None, timeout=15):
 
 
 def load_lease():
+    """回傳 lease 的 ID 字串（伺服器比對的就是這個字串）；沒有檔就回 None。"""
     try:
-        return json.loads(LEASE_FILE.read_text(encoding='utf-8'))['lease']
-    except (OSError, ValueError, KeyError):
+        v = json.loads(LEASE_FILE.read_text(encoding='utf-8')).get('lease')
+    except (OSError, ValueError, AttributeError):
         return None
+    return v if isinstance(v, str) and v else None
 
 
-def save_lease(lease):
+def save_lease(lease_id):
     LEASE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if lease is None:
+    if lease_id is None:
         LEASE_FILE.unlink(missing_ok=True)
     else:
-        LEASE_FILE.write_text(json.dumps({'lease': lease}), encoding='utf-8')
+        LEASE_FILE.write_text(json.dumps({'lease': lease_id}), encoding='utf-8')
 
 
 def send(cmd, **fields):
     body = {'cmd': cmd, 'cmd_id': uuid.uuid4().hex, **{k: v for k, v in fields.items() if v is not None}}
-    if cmd != 'take' and cmd != 'stop':
+    if cmd not in ('take', 'stop'):
         body['lease'] = load_lease()
     return req('POST', '/api/control', body)
 
 
 def main(argv=None):
+    try:   # Windows 管線預設可能是 cp950，中文會亂碼；輸出一律 UTF-8
+        sys.stdout.reconfigure(encoding='utf-8')
+    except (AttributeError, ValueError):
+        pass
     ap = argparse.ArgumentParser(description='離線主播控制 CLI')
     sub = ap.add_subparsers(dest='op', required=True)
     t = sub.add_parser('take'); t.add_argument('--by', default='director'); t.add_argument('--reason', default=None)
-    sub.add_parser('renew'); sub.add_parser('stop'); sub.add_parser('reload_game'); sub.add_parser('restart_show'); sub.add_parser('pause'); sub.add_parser('resume')
+    t.add_argument('--ttl', type=float, default=TTL_DEFAULT, help='lease 秒數，5～120，預設 60')
+    sub.add_parser('renew'); sub.add_parser('stop'); sub.add_parser('reload_game'); sub.add_parser('restart_show')
     r = sub.add_parser('release'); r.add_argument('--to', default=None)
     g = sub.add_parser('goto_cue'); g.add_argument('--cue', required=True)
     s = sub.add_parser('say'); s.add_argument('--text', required=True); s.add_argument('--mood', default=None)
@@ -87,12 +95,13 @@ def main(argv=None):
     elif a.op == 'sim-question':
         out = req('POST', '/api/sim/question', {'event_id': a.event, 'text': a.text})
     elif a.op == 'sim-fault':
-        flags = {} if a.clear else {'game_freeze': a.game_freeze, 'reload_fail': a.reload_fail, 'prop_no_receipt': a.prop_no_receipt}
+        flags = {'game_freeze': False, 'reload_fail': False, 'prop_no_receipt': False} if a.clear else \
+            {'game_freeze': a.game_freeze, 'reload_fail': a.reload_fail, 'prop_no_receipt': a.prop_no_receipt}
         out = req('POST', '/api/sim/fault', flags)
     elif a.op == 'take':
-        out = send('take', by=a.by, reason=a.reason)
+        out = send('take', by=a.by, reason=a.reason, ttl=a.ttl)
         if out.get('status') == 'done' and out.get('lease'):
-            save_lease({'id': out['lease'], 'expires_in': out.get('expires_in')})
+            save_lease(out['lease'])
     elif a.op == 'release':
         out = send('release', to=a.to)
         if out.get('status') == 'done':

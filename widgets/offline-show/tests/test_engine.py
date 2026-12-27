@@ -257,6 +257,15 @@ class ControlTests(unittest.TestCase):
         self.assertIn('逾時', h.show.commands['rl']['reason'])
 
 
+def step_until(h, pred, limit=12.0):
+    """每次前進 0.25 秒，直到條件成立（接話句要等播完＋0.6 秒緩衝，固定秒數會太脆弱）。"""
+    t = 0.0
+    while not pred() and t < limit:
+        h.step(0.25)
+        t += 0.25
+    return pred()
+
+
 class SuddenEventTests(unittest.TestCase):
     def test_viewer_question_calls_model_once_and_dedupes(self):
         calls = []
@@ -270,18 +279,16 @@ class SuddenEventTests(unittest.TestCase):
         r = h.show.viewer_question('q1', '主播你是 AI 嗎？')
         self.assertEqual(r['status'], 'accepted')
         time.sleep(0.05)
-        h.step(3)
+        self.assertTrue(step_until(h, lambda: '這是假模型的回答。' in h.texts()))   # 接話句播完後，模型的回答已在 3 秒內回來
         self.assertIn('【合成】接到留言。', h.texts())
-        self.assertIn('這是假模型的回答。', h.texts())
         self.assertEqual(h.show.viewer_question('q1', '主播你是 AI 嗎？')['status'], 'skipped')
         h.step(8)
         r2 = h.show.viewer_question('q2', '第二則')
         self.assertEqual(r2['status'], 'accepted')   # 預算已用完，不呼叫模型，直接備援
         time.sleep(0.05)
-        h.step(8)
+        self.assertTrue(step_until(h, lambda: any(t.startswith('【合成】備援') for t in h.texts())))
         self.assertEqual(len(calls), 1)
         self.assertEqual(h.show.state()['budget']['calls'], 1)
-        self.assertTrue(any(t.startswith('【合成】備援') for t in h.texts()))
 
     def test_question_timeout_uses_fallback_within_three_seconds(self):
         gate = threading.Event()
@@ -293,8 +300,9 @@ class SuddenEventTests(unittest.TestCase):
         h.show.start()
         h.step(4.1)
         h.show.viewer_question('q1', 'hi')
-        h.step(3.2)  # 超過 3 秒限時
-        self.assertTrue(any(t.startswith('【合成】備援') for t in h.texts()), h.texts())
+        # 3 秒限時已過；接話句播完（＋緩衝）後換成備援句
+        self.assertTrue(step_until(h, lambda: any(t.startswith('【合成】備援') for t in h.texts())), h.texts())
+        self.assertNotIn('太晚了', h.texts())    # 晚到的回覆不採用
         gate.set()
 
     def test_question_without_model_uses_fallback(self):
@@ -305,8 +313,7 @@ class SuddenEventTests(unittest.TestCase):
         h.step(4.1)
         h.show.viewer_question('q1', 'hi')
         time.sleep(0.05)
-        h.step(4)
-        self.assertTrue(any(t.startswith('【合成】備援') for t in h.texts()))
+        self.assertTrue(step_until(h, lambda: any(t.startswith('【合成】備援') for t in h.texts())))
 
     def test_stall_reload_ok_restarts_match(self):
         h = Harness()
@@ -340,7 +347,7 @@ class SuddenEventTests(unittest.TestCase):
         h.step(0.2)
         st = h.show.state()
         self.assertEqual(st['phase'], 'waiting_director')
-        self.assertEqual(st['scene'], 'safe')
+        self.assertEqual(st['scene'], 'fallback')   # 等導播時仍是備援畫面（主持人與字幕）
         self.assertEqual(len(h.wakes), 1)
         h.step(20)
         self.assertEqual(len(h.wakes), 1)  # 同一事件只喚醒一次
@@ -364,8 +371,9 @@ class SuddenEventTests(unittest.TestCase):
         h.ack_all('failed', kind='reload_game')
         h.step(6)
         self.assertIn('【合成】今天到此。', h.texts())
-        h.step(2)
-        self.assertEqual(h.show.state()['scene'], 'ending')
+        self.assertEqual(h.show.state()['scene'], 'fallback')   # F4 不被結束畫面蓋住
+        h.step(40)
+        self.assertEqual(h.show.state()['scene'], 'ending')      # 接到結尾 cue 才進結束畫面
 
     def test_stop_during_director_control(self):
         h = Harness(wake_timeout=5)
@@ -426,6 +434,120 @@ class SuddenEventTests(unittest.TestCase):
                 os.environ.pop('OFFLINE_SHOW_WAKE_CMD', None)
             else:
                 os.environ['OFFLINE_SHOW_WAKE_CMD'] = old
+
+
+def script_with_game_cues():
+    """在 S5（20 秒）前放兩個 on_game 分支：同分版與分勝負版，時間都是 18 秒。"""
+    d = json.loads(EXAMPLE.read_text(encoding='utf-8'))
+    i = [c['id'] for c in d['cues']].index('S5')
+    d['cues'][i:i] = [
+        {'id': 'G-tie', 'time': 18, 'on_game': 'tenSeconds', 'when': {'tie': True}, 'line': '【合成】同分。', 'mood': 'wow'},
+        {'id': 'G-win', 'time': 18, 'on_game': 'tenSeconds', 'when': {'tie': False}, 'line': '【合成】分出勝負。', 'mood': 'wow'},
+    ]
+    return d
+
+
+class GameTriggerTests(unittest.TestCase):
+    def test_on_game_cue_waits_for_event_and_picks_non_tie_branch(self):
+        h = Harness(script=script_with_game_cues())
+        h.show.start()
+        h.step(17)
+        self.assertNotIn('【合成】分出勝負。', h.texts())   # 沒有事件就不播
+        h.show.game_event('tenSeconds', {'tie': False})
+        h.step(2)
+        self.assertIn('【合成】分出勝負。', h.texts())
+        self.assertNotIn('【合成】同分。', h.texts())
+        self.assertIsNone(h.show.pending_game)
+
+    def test_on_game_cue_picks_tie_branch_when_tied(self):
+        h = Harness(script=script_with_game_cues())
+        h.show.start()
+        h.step(17)
+        h.show.game_event('tenSeconds', {'tie': True})
+        h.step(2)
+        self.assertIn('【合成】同分。', h.texts())
+        self.assertNotIn('【合成】分出勝負。', h.texts())
+
+    def test_on_game_cue_without_event_is_skipped_and_timeline_goes_on(self):
+        h = Harness(script=script_with_game_cues())
+        h.show.start()
+        h.step(50)   # 18 + by(30) 之後仍沒有事件
+        skipped = [x for x in h.show.log_view() if x['kind'] == 'cue_skipped' and x.get('reason') == '等不到遊戲事件']
+        self.assertTrue(skipped)
+        self.assertEqual(h.show.order[h.show.cursor], 'S5')   # 主線跳過兩個分支後，接到 S5（S5 仍等賽後結果）
+
+    def test_tens_seconds_event_is_only_kept_when_some_cue_needs_it(self):
+        h = Harness()   # 範例腳本沒有 on_game 的 cue
+        h.show.start()
+        r = h.show.game_event('tenSeconds', {'tie': True})
+        self.assertEqual(r.get('ignored'), True)
+        self.assertIsNone(h.show.pending_game)
+
+    def test_game_trigger_validation_rejects_unknown_name(self):
+        d = script_with_game_cues()
+        d['cues'][0]['on_game'] = 'lastTenPlease'
+        self.assertTrue(any('on_game' in e for e in S.validate(d)))
+        d = script_with_game_cues()
+        d['cues'][1]['by'] = 5          # by 只能和 on_game 併用
+        self.assertTrue(any('by' in e for e in S.validate(d)))
+
+
+class ControlFixTests(unittest.TestCase):
+    def test_pause_and_resume_are_not_whitelisted(self):
+        h = Harness()
+        h.show.start()
+        for name in ('pause', 'resume'):
+            r = h.show.command(cmd(name))
+            self.assertEqual(r['status'], 'failed')
+            self.assertIn('白名單', r['reason'])
+
+    def test_take_ttl_range_and_default(self):
+        h = Harness()
+        h.show.start()
+        self.assertEqual(h.show.command(cmd('take', by='d', ttl=200))['status'], 'failed')
+        self.assertEqual(h.show.command(cmd('take', by='d', ttl=4))['status'], 'failed')
+        self.assertEqual(h.show.controller, 'program')
+        t = h.show.command(cmd('take', by='d', ttl=90))
+        self.assertEqual(t['status'], 'done')
+        self.assertEqual(t['expires_in'], 90)
+        self.assertEqual(h.show.lease['ttl'], 90)
+
+    def test_every_valid_director_command_renews_the_lease(self):
+        h = Harness(lease_ttl=60.0)
+        h.show.start()
+        t = h.show.command(cmd('take', by='d', ttl=5))
+        for _ in range(6):                       # 共 24 秒，遠超過 5 秒 ttl
+            h.step(4)
+            r = h.show.command(cmd('say', text='還在', lease=t['lease']))
+            self.assertEqual(r['status'], 'done')
+        self.assertEqual(h.show.state()['controller'], 'director')
+
+    def test_goto_cue_is_where_release_resumes(self):
+        h = Harness()
+        h.show.start()
+        t = h.show.command(cmd('take', by='d'))
+        self.assertEqual(h.show.command(cmd('goto_cue', cue='S5', lease=t['lease']))['status'], 'done')
+        rel = h.show.command(cmd('release', lease=t['lease']))
+        self.assertEqual(rel['status'], 'done')
+        self.assertEqual(h.show.order[h.show.cursor], 'S5')
+        self.assertIsNone(h.show.resume_cue)
+
+    def test_release_without_goto_falls_back_to_last_safe(self):
+        h = Harness()
+        h.show.start()
+        t = h.show.command(cmd('take', by='d'))
+        h.show.command(cmd('release', lease=t['lease']))
+        self.assertEqual(h.show.order[h.show.cursor], h.show.last_safe)
+
+    def test_stall_switches_to_fallback_scene_at_detection(self):
+        h = Harness()
+        h.show.start()
+        h.step(9)
+        h.alive = False
+        h.step(5.5)
+        st = h.show.state()
+        self.assertEqual(st['held'], 'stall')
+        self.assertEqual(st['scene'], 'fallback')
 
 
 if __name__ == '__main__':

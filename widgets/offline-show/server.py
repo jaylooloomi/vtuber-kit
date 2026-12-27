@@ -29,21 +29,67 @@ STATIC = {'/': 'index.html', '/index.html': 'index.html', '/player.js': 'player.
 SHARED_FILES = {'/shared/snake.html': 'snake.html'}
 MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
         '.json': 'application/json; charset=utf-8', '.psd': 'application/octet-stream', '.png': 'image/png',
-        '.svg': 'image/svg+xml'}
+        '.svg': 'image/svg+xml', '.mp3': 'audio/mpeg'}
+
+
+def load_voices():
+    """讀 rehearsal-local/voice/manifest.json：文字 → {file, sec}。沒有檔就回空表（全部靜音加字幕）。"""
+    f = VOICE_DIR / 'manifest.json'
+    if not f.is_file():
+        return {}
+    data = json.loads(f.read_text(encoding='utf-8'))
+    return {k: v for k, v in data.items() if isinstance(v, dict) and S.VOICE_RE.match(str(v.get('file', '')))}
+
+
+LOCAL_HOSTS = {'127.0.0.1', '::1', 'localhost'}
+# 行程層級的稽核計數（只在 main() 裝上；測試程序不裝，所以不影響單元測試）
+AUDIT = {'ext_connect': 0, 'ext_dns': 0, 'child_procs': 0, 'child_names': []}
+
+
+def _audit(event, args):
+    """攔截對外連線、DNS 查詢與子行程啟動。不記錄位址與參數內容，只計數。"""
+    if event == 'socket.connect':
+        addr = args[1] if len(args) > 1 else None
+        if isinstance(addr, tuple) and addr and str(addr[0]) not in LOCAL_HOSTS:
+            AUDIT['ext_connect'] += 1
+    elif event in ('socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyaddr'):
+        host = args[0] if args else None
+        if host is not None and str(host) not in LOCAL_HOSTS:
+            AUDIT['ext_dns'] += 1
+    elif event == 'subprocess.Popen':
+        AUDIT['child_procs'] += 1
+        # 事件參數是 (executable, args, cwd, env)；executable 可能是 None，這時看 args 陣列的第一個
+        cmd = args[1] if len(args) > 1 else None
+        if args and args[0] is not None:
+            exe_arg = args[0]
+        elif isinstance(cmd, (list, tuple)):
+            exe_arg = cmd[0] if cmd else ''
+        else:   # 字串指令：取第一個詞（可能帶引號）
+            s = str(cmd or '').strip()
+            exe_arg = s[1:s.find('"', 1)] if s.startswith('"') and '"' in s[1:] else s.split(' ')[0]
+        exe = Path(str(exe_arg)).name[:40]
+        if len(AUDIT['child_names']) < 20:
+            AUDIT['child_names'].append(exe)
 
 
 class Server:
-    def __init__(self, port, script_path, log_path, sim=False, fake_model=False, lease_ttl=30.0, wake_timeout=None):
+    def __init__(self, port, script_path, log_path, sim=False, fake_model=False, lease_ttl=60.0, wake_timeout=None,
+                 model_session=False, voice=False):
         self.port = port
         self.sim = sim
         self.script = S.load(script_path)
+        self.session = None
         ask = None
         if fake_model:
             ask = lambda text, timeout: '這是假模型的回答。'
-        else:
-            ask = model.ask_claude
+        elif model_session:
+            # 只有明確要求觀眾提問時才啟動常駐程序；固定腳本不啟動
+            self.session = model.Session()
+            ask = self.session.ask
+        voices = load_voices() if voice else {}
+        self.voice_count = len(voices)
         self.show = Show(self.script, clock=time.monotonic, ask=ask, log_path=log_path,
-                         lease_ttl=lease_ttl, wake_timeout=wake_timeout)
+                         lease_ttl=lease_ttl, wake_timeout=wake_timeout, voices=voices)
         self.last_hb = None
         self.hb_gaps = []
         self.nonlocal_peers = 0   # 來源不是 127.0.0.1 的請求數（應為 0）
@@ -129,7 +175,12 @@ def make_handler(srv):
             if p == '/api/safe_gaps':
                 return self._send(200, srv.hb_gaps)
             if p == '/api/counters':
+                # nonlocal_peers：連進來的來源不是本機；ext_connect／ext_dns／child_procs：本行程對外與子行程（行程層級）
                 return self._send(200, {'nonlocal_peers': srv.nonlocal_peers, 'model_calls': srv.show.budget['calls'],
+                                        'model_session': srv.session is not None,
+                                        'model_session_calls': srv.session.calls if srv.session else 0,
+                                        'ext_connect': AUDIT['ext_connect'], 'ext_dns': AUDIT['ext_dns'],
+                                        'child_procs': AUDIT['child_procs'], 'child_names': list(AUDIT['child_names']),
                                         'safe_gaps_over_1_5s': srv.hb_gaps})
             return self._send(404, {'error': 'not found'})
 
@@ -162,6 +213,16 @@ def make_handler(srv):
                 return self._send(200, {'ok': True})
             if p == '/api/start':
                 return self._send(200, {'started': sh.start()})
+            if p == '/api/voice':
+                # 播出頁回報語音的實際開始、結束與被切掉的時間（瀏覽器時鐘，毫秒）
+                name = str(d.get('name', ''))[:80]
+                if not S.VOICE_RE.match(name):
+                    return self._send(400, {'error': 'voice'})
+                phase = str(d.get('phase', ''))[:8]
+                if phase not in ('sub', 'start', 'end', 'cut', 'error', 'blocked'):   # sub：字幕顯示的瀏覽器時間
+                    return self._send(400, {'error': 'phase'})
+                sh._log('voice', name=name, phase=phase, client_ms=int(d.get('ms') or 0))
+                return self._send(200, {'ok': True})
             if srv.sim and p == '/api/sim/question':
                 return self._send(200, sh.viewer_question(str(d.get('event_id', '')), str(d.get('text', ''))[:100]))
             if srv.sim and p == '/api/sim/fault':
@@ -171,9 +232,10 @@ def make_handler(srv):
     return H
 
 
-def build(port, script_path, log_path, sim=False, fake_model=False, wake_timeout=None, lease_ttl=30.0):
+def build(port, script_path, log_path, sim=False, fake_model=False, wake_timeout=None, lease_ttl=60.0,
+          model_session=False, voice=False):
     srv = Server(port, script_path, log_path, sim=sim, fake_model=fake_model,
-                 wake_timeout=wake_timeout, lease_ttl=lease_ttl)
+                 wake_timeout=wake_timeout, lease_ttl=lease_ttl, model_session=model_session, voice=voice)
     httpd = ThreadingHTTPServer(('127.0.0.1', port), make_handler(srv))
     return srv, httpd
 
@@ -185,18 +247,26 @@ def main():
     ap.add_argument('--log', default=str(HERE / 'rehearsal-local' / 'logs' / 'show.jsonl'))
     ap.add_argument('--sim', action='store_true', help='開放模擬注入端點（只給彩排與測試）')
     ap.add_argument('--fake-model', action='store_true', help='用假模型（不呼叫 Claude）')
+    ap.add_argument('--model-session', action='store_true',
+                    help='啟動常駐的真模型程序，供觀眾提問用（不帶這個旗標就不會啟動任何模型程序）')
     ap.add_argument('--wake-timeout', type=float, default=None)
+    ap.add_argument('--voice', action='store_true', help='使用 rehearsal-local/voice/manifest.json 的離線語音（字幕時間跟語音長度）')
     a = ap.parse_args()
+    # 行程層級稽核：只在伺服器行程裝上，計數對外連線、DNS 與子行程
+    sys.addaudithook(_audit)
     Path(a.log).parent.mkdir(parents=True, exist_ok=True)
-    srv, httpd = build(a.port, a.script, a.log, sim=a.sim, fake_model=a.fake_model, wake_timeout=a.wake_timeout)
+    srv, httpd = build(a.port, a.script, a.log, sim=a.sim, fake_model=a.fake_model, wake_timeout=a.wake_timeout,
+                       model_session=a.model_session, voice=a.voice)
     threading.Thread(target=srv.tick_loop, daemon=True).start()
-    print(f'http://127.0.0.1:{a.port}/  sim={a.sim} fake_model={a.fake_model}', flush=True)
+    print(f'http://127.0.0.1:{a.port}/  sim={a.sim} fake_model={a.fake_model} model_session={a.model_session}', flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.stop_flag.set()
+        if srv.session is not None:
+            srv.session.close()
 
 
 if __name__ == '__main__':

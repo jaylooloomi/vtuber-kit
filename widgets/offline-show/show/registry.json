@@ -1,6 +1,6 @@
 {
   "_說明": "登記的資源 ID。腳本只能引用這裡列出的 ID；未知 ID 驗證失敗。file 為 null 代表目前沒有可商用的素材，播放時回執 skipped。",
-  "scenes": ["main", "safe", "ending"],
+  "scenes": ["main", "safe", "fallback", "ending"],
   "moods": ["calm", "joy", "wow", "oops"],
   "poses": ["idle", "wave", "point", "shrug", "hands_together", "cover_mouth", "lean_forward", "sleep"],
   "props": {

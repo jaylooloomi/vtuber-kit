@@ -115,6 +115,29 @@ class HttpTests(unittest.TestCase):
         self.ctl({'cmd': 'scene', 'cmd_id': 'sc1', 'scene': 'safe'}, headers={})  # 沒有 lease，預期 failed
         self.assertEqual(self.req('POST', '/api/heartbeat', {'scene': 'safe'}, {'X-Show-Control': '1'})[0], 200)
 
+    def test_audit_hook_counts_external_and_child_names_without_addresses(self):
+        import server as SRV_MOD
+        before = dict(SRV_MOD.AUDIT)
+        SRV_MOD._audit('socket.connect', (object(), ('203.0.113.9', 443)))   # 外部位址 → 計數
+        SRV_MOD._audit('socket.connect', (object(), ('127.0.0.1', 8777)))    # 本機 → 不計
+        SRV_MOD._audit('socket.getaddrinfo', ('example.invalid', 443))       # 外部 DNS → 計數
+        SRV_MOD._audit('socket.getaddrinfo', ('localhost', 8777))            # 本機 → 不計
+        SRV_MOD._audit('subprocess.Popen', (None, ['C:/Tools/fake_director.exe', 'x'], None, None))  # executable 為 None
+        self.assertEqual(SRV_MOD.AUDIT['ext_connect'], before['ext_connect'] + 1)
+        self.assertEqual(SRV_MOD.AUDIT['ext_dns'], before['ext_dns'] + 1)
+        self.assertEqual(SRV_MOD.AUDIT['child_procs'], before['child_procs'] + 1)
+        self.assertEqual(SRV_MOD.AUDIT['child_names'][-1], 'fake_director.exe')
+        self.assertNotIn('203.0.113.9', json.dumps(SRV_MOD.AUDIT))   # 不記錄位址內容
+
+    def test_counters_report_no_model_session_by_default(self):
+        status, raw = self.req('GET', '/api/counters')
+        self.assertEqual(status, 200)
+        c = json.loads(raw)
+        self.assertFalse(c['model_session'])          # 沒帶 --model-session 就不啟動常駐模型
+        self.assertEqual(c['model_session_calls'], 0)
+        for k in ('ext_connect', 'ext_dns', 'child_procs', 'nonlocal_peers', 'model_calls'):
+            self.assertIn(k, c)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

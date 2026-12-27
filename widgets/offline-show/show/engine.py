@@ -20,12 +20,15 @@ from pathlib import Path
 from . import script as S
 
 REG = S.REGISTRY
-WHITELIST = {'take', 'renew', 'release', 'pause', 'resume', 'goto_cue', 'say', 'scene',
-             'reload_game', 'restart_show', 'stop'}
+WHITELIST = {'take', 'renew', 'release', 'goto_cue', 'say', 'scene', 'reload_game', 'restart_show', 'stop'}
 LEASE_CMDS = WHITELIST - {'take', 'stop'}
 DEFAULT_LINE_S = 4.0
+VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
+VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
 PLACEHOLDER = {'line': '（未設定台詞）', 'mood': 'calm'}   # 腳本漏寫突發事件台詞時才會出現
 EVENT_COOLDOWN_S = 8.0
+TTL_DEFAULT_S = 60.0    # take 沒帶 --ttl 時的 lease 長度
+TTL_MIN_S, TTL_MAX_S = 5.0, 120.0
 
 
 def default_wake(event_id):
@@ -48,7 +51,8 @@ def default_wake(event_id):
 
 class Show:
     def __init__(self, script, clock=time.monotonic, wake=None, ask=None, log_path=None,
-                 lease_ttl=30.0, cmd_timeout=10.0, wake_timeout=None):
+                 lease_ttl=TTL_DEFAULT_S, cmd_timeout=10.0, wake_timeout=None, voices=None):
+        self.voices = voices or {}    # 文字 → {'file', 'sec'}：來自 rehearsal-local/voice/manifest.json
         self.s = script
         self.cues = {c['id']: c for c in script['cues']}
         self.order = [c['id'] for c in script['cues']]
@@ -73,6 +77,8 @@ class Show:
         self.scene = None
         self.match = {'active': False, 'last_event': 0.0, 'result': None}
         self.held = None
+        self.pending_game = None      # 等待中的遊戲觸發事件（例如 tenSeconds），由 on_game 的 cue 取用
+        self.resume_cue = None        # goto_cue 設定的接回點；release 沒指定 --to 時用它
         self.budget = {'calls': 0, 'max': 1}
         self.seen_events = set()
         self.woken = set()
@@ -150,16 +156,22 @@ class Show:
             return True
 
     def _line_of(self, obj):
-        return {'text': obj['line'], 'mood': obj.get('mood', 'calm'), 'pose': obj.get('pose'),
+        text = obj['line']
+        v = self.voices.get(text)
+        if v:   # 有預先產好的語音：字幕時間 = 語音長度 + 小間隔；語音檔名由文字決定
+            return {'text': text, 'mood': obj.get('mood', 'calm'), 'pose': obj.get('pose'),
+                    'duration': round(v['sec'] + VOICE_GAP_S, 2), 'voice': v['file']}
+        return {'text': text, 'mood': obj.get('mood', 'calm'), 'pose': obj.get('pose'),
                 'duration': obj.get('duration') or DEFAULT_LINE_S, 'voice': obj.get('voice')}
 
     def _subtitle(self, obj, now):
         d = self._line_of(obj)
-        self.speaking_until = now + d['duration']
+        self.speaking_until = now + d['duration'] + VOICE_TAIL_S
         self.speaking_mood = d['mood']
         self._send('subtitle', now, text=d['text'], mood=d['mood'], pose=d['pose'], duration=d['duration'],
                    voice=d['voice'])
-        self._log('subtitle', text_len=len(d['text']), mood=d['mood'], pose=d['pose'])
+        self._log('subtitle', text_len=len(d['text']), mood=d['mood'], pose=d['pose'], voice=d['voice'],
+                  duration=d['duration'])
 
     def _scene(self, name, now):
         if self.scene != name:
@@ -213,7 +225,7 @@ class Show:
             self.phase = 'ending'
             self._log('ending', cue=cid)
 
-    def _when_ok(self, when):
+    def _when_ok(self, when, game=None):
         if not when:
             return True
         r = self.match.get('result')
@@ -223,6 +235,9 @@ class Show:
         if 'close' in when:
             if r is None or (r['margin'] <= 25) != bool(when['close']):
                 return False
+        if 'tie' in when:
+            if game is None or bool(game.get('tie')) != when['tie']:
+                return False
         return True
 
     def _emit_due(self, now):
@@ -231,6 +246,12 @@ class Show:
             cue = self.cues[cid]
             if cue['time'] > self.show_time:
                 break
+            if cue.get('on_game'):
+                if not self._emit_on_game(cid, cue, now):
+                    break
+                if self.phase == 'ending':
+                    return
+                continue
             if cue.get('needs') == 'match_result' and self.match.get('result') is None:
                 break  # 等賽後結果，主線先停著
             if not self._when_ok(cue.get('when')):
@@ -244,10 +265,38 @@ class Show:
             if self.phase == 'ending':
                 return
 
+    def _emit_on_game(self, cid, cue, now):
+        """on_game 的 cue 等遊戲事件，不靠時間。回傳 False 代表要繼續等。
+        同一時間點的兄弟 cue（例如同分版）只會播一個，其餘跳過。"""
+        ev = self.pending_game
+        if ev is None or ev['name'] != cue['on_game']:
+            if self.show_time > cue['time'] + cue.get('by', S.DEFAULT_BY_S):
+                self.cursor += 1
+                self._log('cue_skipped', cue=cid, reason='等不到遊戲事件')
+                return True
+            return False
+        if cue.get('line') is not None and now < self.speaking_until:
+            return False
+        if not self._when_ok(cue.get('when'), ev['data']):
+            self.cursor += 1
+            self._log('cue_skipped', cue=cid, reason='條件不符')
+            return True
+        self.pending_game = None
+        self.cursor += 1
+        self._emit_cue(cid, now)
+        while self.cursor < len(self.order):   # 跳過同時間點的其他分支
+            sib = self.cues[self.order[self.cursor]]
+            if sib.get('on_game') != cue['on_game'] or sib['time'] != cue['time']:
+                break
+            self.cursor += 1
+            self._log('cue_skipped', cue=sib['id'], reason='同組已播出另一版')
+        return True
+
     def _jump(self, cid, now):
         self.cursor = self.order.index(cid)
         self.show_time = self.cues[cid]['time']
         self.speaking_until = 0.0
+        self.pending_game = None
 
     # ---------- 時間推進 ----------
     def tick(self):
@@ -292,6 +341,7 @@ class Show:
             self.phase = 'held'
             ack = q.get('ack', PLACEHOLDER)
             self._subtitle(ack, now)
+            held['until'] = max(held['until'], self.speaking_until)   # 接話句要播完才換題
             self._log('question', event_id=event_id, text_len=len(text or ''), status='ack')
             if self.budget['calls'] < self.budget['max'] and self.ask is not None:
                 self.budget['calls'] += 1
@@ -305,14 +355,18 @@ class Show:
     def _ask_async(self, held, text, timeout):
         def run():
             ans = None
+            t0 = time.monotonic()
             try:
                 ans = self.ask(text, timeout)
             except Exception as e:  # 逾時、斷線、壞掉都走備援
                 self._log('model_error', event_id=held['event'], err=type(e).__name__)
+            sec = round(time.monotonic() - t0, 2)
+            self._log('model_done', event_id=held['event'], sec=sec, ok=ans is not None, limit_s=timeout)
             with self.lock:
                 if self.held is held:
                     held['answer'] = ans
                     held['answer_done'] = True
+                    held['answer_at'] = self.clock()     # 3 秒限時以「回來的時間」判斷，不是以接話句播完的時間
         threading.Thread(target=run, daemon=True).start()
 
     def _fallback_line(self, kind, key):
@@ -327,10 +381,12 @@ class Show:
         event_id = f'stall-{self.stall_n}-{self.cue_id}'
         g = self.sud.get('game_stall', {})
         self._log('event', kind='game_stall', event_id=event_id)
-        self.held = {'kind': 'stall', 'event': event_id, 'stage': 'f1', 'until': now + DEFAULT_LINE_S,
+        self.held = {'kind': 'stall', 'event': event_id, 'stage': 'f1', 'until': now,
                      'reload': None, 'ref': None}
         self.phase = 'held'
+        self._scene('fallback', now)   # 遊戲凍住時換成備援畫面：主持人加字幕
         self._subtitle(g.get('first', PLACEHOLDER), now)
+        self.held['until'] = self.speaking_until
 
     def _tick_held(self, now):
         h = self.held
@@ -338,7 +394,8 @@ class Show:
             if h['stage'] == 'ack' and now >= h['until']:
                 h['stage'] = 'answer'
             if h['stage'] == 'answer' and (h['answer_done'] or now >= h['deadline']):
-                ans = h['answer'] if h['answer_done'] else None
+                on_time = h['answer_done'] and h.get('answer_at', float('inf')) <= h['deadline']
+                ans = h['answer'] if on_time else None
                 if ans is None:
                     line = self._fallback_line('viewer_question', 'fallback')
                     self._log('question', event_id=h['event'], status='fallback')
@@ -347,7 +404,7 @@ class Show:
                     self._log('question', event_id=h['event'], status='answered', text_len=len(ans))
                 self._subtitle(line, now)
                 h['stage'] = 'speak'
-                h['until'] = now + DEFAULT_LINE_S
+                h['until'] = self.speaking_until
                 h['answer_done'] = True
             elif h['stage'] == 'speak' and now >= h['until']:
                 self._resume(now)
@@ -363,10 +420,11 @@ class Show:
                     self._log('reload', result='done', event_id=h['event'])
                     self.match['last_event'] = now
                     self._subtitle(self.sud.get('game_stall', {}).get('after_reload', PLACEHOLDER), now)
+                    after_until = self.speaking_until      # 先記下來：_jump 會清掉 speaking_until
                     self._jump(self.order[self.start_cursor], now)
                     self.match = {'active': False, 'last_event': now, 'result': None}
                     h['stage'] = 'after_reload'
-                    h['until'] = now + DEFAULT_LINE_S
+                    h['until'] = after_until
                 else:
                     self._log('reload', result='failed', event_id=h['event'])
                     self._await_director(now, h)
@@ -385,7 +443,7 @@ class Show:
         """程式處理不了：喚醒導播一次，安全畫面撐著，等 take。"""
         self.held = None
         self.phase = 'waiting_director'
-        self._scene('safe', now)
+        self._scene('fallback', now)   # 等導播時仍看得到主持人與字幕（F2 不被蓋掉）
         self._wake_deadline = now + self.wake_timeout
         self._wake(h['event'], now)
 
@@ -405,8 +463,9 @@ class Show:
         self.match = {'active': False, 'last_event': now, 'result': None}
         target = g.get('giveup_cue', self.order[-1])
         self._jump(target, now)
+        self.speaking_until = now + self._line_of(g.get('giveup', PLACEHOLDER))['duration']   # F4 播完才接 E1
         self.scene = None
-        self._scene('ending', now)
+        self._scene('fallback', now)   # F4 用備援畫面播，不能被結束畫面蓋住
 
     def _resume(self, now):
         self.held = None
@@ -490,6 +549,7 @@ class Show:
                     rec.update(status='failed', reason='lease 無效或已過期')
                     self._log('cmd', cmd_id=cmd_id, cmd=cmd, status='failed', reason=rec['reason'])
                     return self._public(rec)
+                self.lease['expires'] = now + self.lease['ttl']   # 有效指令一律續期，導播不用每秒 renew
                 if cmd == 'release':
                     return self._release(rec, payload, now)
                 return self._director_cmd(rec, payload, now)
@@ -498,6 +558,16 @@ class Show:
 
     def _public(self, rec):
         return {k: v for k, v in rec.items() if not k.startswith('_')}
+
+    def _ttl_of(self, v):
+        """take 的 ttl：沒帶用 lease_ttl 預設值；帶了就必須在 5～120 秒之間，否則回 None。"""
+        if v is None:
+            return float(self.lease_ttl)
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            return None
+        return x if TTL_MIN_S <= x <= TTL_MAX_S else None
 
     def _take(self, rec, payload, now):
         if self.phase == 'stopped':
@@ -508,12 +578,17 @@ class Show:
             prev = self.controller
             if self.held:
                 self.held = None
+            ttl = self._ttl_of(payload.get('ttl'))
+            if ttl is None:
+                rec.update(status='failed', reason=f'ttl 須為 {TTL_MIN_S:g}～{TTL_MAX_S:g} 秒')
+                self._log('cmd', cmd_id=rec['cmd_id'], cmd='take', status='failed', reason=rec['reason'])
+                return self._public(rec)
             self.lease = {'id': secrets.token_hex(16), 'holder': str(payload.get('by') or 'director')[:32],
-                          'expires': now + self.lease_ttl}
+                          'expires': now + ttl, 'ttl': ttl}
             self.controller = 'director'
             self.phase = 'director'
             self._handover(prev, 'director', str(payload.get('reason') or '導播接手')[:80], now, by=self.lease['holder'])
-            rec.update(status='done', reason='已接手', lease=self.lease['id'], expires_in=self.lease_ttl)
+            rec.update(status='done', reason='已接手', lease=self.lease['id'], expires_in=ttl, ttl=ttl)
         self._log('cmd', cmd_id=rec['cmd_id'], cmd='take', status=rec['status'], reason=rec['reason'])
         return self._public(rec)
 
@@ -526,7 +601,9 @@ class Show:
         self.controller = 'program'
         self._handover('director', 'program', str(payload.get('reason') or '導播交還')[:80], now)
         self.scene = None
-        self._jump(to or self.last_safe, now)
+        # 接回點：release 指定的 --to；否則是導播最後 goto_cue 的 cue；都沒有就回上一個安全 cue
+        self._jump(to or self.resume_cue or self.last_safe, now)
+        self.resume_cue = None
         self.phase = 'running'
         self.held = None
         self.match = {'active': False, 'last_event': now, 'result': None}
@@ -537,21 +614,15 @@ class Show:
     def _director_cmd(self, rec, payload, now):
         cmd = rec['cmd']
         if cmd == 'renew':
-            self.lease['expires'] = now + self.lease_ttl
-            rec.update(status='done', reason='已續期', expires_in=self.lease_ttl)
-        elif cmd == 'pause':
-            self.phase = 'paused'
-            rec.update(status='done', reason='主線已暫停')
-        elif cmd == 'resume':
-            self.phase = 'director'
-            rec.update(status='done', reason='主線維持導播控制')
+            rec.update(status='done', reason='已續期', expires_in=self.lease['ttl'])
         elif cmd == 'goto_cue':
             cid = payload.get('cue')
             if cid not in self.cues:
                 rec.update(status='failed', reason='cue 不存在')
             else:
                 self._jump(cid, now)
-                rec.update(status='done', reason=f'跳到 {cid}')
+                self.resume_cue = cid   # release 沒指定 --to 時從這裡接回
+                rec.update(status='done', reason=f'跳到 {cid}，release 後從此接回')
         elif cmd == 'say':
             text = str(payload.get('text') or '')
             if not 0 < len(text) <= S.MAX_LINE:
@@ -584,6 +655,7 @@ class Show:
             self.match = {'active': False, 'last_event': now, 'result': None}
             self.held = None
             self._jump(self.order[0], now)
+            self.resume_cue = None
             self.phase = 'director'
             rec.update(status='done', reason='回到開頭（仍由導播控制，release 後從安全 cue 接回）')
         self._log('cmd', cmd_id=rec['cmd_id'], cmd=cmd, status=rec['status'], reason=rec['reason'])
@@ -592,6 +664,8 @@ class Show:
     def _stop(self, now, by):
         self.phase = 'stopped'
         self.held = None
+        self.pending_game = None
+        self.resume_cue = None
         self.waits.clear()
         self.lease = None
         self.controller = 'program'
@@ -625,6 +699,14 @@ class Show:
             if name == 'start':
                 self.match['last_event'] = now
                 return {'ok': True}
+            if name in S.GAME_TRIGGERS:
+                # 觸發事件只記下來，由主線上等著它的 on_game cue 取用（同分與否在 data.tie）
+                if any(self.cues[c].get('on_game') == name for c in self.order[self.cursor:]):
+                    tie = bool(data.get('tie'))
+                    self.pending_game = {'name': name, 'data': {'tie': tie}, 'at': now}
+                    self._log('game_trigger', event=name, tie=tie)
+                    return {'ok': True, 'trigger': True}
+                return {'ok': True, 'ignored': True}
             key = self.GAME_MAP.get(name)
             if not key or key not in self.events:
                 return {'ok': True, 'ignored': True}

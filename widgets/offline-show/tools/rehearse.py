@@ -22,6 +22,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parents[1]
 RUNS = HERE / 'rehearsal-local' / 'runs'
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
+FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
+VOICE_DIR = HERE / 'rehearsal-local' / 'voice'   # 開演前產好的語音（edge-tts 曉伊），演出中只讀本機檔
+END_PHASES = ('end', 'cut', 'error', 'blocked')
 
 
 def free_port():
@@ -38,16 +41,76 @@ def api(port, method, path, body=None):
         return json.loads(resp.read().decode('utf-8'))
 
 
+def mp3_seconds(path):
+    r = subprocess.run([FFPROBE, '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1',
+                        str(path)], capture_output=True, text=True, timeout=60)
+    return float(r.stdout.strip())
+
+
+def voice_timeline(logs, t_page, trim):
+    """依 show.jsonl 的語音紀錄算每句在 mp4 時間軸上的位置。
+    mp4 的 0 秒 = 頁面建立時間 t_page + 裁掉的 trim 秒；瀏覽器時鐘（client_ms）與 time.time() 同一個時鐘。"""
+    rows, failed = [], []
+    for i, x in enumerate(logs):
+        if x.get('kind') != 'voice' or x.get('phase') != 'start':
+            continue
+        name = x['name']
+        end = next((y for y in logs[i + 1:] if y.get('kind') == 'voice' and y.get('name') == name
+                    and y.get('phase') in END_PHASES), None)
+        sub = next((y for y in reversed(logs[:i]) if y.get('kind') == 'voice' and y.get('name') == name
+                    and y.get('phase') == 'sub'), None)
+        start_s = x['client_ms'] / 1000 - t_page - trim
+        if end is None or end['phase'] in ('error', 'blocked'):
+            failed.append({'name': name, 'phase': end['phase'] if end else 'no_end'})
+            continue
+        cut = end['phase'] == 'cut'
+        played = (end['client_ms'] - x['client_ms']) / 1000 if cut else mp3_seconds(VOICE_DIR / name)
+        rows.append({'name': name, 'start_s': round(start_s, 3), 'played_s': round(played, 3), 'cut': cut,
+                     'end_phase': end['phase'],
+                     'sub_s': round(sub['client_ms'] / 1000 - t_page - trim, 3) if sub else None})
+    for r in rows:
+        r['gap_s'] = None if r['sub_s'] is None else round(r['start_s'] - r['sub_s'], 3)
+    rows.sort(key=lambda r: r['start_s'])
+    return rows, failed
+
+
+def mix_voice(silent, out_mp4, rows, work):
+    """把每句語音依播放時間（adelay）混進影片，音訊 AAC；不做音量正規化（normalize=0）。"""
+    inputs, parts, labels = [], [], []
+    for i, r in enumerate(rows):
+        inputs += ['-i', str(VOICE_DIR / r['name'])]
+        ms = max(0, round(r['start_s'] * 1000))
+        cut = f"atrim=0:{r['played_s']:.3f}," if r['cut'] else ''
+        parts.append(f"[{i + 1}:a]{cut}asetpts=PTS-STARTPTS,adelay={ms}|{ms},aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
+        labels.append(f'[a{i}]')
+    parts.append(''.join(labels) + f'amix=inputs={len(rows)}:normalize=0:dropout_transition=0[aout]')
+    fc = work / 'mix-filter.txt'
+    fc.write_text(';\n'.join(parts), encoding='utf-8')
+    cmd = [FFMPEG, '-y', '-loglevel', 'error', '-i', str(silent)] + inputs + [
+        '-filter_complex_script', str(fc), '-map', '0:v', '-map', '[aout]', '-c:v', 'copy',
+        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', str(out_mp4)]
+    subprocess.run(cmd, check=True)
+    fc.unlink(missing_ok=True)
+
+
 def run(a):
+    if not (VOICE_DIR / 'manifest.json').exists():
+        raise SystemExit('缺少 rehearsal-local/voice/manifest.json，請先跑 tools/make_voice.py（開演前產檔）')
     port = a.port or free_port()
     out = RUNS / a.run
     out.mkdir(parents=True, exist_ok=True)
     log = out / 'show.jsonl'
     log.unlink(missing_ok=True)
-    cmd = [sys.executable, str(HERE / 'server.py'), '--port', str(port), '--script', a.script, '--log', str(log)]
+    cmd = [sys.executable, str(HERE / 'server.py'), '--port', str(port), '--script', a.script, '--log', str(log), '--voice']
     if a.sim: cmd.append('--sim')
     if a.fake_model: cmd.append('--fake-model')
-    srv = subprocess.Popen(cmd, cwd=str(HERE), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if a.model_session: cmd.append('--model-session')   # 只有 (b) 才啟動常駐真模型；(a) 不帶
+    env = dict(os.environ, OFFLINE_SHOW_PORT=str(port), OFFLINE_SHOW_LEASE_FILE=str(out / 'lease.json'))
+    if a.wake_cmd:
+        env['OFFLINE_SHOW_WAKE_CMD'] = a.wake_cmd           # (c-dry) 假導播：JSON 陣列，不經 shell
+        env['OFFLINE_SHOW_DIRECTOR_LOG'] = str(out / 'fake-director.log')
+    (out / 'lease.json').unlink(missing_ok=True)
+    srv = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for _ in range(100):
         try:
             api(port, 'GET', '/api/state'); break
@@ -62,7 +125,8 @@ def run(a):
     try:
         with sync_playwright() as p:
             # 有頭模式但視窗放在螢幕外：headless 用軟體 WebGL，幀率只有 5～18，錄影會斷；有頭才用到 GPU（約 60 fps）
-            br = p.chromium.launch(headless=False, args=['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist',
+            # --mute-audio：錄影時不出聲；語音仍照常播放並回報起訖時間，聲音之後依紀錄混進 mp4
+            br = p.chromium.launch(headless=False, args=['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist', '--mute-audio',
                                                          '--window-position=-3000,-3000', '--window-size=1280,760',
                                                          '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
                                                          '--disable-background-timer-throttling',
@@ -86,7 +150,10 @@ def run(a):
                     r.abort()
             ctx.route('**/*', route)
             page = ctx.new_page()
+            t_page = time.time()   # 錄影時間軸大約從這裡開始；之後用它裁掉開始前的等待畫面
             page.on('pageerror', lambda e: errors.append(str(e)[:200]))
+            page.on('crash', lambda _p: errors.append('PAGE CRASHED'))
+            br.on('disconnected', lambda _b: errors.append('BROWSER DISCONNECTED'))
             page.on('console', lambda m: errors.append('console.' + m.type + ': ' + m.text[:200]) if m.type == 'error' else None)
             page.goto(f'http://127.0.0.1:{port}/', wait_until='load')
             # 等遊戲與主持人載入完成
@@ -102,46 +169,57 @@ def run(a):
             page.click('#start')
             t0 = time.time()
             result['t0_wall'] = t0
+            # 正式影片從開始前 0.3 秒起算，等待畫面（主持人載入）剪掉
+            result['trim_start_s'] = round(max(0.0, t0 - t_page - 0.3), 2)
             # (b) 的注入排程（相對於開始按下的秒數）
             plan = []
             # 故障解除不靠固定秒數（字幕間隔會延後台詞），改依伺服器狀態：
             #   道具：G2 已停用該道具（disabled_props）後解除；遊戲：進入 stall 後解除凍結，讓重開能成功。
             clear_when = {}
-            if a.run.startswith('b'):
+            if a.plan == 'b':
                 plan = [
                     (50.0, 'q', 'viewer', 'ask'),
                     (52.0, 'q', 'viewer', 'dup'),
                     (66.0, 'fault', {'prop_no_receipt': True}, 'prop'),
                     (88.0, 'fault', {'game_freeze': True}, 'freeze'),
                 ]
+            elif a.plan == 'c':
+                # (c-dry)：卡住同時重開失敗 → 喚醒假導播 → 假導播清除故障、reload_game、goto、release
+                plan = [(40.0, 'fault', {'game_freeze': True, 'reload_fail': True}, 'c-stall')]
             end_seen = None
-            while time.time() - t0 < a.max_s:
-                el = time.time() - t0
-                while plan and el >= plan[0][0]:
-                    at, kind, arg, tag = plan.pop(0)
-                    if kind == 'q':
-                        eid = 'q-viewer-1' if tag == 'ask' else 'q-viewer-1'
-                        r = api(port, 'POST', '/api/sim/question', {'event_id': eid, 'text': '主播你是 AI 嗎？'})
-                        injections.append({'at': round(el, 2), 'what': 'viewer_question', 'tag': tag, 'result': r.get('status')})
-                    else:
-                        api(port, 'POST', '/api/sim/fault', arg)
-                        injections.append({'at': round(el, 2), 'what': 'fault', 'arg': arg})
-                st = api(port, 'GET', '/api/state')
-                if 'prop' not in clear_when and 'sim_prop' in st['disabled_props']:
-                    api(port, 'POST', '/api/sim/fault', {'prop_no_receipt': False})
-                    clear_when['prop'] = round(el, 2)
-                    injections.append({'at': round(el, 2), 'what': 'fault_clear', 'arg': 'prop_no_receipt'})
-                if st.get('held') == 'stall' and 'freeze' not in clear_when:
-                    api(port, 'POST', '/api/sim/fault', {'game_freeze': False})
-                    clear_when['freeze'] = round(el, 2)
-                    injections.append({'at': round(el, 2), 'what': 'fault_clear', 'arg': 'game_freeze'})
-                if st['phase'] == 'ending' and end_seen is None:
-                    end_seen = time.time()
-                if end_seen and time.time() - end_seen > 4:
-                    break
-                if st['phase'] == 'stopped':
-                    break
-                page.wait_for_timeout(500)
+            try:
+                while time.time() - t0 < a.max_s:
+                    el = time.time() - t0
+                    while plan and el >= plan[0][0]:
+                        at, kind, arg, tag = plan.pop(0)
+                        if kind == 'q':
+                            eid = 'q-viewer-1' if tag == 'ask' else 'q-viewer-1'
+                            r = api(port, 'POST', '/api/sim/question', {'event_id': eid, 'text': '主播你是 AI 嗎？'})
+                            injections.append({'at': round(el, 2), 'what': 'viewer_question', 'tag': tag, 'result': r.get('status')})
+                        else:
+                            api(port, 'POST', '/api/sim/fault', arg)
+                            injections.append({'at': round(el, 2), 'what': 'fault', 'arg': arg})
+                    st = api(port, 'GET', '/api/state')
+                    if a.plan != 'b':
+                        pass   # (c-dry) 故障由假導播清除，錄影端不動
+                    elif 'prop' not in clear_when and 'sim_prop' in st['disabled_props']:
+                        api(port, 'POST', '/api/sim/fault', {'prop_no_receipt': False})
+                        clear_when['prop'] = round(el, 2)
+                        injections.append({'at': round(el, 2), 'what': 'fault_clear', 'arg': 'prop_no_receipt'})
+                    if a.plan == 'b' and st.get('held') == 'stall' and 'freeze' not in clear_when:
+                        api(port, 'POST', '/api/sim/fault', {'game_freeze': False})
+                        clear_when['freeze'] = round(el, 2)
+                        injections.append({'at': round(el, 2), 'what': 'fault_clear', 'arg': 'game_freeze'})
+                    if st['phase'] == 'ending' and end_seen is None:
+                        end_seen = time.time()
+                    if end_seen and time.time() - end_seen > 4:
+                        break
+                    if st['phase'] == 'stopped':
+                        break
+                    page.wait_for_timeout(500)
+            except Exception as e:   # 錄影中斷也要留下結果（page 崩潰、逾時等）
+                result['run_error'] = f'{type(e).__name__}: {str(e)[:200]}'
+                errors.append('RUN ' + result['run_error'])
             result['counters_server'] = api(port, 'GET', '/api/counters')
             try:
                 result['longtasks_top_ms'] = page.evaluate('window.__lt')[:40]
@@ -149,13 +227,18 @@ def run(a):
                 pass
             result['injections'] = injections
             result['ended'] = end_seen is not None
-            page.wait_for_timeout(1000)
-            video = page.video
-            page.close()
-            ctx.close()
-            webm = Path(video.path())
-            br.close()
-            result['webm'] = str(webm)
+            try:
+                page.wait_for_timeout(1000)
+                video = page.video
+                page.close()
+                ctx.close()
+                result['webm'] = str(Path(video.path()))
+            except Exception as e:   # 頁面已崩潰時，影片可能還在；至少保留紀錄
+                result.setdefault('run_error', f'close: {type(e).__name__}: {str(e)[:160]}')
+            try:
+                br.close()
+            except Exception:
+                pass
     finally:
         srv.terminate()
         try:
@@ -178,11 +261,27 @@ def run(a):
     webm = Path(result.get('webm', ''))
     if webm.exists():
         mp4 = out / f'{a.run}.mp4'
-        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-i', str(webm), '-vf', 'scale=1280:720', '-c:v', 'libx264',
-                        '-preset', 'veryfast', '-crf', '32', '-pix_fmt', 'yuv420p', '-an', str(mp4)], check=False)
+        silent = out / f'{a.run}-silent.mp4'
+        trim = result.get('trim_start_s', 0.0)
+        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-i', str(webm), '-ss', str(trim), '-vf', 'scale=1280:720',
+                        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '32', '-pix_fmt', 'yuv420p', '-an', str(silent)],
+                       check=False)
+        result['mp4_trim_start_s'] = trim
+        rows, failed = voice_timeline(logs, t_page, trim)
+        (out / 'voice-timeline.json').write_text(json.dumps({'rows': rows, 'failed': failed}, ensure_ascii=False, indent=1),
+                                                 encoding='utf-8')
+        result['voice_lines_played'] = len(rows)
+        result['voice_lines_failed'] = failed
+        result['voice_note'] = '聲音是依播放紀錄後製混入，不是現場側錄'
+        if silent.exists() and rows:
+            mix_voice(silent, mp4, rows, out)
+            silent.unlink(missing_ok=True)
+        elif silent.exists():
+            silent.replace(mp4)   # 沒有任何語音紀錄：保留無聲影片，並在結果中標明
         if mp4.exists():
             result['mp4'] = str(mp4)
             result['mp4_mb'] = round(mp4.stat().st_size / 1e6, 1)
+        result['t_page_wall'] = t_page
         webm.unlink(missing_ok=True)
         try:
             shutil.rmtree(rec_dir)
@@ -195,10 +294,14 @@ def run(a):
 
 if __name__ == '__main__':
     ns = argparse.ArgumentParser()
-    ns.add_argument('--run', required=True)
+    ns.add_argument('--run', required=True, help='輸出資料夾名稱，例如 a、b、c-dry')
     ns.add_argument('--script', required=True)
+    ns.add_argument('--plan', choices=['a', 'b', 'c'], default='a',
+                    help='a：固定腳本；b：三種事件；c：卡住且重開失敗（c-dry 用假導播）')
     ns.add_argument('--sim', action='store_true')
     ns.add_argument('--fake-model', action='store_true')
+    ns.add_argument('--model-session', action='store_true', help='啟動常駐真模型（只給正式 (b)）')
+    ns.add_argument('--wake-cmd', default='', help='喚醒指令的 JSON 陣列，例如 ["python","tools/fake_director.py"]')
     ns.add_argument('--max-s', type=float, default=420)
     ns.add_argument('--port', type=int, default=0, help='固定埠（手動 (c) 時用，讓控制 CLI 能連上）')
     run(ns.parse_args())
