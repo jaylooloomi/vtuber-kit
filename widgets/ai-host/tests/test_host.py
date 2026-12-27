@@ -1,6 +1,11 @@
-import sys,unittest
+import json,queue,shutil,subprocess,sys,threading,time,unittest,urllib.request
+from functools import partial
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest import mock
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).parents[1]))
+import brain,server
 from brain import parse
 from chat import Chat
 from youtube import YouTube,ApiError,video_id
@@ -39,4 +44,65 @@ class Y(unittest.TestCase):
         for r,word in [('forbidden','不公開'),('liveChatDisabled','關閉')]:
             def f(p,q,r=r): raise ApiError(r)
             y=YouTube(Chat(),f);y.loop('v',threading.Event());self.assertIn(word,y.status()['text'])
+class Fake:
+    """假的 claude 程序：可以讓它壞掉、卡住、恢復。"""
+    def __init__(self):
+        self.turns=0;self.closed=False;self.timeouts=[];Fake.made.append(self)
+    def ask(self,text,timeout):
+        self.turns+=1;self.timeouts.append(timeout)
+        if Fake.gate: Fake.gate.wait(5)
+        if Fake.fail: raise queue.Empty
+        return {'result':Fake.reply}
+    def close(self): self.closed=True
+def until(f):
+    end=time.monotonic()+3
+    while not f():
+        assert time.monotonic()<end,'等太久';time.sleep(.01)
+class B(unittest.TestCase):
+    def setUp(s):
+        Fake.made=[];Fake.fail=False;Fake.gate=None;Fake.reply='{"say":"好喔","mood":"joy"}';s.t=1000.0
+        for p in [mock.patch.object(brain,'Proc',Fake),mock.patch.object(brain,'time',SimpleNamespace(time=lambda:s.t)),mock.patch('builtins.print')]: p.start();s.addCleanup(p.stop)
+        s.addCleanup(lambda:Fake.gate and Fake.gate.set())
+    def settle(s): until(lambda:not any(t.name=='warm' or '_prepare' in t.name for t in threading.enumerate()))
+    def test_failed_warm_closes(s):
+        Fake.fail=True;b=brain.Brain();b.warm();s.settle()
+        s.assertEqual([p.closed for p in Fake.made],[True])
+    def test_one_warm_at_a_time(s):
+        Fake.gate=threading.Event();b=brain.Brain()
+        for _ in range(5): b.warm()
+        time.sleep(.1);s.assertEqual(len(Fake.made),1);Fake.gate.set();s.settle();b.warm();s.settle();s.assertEqual(len(Fake.made),1)
+    def test_warm_timeout(s):
+        b=brain.Brain();b.warm();s.settle();s.assertGreaterEqual(Fake.made[0].timeouts[0],60)
+    def test_down_then_recover(s):
+        Fake.fail=True;b=brain.Brain();s.assertIsNone(b.think('x'));s.settle()
+        Fake.fail=False;s.t+=200;s.assertIsNone(b.think('x'));s.settle();s.assertEqual(b.think('x')['say'],'好喔')
+    def test_rejected_is_not_unavailable(s):
+        b=brain.Brain();b.warm();s.settle();Fake.reply='沒有JSON';s.assertEqual(b.think('x'),{})
+    def test_failed_spare_keeps_current(s):
+        b=brain.Brain();b.warm();s.settle();s.assertTrue(b.think('x'));cur=Fake.made[0]
+        cur.turns=brain.TURNS;Fake.gate=threading.Event()
+        def bad(self,text,timeout): raise queue.Empty
+        with mock.patch.object(Fake,'ask',bad): b.warm();s.settle()
+        Fake.gate=None;s.assertTrue(b.think('x'));s.assertFalse(cur.closed)
+    def test_close(s):
+        b=brain.Brain();b.warm();s.settle();b.think('x');cur=Fake.made[0];cur.turns=brain.TURNS-6;Fake.gate=threading.Event()
+        b.warm();until(lambda:len(Fake.made)==2);b.close();s.assertEqual([p.closed for p in Fake.made],[True,True])
+        Fake.gate.set();s.settle();b.warm();s.settle();s.assertEqual(len(Fake.made),2);s.assertIsNone(b.think('x'))
+class S(unittest.TestCase):
+    def test_think_answers(s):
+        calls=[];answers=[None,{},{'say':'嗨'},None]
+        fake=SimpleNamespace(think=lambda p,timeout=7:(calls.append(timeout),answers.pop(0))[1])
+        h=ThreadingHTTPServer(('127.0.0.1',0),partial(server.H,directory='.'));threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown)
+        def post(d):
+            r=urllib.request.Request(f'http://127.0.0.1:{h.server_port}/think',json.dumps(d).encode(),{'X-Live':'1'})
+            return json.load(urllib.request.urlopen(r,timeout=5))
+        with mock.patch.object(server,'brain',fake):
+            c={'comments':[{'name':'阿明','text':'嗨'}]}
+            s.assertEqual([post(c),post(c),post(c),post({'kind':'chat'})],[{'busy':True},{'rejected':True},{'say':'嗨'},{'busy':True}])
+        s.assertGreater(calls[0],calls[3])
+class P(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'),'沒有 node，略過網頁留言測試')
+    def test_page(s):
+        r=subprocess.run([shutil.which('node'),str(Path(__file__).with_name('test_page.js'))],capture_output=True,text=True,encoding='utf-8',timeout=60)
+        s.assertEqual(r.returncode,0,r.stdout+r.stderr)
 if __name__=='__main__': unittest.main()

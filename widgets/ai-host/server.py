@@ -1,5 +1,5 @@
 """AI 主持人本機伺服器（只聽 127.0.0.1）：網頁、語音、AI 台詞、留言。"""
-import asyncio,hashlib,json,os,sys,threading,urllib.parse
+import asyncio,hashlib,json,os,signal,sys,threading,urllib.parse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -69,9 +69,16 @@ class H(SimpleHTTPRequestHandler):
         if self.path=='/think':
             try: p=prompt(d)
             except Exception: return self.send_error(400)
-            return self.out(brain.think(p) or {})
+            r=brain.think(p,30 if d.get('comments') else 12)   # 回留言值得多等；網頁是背景等，不會卡住
+            return self.out({'busy':True} if r is None else r or {'rejected':True})   # busy：晚點再問；rejected：AI 給的台詞不能用
         self.send_error(404)
 if __name__=='__main__':
     if len(sys.argv)>1: youtube.connect(sys.argv[1])
+    httpd=ThreadingHTTPServer(('127.0.0.1',PORT),partial(H,directory=str(ROOT/'web')))
+    def stop(*_): raise KeyboardInterrupt
+    for n in ('SIGTERM','SIGBREAK','SIGHUP'):
+        if hasattr(signal,n): signal.signal(getattr(signal,n),stop)
     brain.warm();print(f'http://127.0.0.1:{PORT}/live.html',flush=True)
-    ThreadingHTTPServer(('127.0.0.1',PORT),partial(H,directory=str(ROOT/'web'))).serve_forever()
+    try: httpd.serve_forever()
+    except KeyboardInterrupt: pass
+    finally: brain.close()

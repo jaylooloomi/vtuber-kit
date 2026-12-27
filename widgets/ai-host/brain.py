@@ -4,6 +4,7 @@ from pathlib import Path
 HERE=Path(__file__).parent
 MODEL=os.environ.get('HOST_MODEL','claude-haiku-5-5')
 TURNS=30          # 每個程序用這麼多輪就換新的，避免越講越慢
+WARM_TIMEOUT=60   # 電腦忙的時候，開一個 claude 加第一句話可能要半分鐘
 MOODS={'joy','wow','oops','calm'}
 EMOJI=re.compile('[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]')
 BAD=re.compile(r'https?:|www\.|\.com|@\w|\d{7,}|system prompt|系統提示|persona|JSON|我是真人|我不是\s*(AI|機器人)|身為(一個)?(AI|人工智慧)(助理|模型|語言模型)',re.I)
@@ -49,42 +50,65 @@ class Proc:
         if d is None or d.get('is_error'): raise RuntimeError('AI 沒有回應')
         return d
     def close(self):
-        try: self.p.kill()
-        except OSError: pass
+        try:
+            if self.p.poll() is None:
+                # Windows 上 claude 可能是 .cmd 包一層，只殺外層會留下裡面那個
+                if os.name=='nt': subprocess.run(['taskkill','/F','/T','/PID',str(self.p.pid)],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=10)
+                self.p.kill();self.p.wait(5)
+        except (OSError,subprocess.TimeoutExpired): pass
 
 class Brain:
     def __init__(self):
-        self.lock=threading.Lock();self.cur=None;self.spare=None;self.down=0;self.fails=0
+        self.lock=threading.Lock();self.cur=None;self.spare=None;self.fails=0;self.retry=0
+        self.warming=threading.Lock();self.guard=threading.Lock();self.starting=None;self.closed=False
         self.stats={'calls':0,'fail':0,'rejected':0,'sec':[],'usd':0.0}
     def _prepare(self):
+        p=None
         try:
-            p=Proc();p.ask('先暖場，隨便講一句開台的話。',25);self.spare=p;self.fails=0
+            p=Proc()
+            with self.guard:
+                if self.closed: return
+                self.starting=p
+            p.ask('先暖場，隨便講一句開台的話。',WARM_TIMEOUT)
+            with self.guard:
+                if not self.closed: self.spare,p=p,None;self.fails=0
         except Exception as e:
-            self.fails+=1;self.down=time.time()+min(120,3*2**min(self.fails,6));print('brain spare',type(e).__name__,flush=True)
-    def warm(self): threading.Thread(target=self._prepare,daemon=True).start()
-    def think(self,prompt,timeout=7):
-        """回傳 {say,mood,to}；忙碌、逾時、壞掉都回 None，畫面會改用內建台詞。"""
-        if time.time()<self.down or not self.lock.acquire(blocking=False): return None
+            self.fails+=1;self.retry=time.time()+min(120,3*2**min(self.fails,6));print('brain spare',type(e).__name__,flush=True)   # 連續失敗就越等越久
+        finally:
+            self.starting=None
+            if p: p.close()     # 沒用上的程序一定關掉
+            self.warming.release()
+    def warm(self):
+        """背景開一個備用程序；同時間只開一個。"""
+        if self.closed or self.spare or time.time()<self.retry or not self.warming.acquire(blocking=False): return
+        if self.spare: return self.warming.release()
+        threading.Thread(target=self._prepare,name='warm',daemon=True).start()
+    def think(self,prompt,timeout=12):
+        """回傳 {say,mood,to}；AI 拒答（台詞不合格）回 {}；忙碌、逾時、壞掉、還沒暖好回 None。"""
+        if self.closed or not self.lock.acquire(blocking=False): return None
         try:
-            if self.cur is None or self.cur.turns>=TURNS:
-                if self.spare is None:
-                    if self.cur is None: self.warm();self.down=time.time()+6;return None
-                else:
-                    if self.cur: self.cur.close()
-                    self.cur,self.spare=self.spare,None
-            elif self.cur.turns==TURNS-6 and self.spare is None: self.warm()
+            if self.spare and (self.cur is None or self.cur.turns>=TURNS):
+                if self.cur: self.cur.close()
+                self.cur,self.spare=self.spare,None
+            if self.cur is None or self.cur.turns>=TURNS-6: self.warm()
+            if self.cur is None: return None
             t=time.time();cost0=getattr(self.cur,'usd',0)
             d=self.cur.ask(prompt,timeout)
             self.cur.usd=d.get('total_cost_usd') or 0
             s=self.stats;s['calls']+=1;s['usd']+=max(0,self.cur.usd-cost0);s['sec']=(s['sec']+[round(time.time()-t,2)])[-200:]
             self.fails=0;r=parse(d.get('result'))
             if r is None: s['rejected']+=1
-            return r
+            return r or {}
         except Exception as e:
             print('brain',type(e).__name__,flush=True)
-            self.stats['fail']+=1;self.fails+=1
+            self.stats['fail']+=1
             if self.cur: self.cur.close()
-            self.cur=None;self.down=time.time()+min(120,3*2**min(self.fails,6))   # 連續失敗就越等越久
-            if self.spare is None: self.warm()
+            self.cur=None;self.warm()
             return None
         finally: self.lock.release()
+    def close(self):
+        """伺服器關閉時呼叫：所有 claude 程序都收掉。"""
+        with self.guard:
+            self.closed=True;procs=[self.cur,self.spare,self.starting];self.cur=self.spare=None
+        for p in procs:
+            if p: p.close()
