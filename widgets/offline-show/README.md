@@ -18,8 +18,11 @@
 | `control.py` | 本機控制 CLI |
 | `web/` | 播出頁（貓耳主持人、3D 貪食蛇、字幕、安全畫面、結束畫面） |
 | `examples/synthetic-script.json` | 合成範例腳本（不是節目台詞），供 schema 與測試使用 |
-| `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁、錄影、計數、轉 720p mp4 |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）與 HTTP 安全測試 |
+| `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁、錄影、計數、轉 720p mp4（時間軸以頁面的同步標記對齊） |
+| `tools/av_sync.py` | 從成品 mp4 量音字同步：字幕第一次出現的格，對上該句語音的聲音起點（不用播放紀錄量結果） |
+| `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，記錄整棵子行程樹的非本機連線與子行程數 |
+| `tools/remix_synced.py` | 依量到的偏移重新混聲音（畫面不動），用於無法重錄的場次 |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數（七個檔，共 99 項） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 開始
@@ -117,6 +120,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 授權：edge-tts 是非官方介面，曉伊能否用於公開或營利直播尚未確認。這次只用於本機彩排；開播前要由主人決定。
 
 彩排影片的聲音是依播放紀錄後製混入（`tools/rehearse.py` 用 `adelay` 把每句放在實際開始的時間），不是現場側錄。`tools/check_audio.py` 產生驗證數字（音訊串流、volumedetect、silencedetect、音字同步）。
+錄影時間軸以播出頁的同步標記對齊（`window.__mark()` 在畫面左上角閃一個 400 毫秒的洋紅方塊，從 mp4 找到它的第一格）；影片開頭裁到第一句語音前 0.3 秒，結尾裁到節目結束後 1 秒。找不到標記就報錯，不會退回到沒對齊的時間軸。
 
 ## 音效與特效
 
@@ -164,15 +168,16 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 ## 測試
 
 ```bash
-python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5），47 項
-python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch，13 項
-python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop
+python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start），55 項
+python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400，17 項
+python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤，3 項
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
+python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease，8 項
 ```
 
-前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。五個測試檔可以平行執行，整組約 30 秒內跑完。
+前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。七個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
 
 ## 彩排錄影
 
@@ -199,7 +204,12 @@ python tools/check_audio.py rehearsal-local/runs/a                              
 - 語音：曉伊是 edge-tts（非官方介面）；能否用於公開或營利直播尚未確認，開播前要由主人決定。只用於本機彩排。
 - 語音只在開演前產檔。演出中若缺檔就靜音加字幕，不會臨時補產。
 - 字幕排隊：播出頁在上一句語音播放中收到新字幕時會等它播完才顯示，避免切掉語音（反應句如道具失敗、重開完成）。排隊的句子字幕與語音同時出現，但會比伺服器的計時晚，最長以上一句的長度為準。
-- 音字同步：播出頁開演前就把所有語音檔預先載入（`/api/voices`，`preload='auto'`），開始演出時只重設播放位置再播，不再臨時載入。舊版 (b) 有一句晚 0.47 秒，原因是遊戲開始時的載入與語音同時發生，已改為重開比賽延後 0.7 秒開始。修正後實測：a2 35 句中 35 句在 0.3 秒內（最大 0.008 秒）；b2 49 句中 49 句（最大 0.009 秒）；c-dry2 39 句中 39 句（最大 0.01 秒）。這些數字是播放紀錄與字幕時間的差，不是現場側錄。
+- 音字同步：播出頁開演前就把所有語音檔預先載入（`/api/voices`，`preload='auto'`），開始演出時只重設播放位置再播，不再臨時載入。舊版 (b) 有一句晚 0.47 秒，原因是遊戲開始時的載入與語音同時發生，已改為重開比賽延後 0.7 秒開始。
+  - **更正**：先前寫的「0.008／0.009／0.01 秒」是播放紀錄與字幕時間的差，不是影片裡的音字差，不能當作成片同步的證據。
+  - 成片量測（`tools/av_sync.py`，只讀 mp4；字幕第一格對上該句語音在影片中的聲音起點）：
+    - a3（劇本 a，以頁面同步標記對齊時間軸）：36 句全部在 0.12 秒內，平均 −0.017 秒，平均絕對誤差 0.033 秒，最大 0.093 秒。
+    - b3（劇本 b，`--fake-model`）：49 句中 47 句在 0.12 秒內，平均 −0.052 秒，最大 0.14 秒，**未通過**。超出的 8 句多在兩個注入故障附近（66–94 秒），原因尚未查明。
+    - c2-synced（真實導播接手錄影，不重錄；依量到的偏移 −0.435 秒重混聲音，畫面不動）：38 句量到，平均 0.0 秒，最大絕對誤差 0.095 秒，全部在 0.12 秒內。1 句在片頭就已顯示字幕，無法量到。
 - 領先易主：遊戲本身不送出「換人領先」事件，播出頁是比較兩邊分數推導的。分差要到 2 分以上才算領先，換人後 8 秒內不重複觸發（冷卻）；分數不穩時靠分差門檻避免來回觸發。這假設分數是整數、同一局內分數不會倒退，若遊戲實際規則不同，要重新檢查。「領先易主」台詞是依完整台本補上缺的句子（經主人同意），既有台詞沒有改動；新句子的語音在開演前用曉伊產檔。
 - 重開比賽：重新載入遊戲只確認可用，仍停在備援畫面，只有 B4 的「開始比賽」會真的開賽（避免開兩次）。
 - 冷啟動模型：常駐的 claude 程序在第一次提問時超過 3 秒（實測 3.01 秒逾時，見 `rehearsal-local/probe-model.json`），因此第一則提問會落到備援句；之後的提問約 1 秒內回答。3 秒上限沒有放寬。
