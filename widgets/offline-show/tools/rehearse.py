@@ -295,8 +295,12 @@ def run(a):
                         last_mark_wall = time.time()
                     if st['phase'] == 'ending' and end_seen is None:
                         end_seen = time.time()
-                        end_mark_client_ms = int(page.evaluate('() => window.__mark()'))
-                        marks.append(end_mark_client_ms)
+                        if marks and time.time() - last_mark_wall < 2.0:
+                            # 剛閃過定期標記：同一影格不再閃第二次（否則影片裡只找到一個，數量對不上）
+                            end_mark_client_ms = marks[-1]
+                        else:
+                            end_mark_client_ms = int(page.evaluate('() => window.__mark()'))
+                            marks.append(end_mark_client_ms)
                     if end_seen and time.time() - end_seen > END_HOLD_S:
                         break
                     if st['phase'] == 'stopped':
