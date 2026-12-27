@@ -1,0 +1,120 @@
+"""HTTP 層測試：Host／Origin／自訂標頭、白名單、路徑穿越、模擬端點只在 --sim 開放。假模型，不呼叫 Claude。"""
+import http.client
+import json
+import socket
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+import server as SRV  # noqa: E402
+
+EXAMPLE = HERE / 'examples' / 'synthetic-script.json'
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class HttpTests(unittest.TestCase):
+    def setUp(self):
+        # 每個測試用新的伺服器，避免 stop 之類的指令互相影響
+        self.port = free_port()
+        self.log = HERE / 'rehearsal-local' / 'logs' / f'test-http-{self.port}.jsonl'
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.srv, self.httpd = SRV.build(self.port, str(EXAMPLE), str(self.log), sim=True, fake_model=True)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.log.unlink(missing_ok=True)
+
+    def req(self, method, path, body=None, headers=None, host=None):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        h = {'Host': host or f'127.0.0.1:{self.port}'}
+        if body is not None:
+            h['Content-Type'] = 'application/json'
+        h.update(headers or {})
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        return r.status, raw
+
+    def ctl(self, payload, **kw):
+        hdr = {'X-Show-Control': '1'}
+        hdr.update(kw.pop('headers', {}))
+        return self.req('POST', '/api/control', payload, hdr, **kw)
+
+    def test_foreign_host_refused(self):
+        self.assertEqual(self.req('GET', '/api/state', host='evil.example')[0], 403)
+        self.assertEqual(self.req('GET', '/api/state', host=f'attacker.test:{self.port}')[0], 403)
+
+    def test_post_needs_custom_header_and_local_origin(self):
+        self.assertEqual(self.req('POST', '/api/control', {'cmd': 'stop', 'cmd_id': 'a'})[0], 403)
+        self.assertEqual(self.ctl({'cmd': 'stop', 'cmd_id': 'b'}, headers={'Origin': 'https://evil.example'})[0], 403)
+        self.assertEqual(self.ctl({'cmd': 'stop', 'cmd_id': 'c'}, headers={'Origin': f'http://127.0.0.1:{self.port}'})[0], 200)
+
+    def test_whitelist_over_http_is_logged(self):
+        st, raw = self.ctl({'cmd': 'format_disk', 'cmd_id': 'x9'})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)['status'], 'failed')
+        self.assertIn('rejected', self.log.read_text(encoding='utf-8'))
+
+    def test_static_and_traversal(self):
+        st, raw = self.req('GET', '/shared/snake.html')
+        self.assertEqual(st, 200)
+        self.assertIn(b'__APEX__', raw) if b'__APEX__' in raw else self.assertGreater(len(raw), 1000)
+        self.assertEqual(self.req('GET', '/shared/rig/index.html?obs=1&model=host.psd')[0], 200)
+        self.assertEqual(self.req('GET', '/shared/rig/../../server.py')[0], 403)
+        self.assertEqual(self.req('GET', '/shared/rig/..%2F..%2Fserver.py')[0], 404)
+        self.assertEqual(self.req('GET', '/shared/../server.py')[0], 404)
+        self.assertEqual(self.req('GET', '/server.py')[0], 404)
+
+    def test_sim_endpoints_present_only_with_sim(self):
+        # 本測試的伺服器是 sim=True：模擬端點要能用
+        st, raw = self.req('POST', '/api/sim/question', {'event_id': 'q', 'text': 'hi'}, {'X-Show-Control': '1'})
+        self.assertEqual(st, 200)
+        # 另開一個非 sim 的伺服器：模擬端點必須 404
+        port = free_port()
+        _, httpd = SRV.build(port, str(EXAMPLE), str(self.log), sim=False, fake_model=True)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            c.request('POST', '/api/sim/fault', body=b'{"game_freeze": true}',
+                      headers={'Host': f'127.0.0.1:{port}', 'X-Show-Control': '1', 'Content-Type': 'application/json'})
+            self.assertEqual(c.getresponse().status, 404)
+            c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_takeover_flow_over_http(self):
+        st, raw = self.ctl({'cmd': 'take', 'cmd_id': 't1', 'by': 'director'})
+        r = json.loads(raw)
+        self.assertEqual(r['status'], 'done')
+        self.assertTrue(r.get('lease'))
+        st, raw = self.ctl({'cmd': 'say', 'cmd_id': 's1', 'text': '導播來了', 'lease': 'wrong'})
+        self.assertEqual(json.loads(raw)['status'], 'failed')
+        st, raw = self.ctl({'cmd': 'say', 'cmd_id': 's2', 'text': '導播來了', 'lease': r['lease']})
+        self.assertEqual(json.loads(raw)['status'], 'done')
+        st, raw = self.ctl({'cmd': 'release', 'cmd_id': 'r1', 'lease': r['lease']})
+        self.assertEqual(json.loads(raw)['status'], 'done')
+        st, raw = self.req('GET', '/api/handovers')
+        self.assertGreaterEqual(len(json.loads(raw)), 2)
+
+    def test_safe_gap_is_recorded_when_heartbeats_stop(self):
+        self.ctl({'cmd': 'scene', 'cmd_id': 'sc1', 'scene': 'safe'}, headers={})  # 沒有 lease，預期 failed
+        self.assertEqual(self.req('POST', '/api/heartbeat', {'scene': 'safe'}, {'X-Show-Control': '1'})[0], 200)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

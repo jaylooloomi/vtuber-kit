@@ -1,0 +1,687 @@
+"""離線主播的核心狀態機。時鐘可注入，測試用假時鐘加速；不碰 HTTP、不碰畫面。
+
+重點規則：
+- 主線依 show_time 播 cue；突發事件發生時主線凍結（held），處理完再接回。
+- 同一時間只有一方有控制權：program（程式）或 director（導播，需 lease）。
+- 所有 HTTP 或 CLI 指令都先過白名單，產生唯一回執，同 cmd_id 只執行一次。
+- 同一事件只喚醒導播一次；喚醒指令以參數陣列執行，不經 shell，參數裡不放觀眾留言。
+"""
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import threading
+import time
+from collections import defaultdict
+from pathlib import Path
+
+from . import script as S
+
+REG = S.REGISTRY
+WHITELIST = {'take', 'renew', 'release', 'pause', 'resume', 'goto_cue', 'say', 'scene',
+             'reload_game', 'restart_show', 'stop'}
+LEASE_CMDS = WHITELIST - {'take', 'stop'}
+DEFAULT_LINE_S = 4.0
+PLACEHOLDER = {'line': '（未設定台詞）', 'mood': 'calm'}   # 腳本漏寫突發事件台詞時才會出現
+EVENT_COOLDOWN_S = 8.0
+
+
+def default_wake(event_id):
+    """讀取環境變數 OFFLINE_SHOW_WAKE_CMD（JSON 陣列）。沒設定就回傳 False，改走備援流程。"""
+    raw = os.environ.get('OFFLINE_SHOW_WAKE_CMD', '').strip()
+    if not raw:
+        return False
+    try:
+        argv = json.loads(raw)
+        assert isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)
+    except (ValueError, AssertionError):
+        return False
+    env = dict(os.environ, OFFLINE_SHOW_EVENT_ID=event_id)
+    try:
+        subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, env=env, close_fds=True)
+    except OSError:
+        return False
+    return True
+
+
+class Show:
+    def __init__(self, script, clock=time.monotonic, wake=None, ask=None, log_path=None,
+                 lease_ttl=30.0, cmd_timeout=10.0, wake_timeout=None):
+        self.s = script
+        self.cues = {c['id']: c for c in script['cues']}
+        self.order = [c['id'] for c in script['cues']]
+        self.sud = script.get('sudden', {})
+        self.events = script.get('events', {})
+        self.clock = clock
+        self.wake_fn = wake or default_wake
+        self.ask = ask
+        self.log_path = Path(log_path) if log_path else None
+        self.lock = threading.RLock()
+        self.lease_ttl = lease_ttl
+        self.cmd_timeout = cmd_timeout
+        self.wake_timeout = wake_timeout if wake_timeout is not None else self.sud.get('game_stall', {}).get('wake_timeout_s', 120)
+        self.phase = 'ready'          # ready / running / held / waiting_director / director / paused / stopped / ending
+        self.controller = 'program'
+        self.lease = None             # {'id','holder','expires'}
+        self.cursor = 0
+        self.show_time = 0.0
+        self.last_tick = None
+        self.cue_id = None
+        self.last_safe = self.order[0]
+        self.scene = None
+        self.match = {'active': False, 'last_event': 0.0, 'result': None}
+        self.held = None
+        self.budget = {'calls': 0, 'max': 1}
+        self.seen_events = set()
+        self.woken = set()
+        self.disabled_props = set()
+        self.prop_fail = defaultdict(int)
+        self.line_idx = defaultdict(int)
+        self.event_cool = {}
+        self.speaking_until = 0.0
+        self.speaking_mood = 'calm'
+        self.outbox = []
+        self.seq = 0
+        self.waits = {}
+        self.commands = {}
+        self.handovers = []
+        self.events_log = []
+        self.fault = {'game_freeze': False, 'reload_fail': False, 'prop_no_receipt': False}
+        self.start_cursor = self._find_start_cursor()
+        self._wake_deadline = 0.0
+        self.stall_n = 0
+
+    # ---------- 紀錄 ----------
+    def _log(self, ev, **kv):
+        now = self.clock()
+        rec = {'t': round(now, 3), 'wall': time.strftime('%Y-%m-%dT%H:%M:%S'), 'kind': ev, **kv}
+        self.events_log.append(rec)
+        if len(self.events_log) > 5000:
+            del self.events_log[:1000]
+        if self.log_path:
+            with self.log_path.open('a', encoding='utf-8') as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        return rec
+
+    def _find_start_cursor(self):
+        for i, cid in enumerate(self.order):
+            if self.cues[cid].get('start_match'):
+                return i
+        return 0
+
+    # ---------- 輸出給播出頁 ----------
+    def _send(self, kind, now, timeout=None, on_done=None, on_fail=None, **payload):
+        self.seq += 1
+        self.outbox.append({'seq': self.seq, 'kind': kind, **payload})
+        if len(self.outbox) > 300:
+            del self.outbox[:100]
+        if timeout is not None:
+            self.waits[self.seq] = {'deadline': now + timeout, 'on_done': on_done, 'on_fail': on_fail, 'kind': kind}
+        return self.seq
+
+    def next_directives(self, after):
+        with self.lock:
+            return [d for d in self.outbox if d['seq'] > after]
+
+    def ack(self, seq, status, reason=''):
+        with self.lock:
+            now = self.clock()
+            w = self.waits.pop(seq, None)
+            if w is None:
+                return {'ok': False, 'reason': '沒有等待中的回執'}
+            if status == 'done':
+                if w['on_done']: w['on_done'](now)
+            else:
+                if w['on_fail']: w['on_fail'](reason or status)
+            self._log('ack', seq=seq, kind=w['kind'], status=status, reason=reason)
+            return {'ok': True}
+
+    # ---------- 主線 ----------
+    def start(self):
+        with self.lock:
+            if self.phase != 'ready':
+                return False
+            self.phase = 'running'
+            self.cursor = 0
+            self.show_time = 0.0
+            self._log('start')
+            return True
+
+    def _line_of(self, obj):
+        return {'text': obj['line'], 'mood': obj.get('mood', 'calm'), 'pose': obj.get('pose'),
+                'duration': obj.get('duration') or DEFAULT_LINE_S, 'voice': obj.get('voice')}
+
+    def _subtitle(self, obj, now):
+        d = self._line_of(obj)
+        self.speaking_until = now + d['duration']
+        self.speaking_mood = d['mood']
+        self._send('subtitle', now, text=d['text'], mood=d['mood'], pose=d['pose'], duration=d['duration'],
+                   voice=d['voice'])
+        self._log('subtitle', text_len=len(d['text']), mood=d['mood'], pose=d['pose'])
+
+    def _scene(self, name, now):
+        if self.scene != name:
+            self.scene = name
+            self._send('scene', now, scene=name)
+            self._log('scene', scene=name)
+
+    def _fx(self, obj, now, source):
+        """道具與音效。沒有素材就 skipped，不影響台詞。"""
+        sfx = obj.get('sfx')
+        if sfx:
+            reason = REG['sfx'][sfx].get('reason', '無素材')
+            if REG['sfx'][sfx].get('file') is None:
+                self._log('receipt', item=sfx, status='skipped', reason=reason, source=source)
+        prop = obj.get('prop')
+        if prop:
+            info = REG['props'][prop]
+            if prop in self.disabled_props:
+                self._log('receipt', item=prop, status='skipped', reason='本場已停用', source=source)
+            elif info['status'] == 'unavailable':
+                self._log('receipt', item=prop, status='skipped', reason=info['reason'], source=source)
+            else:
+                self._send_fx(prop, now, source)
+
+    def _send_fx(self, prop, now, source=None):
+        timeout = self.sud.get('prop_fail', {}).get('timeout_s', 1.5)
+        def fail(reason, p=prop):
+            self._prop_failed(p, self.clock())
+        if self.fault.get('prop_no_receipt'):
+            # 模擬：道具送出但永遠沒有回執（只在 --sim 模式可設定）
+            self._send('fx', now, timeout=timeout, on_done=None, on_fail=fail, prop=prop)
+            return
+        self._send('fx', now, timeout=timeout,
+                   on_done=lambda t, p=prop: self._log('receipt', item=p, status='done', source='fx'),
+                   on_fail=fail, prop=prop)
+
+    def _emit_cue(self, cid, now):
+        cue = self.cues[cid]
+        self.cue_id = cid
+        if cue.get('safe'):
+            self.last_safe = cid
+        if cue.get('start_match'):
+            self.match = {'active': True, 'last_event': now, 'result': None}
+            self._send('start_match', now)
+            self._log('match_start', cue=cid)
+        self._scene(cue.get('scene', 'main'), now)
+        if cue.get('line') is not None:
+            self._subtitle(cue, now)
+        self._fx(cue, now, source=f'cue:{cid}')
+        if cue.get('end'):
+            self.phase = 'ending'
+            self._log('ending', cue=cid)
+
+    def _when_ok(self, when):
+        if not when:
+            return True
+        r = self.match.get('result')
+        if 'result' in when:
+            if r is None or r['winner'] != when['result']:
+                return False
+        if 'close' in when:
+            if r is None or (r['margin'] <= 25) != bool(when['close']):
+                return False
+        return True
+
+    def _emit_due(self, now):
+        while self.cursor < len(self.order):
+            cid = self.order[self.cursor]
+            cue = self.cues[cid]
+            if cue['time'] > self.show_time:
+                break
+            if cue.get('needs') == 'match_result' and self.match.get('result') is None:
+                break  # 等賽後結果，主線先停著
+            if not self._when_ok(cue.get('when')):
+                self.cursor += 1
+                self._log('cue_skipped', cue=cid, reason='條件不符')
+                continue
+            if cue.get('line') is not None and now < self.speaking_until:
+                break  # 上一句還在播，這句延後（不疊字幕）
+            self.cursor += 1
+            self._emit_cue(cid, now)
+            if self.phase == 'ending':
+                return
+
+    def _jump(self, cid, now):
+        self.cursor = self.order.index(cid)
+        self.show_time = self.cues[cid]['time']
+        self.speaking_until = 0.0
+
+    # ---------- 時間推進 ----------
+    def tick(self):
+        with self.lock:
+            now = self.clock()
+            dt = (now - self.last_tick) if self.last_tick is not None else 0.0
+            self.last_tick = now
+            self._expire_waits(now)
+            self._expire_lease(now)
+            if self.phase == 'running':
+                self.show_time += dt
+                self._emit_due(now)
+                if self.phase == 'running' and self.match['active']:
+                    stall_s = self.sud.get('game_stall', {}).get('stall_s', 5)
+                    if now - self.match['last_event'] > stall_s:
+                        self._start_stall(now)
+            if self.held:
+                self._tick_held(now)
+            if self.phase == 'waiting_director' and self.held is None:
+                if now >= self._wake_deadline:
+                    self._giveup(now)
+
+    # ---------- 突發事件：觀眾提問 ----------
+    def viewer_question(self, event_id, text):
+        with self.lock:
+            now = self.clock()
+            if not isinstance(event_id, str) or not 0 < len(event_id) <= 64:
+                return self._receipt('viewer_question', 'failed', '事件 ID 格式錯誤')
+            if event_id in self.seen_events:
+                self._log('question', event_id=event_id, status='skipped', reason='重複事件，不再呼叫模型')
+                return self._receipt('viewer_question', 'skipped', '重複事件，不再呼叫模型')
+            self.seen_events.add(event_id)
+            if self.controller == 'director' or self.phase in ('waiting_director', 'stopped', 'ready', 'ending') or self.held:
+                self.seen_events.discard(event_id)
+                self._log('question', event_id=event_id, status='skipped', reason=f'目前狀態 {self.phase}')
+                return self._receipt('viewer_question', 'skipped', f'目前狀態 {self.phase}，不處理提問')
+            q = self.sud.get('viewer_question', {})
+            timeout = q.get('timeout_s', 3)
+            held = {'kind': 'question', 'event': event_id, 'stage': 'ack', 'until': now + q.get('ack_s', 2.5),
+                    'deadline': now + timeout, 'answer': None, 'answer_done': False, 'ref': None}
+            self.held = held
+            self.phase = 'held'
+            ack = q.get('ack', PLACEHOLDER)
+            self._subtitle(ack, now)
+            self._log('question', event_id=event_id, text_len=len(text or ''), status='ack')
+            if self.budget['calls'] < self.budget['max'] and self.ask is not None:
+                self.budget['calls'] += 1
+                self._log('model_call', event_id=event_id, n=self.budget['calls'])
+                self._ask_async(held, text or '', timeout)
+            else:
+                held['answer_done'] = True
+                self._log('model_call', event_id=event_id, status='skipped', reason='預算用完或未接模型')
+            return self._receipt('viewer_question', 'accepted', '已接受，等待回覆')
+
+    def _ask_async(self, held, text, timeout):
+        def run():
+            ans = None
+            try:
+                ans = self.ask(text, timeout)
+            except Exception as e:  # 逾時、斷線、壞掉都走備援
+                self._log('model_error', event_id=held['event'], err=type(e).__name__)
+            with self.lock:
+                if self.held is held:
+                    held['answer'] = ans
+                    held['answer_done'] = True
+        threading.Thread(target=run, daemon=True).start()
+
+    def _fallback_line(self, kind, key):
+        items = self.sud[kind][key]
+        i = self.line_idx[f'{kind}.{key}'] % len(items)
+        self.line_idx[f'{kind}.{key}'] += 1
+        return items[i]
+
+    # ---------- 突發事件：遊戲卡住 ----------
+    def _start_stall(self, now):
+        self.stall_n += 1
+        event_id = f'stall-{self.stall_n}-{self.cue_id}'
+        g = self.sud.get('game_stall', {})
+        self._log('event', kind='game_stall', event_id=event_id)
+        self.held = {'kind': 'stall', 'event': event_id, 'stage': 'f1', 'until': now + DEFAULT_LINE_S,
+                     'reload': None, 'ref': None}
+        self.phase = 'held'
+        self._subtitle(g.get('first', PLACEHOLDER), now)
+
+    def _tick_held(self, now):
+        h = self.held
+        if h['kind'] == 'question':
+            if h['stage'] == 'ack' and now >= h['until']:
+                h['stage'] = 'answer'
+            if h['stage'] == 'answer' and (h['answer_done'] or now >= h['deadline']):
+                ans = h['answer'] if h['answer_done'] else None
+                if ans is None:
+                    line = self._fallback_line('viewer_question', 'fallback')
+                    self._log('question', event_id=h['event'], status='fallback')
+                else:
+                    line = {'line': ans, 'mood': 'calm'}
+                    self._log('question', event_id=h['event'], status='answered', text_len=len(ans))
+                self._subtitle(line, now)
+                h['stage'] = 'speak'
+                h['until'] = now + DEFAULT_LINE_S
+                h['answer_done'] = True
+            elif h['stage'] == 'speak' and now >= h['until']:
+                self._resume(now)
+        elif h['kind'] == 'stall':
+            if h['stage'] == 'f1' and now >= h['until']:
+                h['stage'] = 'reload'
+                sec = self.sud.get('game_stall', {}).get('second')
+                if sec:
+                    self._subtitle(sec, now)
+                self._send_reload(now, h)
+            elif h['stage'] == 'reload' and h['reload'] is not None:
+                if h['reload'] == 'done':
+                    self._log('reload', result='done', event_id=h['event'])
+                    self.match['last_event'] = now
+                    self._subtitle(self.sud.get('game_stall', {}).get('after_reload', PLACEHOLDER), now)
+                    self._jump(self.order[self.start_cursor], now)
+                    self.match = {'active': False, 'last_event': now, 'result': None}
+                    h['stage'] = 'after_reload'
+                    h['until'] = now + DEFAULT_LINE_S
+                else:
+                    self._log('reload', result='failed', event_id=h['event'])
+                    self._await_director(now, h)
+            elif h['stage'] == 'after_reload' and now >= h['until']:
+                self._resume(now)
+
+    def _send_reload(self, now, h):
+        timeout = self.sud.get('game_stall', {}).get('reload_timeout_s', 8)
+        def done(t, h=h):
+            if self.held is h: h['reload'] = 'done'
+        def fail(reason, h=h):
+            if self.held is h: h['reload'] = 'failed'
+        self._send('reload_game', now, timeout=timeout, on_done=done, on_fail=fail)
+
+    def _await_director(self, now, h):
+        """程式處理不了：喚醒導播一次，安全畫面撐著，等 take。"""
+        self.held = None
+        self.phase = 'waiting_director'
+        self._scene('safe', now)
+        self._wake_deadline = now + self.wake_timeout
+        self._wake(h['event'], now)
+
+    def _wake(self, event_id, now):
+        if event_id in self.woken:
+            return
+        self.woken.add(event_id)
+        ok = self.wake_fn(event_id)
+        self._log('wake', event_id=event_id, sent=bool(ok), note='' if ok else '未設定喚醒指令，照備援流程走')
+
+    def _giveup(self, now):
+        g = self.sud.get('game_stall', {})
+        self._log('giveup', wait_s=self.wake_timeout)
+        self._subtitle(g.get('giveup', PLACEHOLDER), now)
+        self.phase = 'running'
+        self.held = None
+        self.match = {'active': False, 'last_event': now, 'result': None}
+        target = g.get('giveup_cue', self.order[-1])
+        self._jump(target, now)
+        self.scene = None
+        self._scene('ending', now)
+
+    def _resume(self, now):
+        self.held = None
+        if self.controller == 'program':
+            self.phase = 'running'
+
+    # ---------- 失敗的道具（G1、G2） ----------
+    def _prop_failed(self, prop, now):
+        self.prop_fail[prop] += 1
+        self._log('receipt', item=prop, status='failed', reason='無回執', count=self.prop_fail[prop])
+        pf = self.sud.get('prop_fail', {})
+        if self.prop_fail[prop] == 1:
+            self._subtitle(pf.get('first', PLACEHOLDER), now)
+            self._send_fx(prop, now)
+        else:
+            self.disabled_props.add(prop)
+            self._subtitle(pf.get('second', PLACEHOLDER), now)
+
+    # ---------- 等待與逾時 ----------
+    def _expire_waits(self, now):
+        for seq in [s for s, w in self.waits.items() if now >= w['deadline']]:
+            w = self.waits.pop(seq)
+            self._log('timeout', seq=seq, kind=w['kind'])
+            if w['on_fail']:
+                w['on_fail']('逾時')
+        for c in self.commands.values():
+            if c['status'] == 'accepted' and now - c['_t'] >= self.cmd_timeout:
+                c['status'] = 'failed'
+                c['reason'] = '逾時'
+                self._log('cmd', cmd_id=c['cmd_id'], status='failed', reason='逾時')
+
+    # ---------- 控制權與 lease ----------
+    def _expire_lease(self, now):
+        if self.lease and now >= self.lease['expires']:
+            old = self.lease
+            self.lease = None
+            self.controller = 'program'
+            self._handover(old['holder'], 'program', 'lease 過期未續', now)
+            self.held = None
+            self._scene('safe', now)
+            self.phase = 'waiting_director'
+            self._wake_deadline = now + self.wake_timeout
+            self._wake(f'lease-{old["id"][:6]}', now)
+
+    def _handover(self, frm, to, reason, now, by=None):
+        rec = {'t': round(now, 3), 'from': frm, 'to': to, 'reason': reason, 'by': by or frm}
+        self.handovers.append(rec)
+        self._log('handover', **rec)
+
+    def _receipt(self, cmd, status, reason, cmd_id=None, **extra):
+        return {'cmd': cmd, 'cmd_id': cmd_id, 'status': status, 'reason': reason, **extra}
+
+    def command(self, payload):
+        """所有控制指令的入口。回傳回執。"""
+        with self.lock:
+            now = self.clock()
+            if not isinstance(payload, dict):
+                return self._receipt('?', 'failed', '格式錯誤')
+            cmd = payload.get('cmd')
+            cmd_id = payload.get('cmd_id')
+            if cmd not in WHITELIST:
+                self._log('rejected', cmd=str(cmd)[:32], reason='不在白名單')
+                return self._receipt(str(cmd)[:32], 'failed', '不在白名單，已拒絕', cmd_id)
+            if not isinstance(cmd_id, str) or not 0 < len(cmd_id) <= 64:
+                return self._receipt(cmd, 'failed', '缺少 cmd_id', None)
+            if cmd_id in self.commands:
+                self._log('cmd', cmd_id=cmd_id, cmd=cmd, status='skipped', reason='重複指令')
+                return {**self._public(self.commands[cmd_id]), 'status': 'skipped', 'reason': '重複指令'}
+            rec = {'cmd_id': cmd_id, 'cmd': cmd, 'status': 'accepted', 'reason': '', '_t': now}
+            self.commands[cmd_id] = rec
+            if cmd == 'stop':
+                self._stop(now, payload.get('by'))
+                rec.update(status='done', reason='緊急停止')
+                self._log('cmd', cmd_id=cmd_id, cmd=cmd, status='done')
+                return self._public(rec)
+            if cmd == 'take':
+                return self._take(rec, payload, now)
+            if cmd in LEASE_CMDS:
+                lease = payload.get('lease')
+                if self.controller != 'director' or not self.lease or self.lease['id'] != lease or now >= self.lease['expires']:
+                    rec.update(status='failed', reason='lease 無效或已過期')
+                    self._log('cmd', cmd_id=cmd_id, cmd=cmd, status='failed', reason=rec['reason'])
+                    return self._public(rec)
+                if cmd == 'release':
+                    return self._release(rec, payload, now)
+                return self._director_cmd(rec, payload, now)
+            rec.update(status='failed', reason='未知指令')
+            return self._public(rec)
+
+    def _public(self, rec):
+        return {k: v for k, v in rec.items() if not k.startswith('_')}
+
+    def _take(self, rec, payload, now):
+        if self.phase == 'stopped':
+            rec.update(status='failed', reason='已緊急停止')
+        elif self.controller == 'director' and self.lease and now < self.lease['expires']:
+            rec.update(status='failed', reason='導播已持有控制權')
+        else:
+            prev = self.controller
+            if self.held:
+                self.held = None
+            self.lease = {'id': secrets.token_hex(16), 'holder': str(payload.get('by') or 'director')[:32],
+                          'expires': now + self.lease_ttl}
+            self.controller = 'director'
+            self.phase = 'director'
+            self._handover(prev, 'director', str(payload.get('reason') or '導播接手')[:80], now, by=self.lease['holder'])
+            rec.update(status='done', reason='已接手', lease=self.lease['id'], expires_in=self.lease_ttl)
+        self._log('cmd', cmd_id=rec['cmd_id'], cmd='take', status=rec['status'], reason=rec['reason'])
+        return self._public(rec)
+
+    def _release(self, rec, payload, now):
+        to = payload.get('to')
+        if to is not None and to not in self.cues:
+            rec.update(status='failed', reason='cue 不存在')
+            return self._public(rec)
+        self.lease = None
+        self.controller = 'program'
+        self._handover('director', 'program', str(payload.get('reason') or '導播交還')[:80], now)
+        self.scene = None
+        self._jump(to or self.last_safe, now)
+        self.phase = 'running'
+        self.held = None
+        self.match = {'active': False, 'last_event': now, 'result': None}
+        rec.update(status='done', reason=f'從 {self.order[self.cursor]} 接回')
+        self._log('cmd', cmd_id=rec['cmd_id'], cmd='release', status='done', resume=self.order[self.cursor])
+        return self._public(rec)
+
+    def _director_cmd(self, rec, payload, now):
+        cmd = rec['cmd']
+        if cmd == 'renew':
+            self.lease['expires'] = now + self.lease_ttl
+            rec.update(status='done', reason='已續期', expires_in=self.lease_ttl)
+        elif cmd == 'pause':
+            self.phase = 'paused'
+            rec.update(status='done', reason='主線已暫停')
+        elif cmd == 'resume':
+            self.phase = 'director'
+            rec.update(status='done', reason='主線維持導播控制')
+        elif cmd == 'goto_cue':
+            cid = payload.get('cue')
+            if cid not in self.cues:
+                rec.update(status='failed', reason='cue 不存在')
+            else:
+                self._jump(cid, now)
+                rec.update(status='done', reason=f'跳到 {cid}')
+        elif cmd == 'say':
+            text = str(payload.get('text') or '')
+            if not 0 < len(text) <= S.MAX_LINE:
+                rec.update(status='failed', reason='台詞長度須為 1～60 字')
+            else:
+                self._subtitle({'line': text, 'mood': payload.get('mood', 'calm') if payload.get('mood') in REG['moods'] else 'calm'}, now)
+                rec.update(status='done', reason='已播出')
+        elif cmd == 'scene':
+            sc = payload.get('scene')
+            if sc not in REG['scenes']:
+                rec.update(status='failed', reason='未知 scene')
+            else:
+                self.scene = None
+                self._scene(sc, now)
+                rec.update(status='done', reason=f'切到 {sc}')
+        elif cmd == 'reload_game':
+            def done(t, r=rec):
+                r.update(status='done', reason='遊戲已重開')
+                self._log('cmd', cmd_id=r['cmd_id'], cmd='reload_game', status='done')
+            def fail(reason, r=rec):
+                r.update(status='failed', reason=f'重開失敗：{reason}')
+                self._log('cmd', cmd_id=r['cmd_id'], cmd='reload_game', status='failed', reason=reason)
+            if self.fault.get('reload_fail'):
+                self._send('reload_game', now, timeout=self.cmd_timeout, on_done=None, on_fail=fail)
+            else:
+                self._send('reload_game', now, timeout=self.cmd_timeout, on_done=done, on_fail=fail)
+            rec['status'] = 'accepted'
+            rec['reason'] = '等待播出頁回執'
+        elif cmd == 'restart_show':
+            self.match = {'active': False, 'last_event': now, 'result': None}
+            self.held = None
+            self._jump(self.order[0], now)
+            self.phase = 'director'
+            rec.update(status='done', reason='回到開頭（仍由導播控制，release 後從安全 cue 接回）')
+        self._log('cmd', cmd_id=rec['cmd_id'], cmd=cmd, status=rec['status'], reason=rec['reason'])
+        return self._public(rec)
+
+    def _stop(self, now, by):
+        self.phase = 'stopped'
+        self.held = None
+        self.waits.clear()
+        self.lease = None
+        self.controller = 'program'
+        self.match = {'active': False, 'last_event': now, 'result': None}
+        self.scene = None
+        self._send('clear_subtitle', now)
+        self._scene('safe', now)
+        self._log('stop', by=str(by or '')[:32])
+
+    # ---------- 遊戲事件 ----------
+    GAME_MAP = {
+        'eat_streak': 'eat_streak', 'prize': 'prize', 'contested': 'contested',
+        'bladeStart': 'blade_start', 'bladeEnd': 'blade_end', 'bladeSlash': 'blade_slash',
+        'bladeHeadCut': 'blade_head', 'bladeClash': 'blade_clash',
+        'crash:wall': 'crash_wall', 'crash:self': 'crash_self', 'crash:rival': 'crash_rival', 'crash:headOn': 'crash_head_on',
+    }
+
+    def game_event(self, name, data=None):
+        with self.lock:
+            now = self.clock()
+            data = data or {}
+            if self.match['active'] or name == 'matchEnd':
+                self.match['last_event'] = now
+            if name == 'matchEnd':
+                w = {0: 'p1', 1: 'p2'}.get(data.get('winner'), data.get('winner'))
+                margin = int(data.get('margin') or 0)
+                self.match['active'] = False
+                self.match['result'] = {'winner': w if w in ('p1', 'p2', 'draw') else 'draw', 'margin': margin}
+                self._log('match_end', winner=self.match['result']['winner'], margin=margin)
+                return {'ok': True}
+            if name == 'start':
+                self.match['last_event'] = now
+                return {'ok': True}
+            key = self.GAME_MAP.get(name)
+            if not key or key not in self.events:
+                return {'ok': True, 'ignored': True}
+            if self.phase != 'running' or self.held or now < self.speaking_until:
+                self._log('game_line', event=key, status='skipped', reason='主線忙碌')
+                return {'ok': True, 'skipped': True}
+            if now < self.event_cool.get(key, -1e9):
+                return {'ok': True, 'skipped': True, 'reason': '冷卻中'}
+            spec = self.events[key]
+            items = spec['lines']
+            names = {'a': str(data.get('a') or ''), 'b': str(data.get('b') or '')}
+            # 挑第一句能填好名字的台詞（{a}、{b} 沒有名字就跳過那句）
+            obj = None
+            for _ in range(len(items)):
+                cand = items[self.line_idx[key] % len(items)]
+                self.line_idx[key] += 1
+                text = cand['line'].replace('{a}', names['a']).replace('{b}', names['b'])
+                if '{' not in text:
+                    obj = {**cand, 'line': text}
+                    break
+            if obj is None:
+                return {'ok': True, 'skipped': True, 'reason': '缺少名字'}
+            self.event_cool[key] = now + spec.get('cooldown', EVENT_COOLDOWN_S)
+            self._subtitle(obj, now)
+            self._fx(obj, now, source=f'event:{key}')
+            return {'ok': True, 'line': key}
+
+    # ---------- 模擬注入（只給測試與彩排，由 server 的 --sim 旗標開放）----------
+    def set_fault(self, **kv):
+        with self.lock:
+            for k, v in kv.items():
+                if k in self.fault:
+                    self.fault[k] = bool(v)
+            self._log('fault', **{k: bool(v) for k, v in kv.items() if k in self.fault})
+            return dict(self.fault)
+
+    # ---------- 狀態 ----------
+    def state(self):
+        with self.lock:
+            now = self.clock()
+            return {
+                'show_id': self.s['show_id'], 'phase': self.phase, 'controller': self.controller,
+                'cue_id': self.cue_id, 'scene': self.scene, 'show_time': round(self.show_time, 2),
+                'last_safe': self.last_safe,
+                'held': self.held['kind'] if self.held else None,
+                'lease': ({'holder': self.lease['holder'], 'expires_in': round(self.lease['expires'] - now, 1)} if self.lease else None),
+                'budget': dict(self.budget),
+                'match': {'active': self.match['active'], 'result': self.match['result'],
+                          'silent_s': round(now - self.match['last_event'], 1) if self.match['active'] else None},
+                'disabled_props': sorted(self.disabled_props),
+                'fault': dict(self.fault),
+            }
+
+    def handovers_view(self):
+        with self.lock:
+            return list(self.handovers)
+
+    def log_view(self, after=0):
+        with self.lock:
+            return self.events_log[after:]

@@ -1,0 +1,143 @@
+"""節目腳本 schema 與驗證。只接受 registry.json 登記過的資源 ID；未知欄位、未知 ID 一律失敗。"""
+import json
+import re
+from pathlib import Path
+
+HERE = Path(__file__).parent
+REGISTRY = json.loads((HERE / 'registry.json').read_text(encoding='utf-8'))
+MAX_LINE = 60
+TOP_KEYS = {'show_id', 'version', 'cues', 'events', 'sudden'}
+CUE_KEYS = {'id', 'time', 'scene', 'line', 'mood', 'pose', 'prop', 'sfx', 'duration', 'voice',
+            'fallback', 'when', 'needs', 'start_match', 'safe', 'end'}
+LINE_KEYS = {'line', 'mood', 'pose', 'prop', 'sfx', 'duration', 'voice'}
+VOICE_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\.(mp3|ogg|wav)$')
+EVENT_KEYS = {'cooldown', 'lines'}
+EVENT_NAMES = {'eat_streak', 'prize', 'contested', 'blade_start', 'blade_end', 'blade_slash',
+               'blade_head', 'blade_clash', 'crash_wall', 'crash_self', 'crash_rival', 'crash_head_on'}
+SUDDEN = {
+    'viewer_question': {'ack', 'fallback', 'timeout_s', 'ack_s', 'answer_s'},
+    'game_stall': {'stall_s', 'first', 'second', 'after_reload', 'giveup', 'giveup_cue', 'reload_timeout_s', 'wake_timeout_s'},
+    'prop_fail': {'timeout_s', 'first', 'second'},
+}
+WHEN_KEYS = {'result', 'close'}
+
+
+class ScriptError(ValueError):
+    pass
+
+
+def _check_line(obj, where, errors, need_line=True):
+    if not isinstance(obj, dict):
+        errors.append(f'{where}: 必須是物件'); return
+    extra = set(obj) - LINE_KEYS
+    if extra: errors.append(f'{where}: 未知欄位 {sorted(extra)}')
+    if need_line:
+        t = obj.get('line')
+        if not isinstance(t, str) or not 0 < len(t) <= MAX_LINE:
+            errors.append(f'{where}: line 必須是 1～{MAX_LINE} 字的字串')
+    if 'mood' in obj and obj['mood'] not in REGISTRY['moods']:
+        errors.append(f'{where}: 未知 mood {obj["mood"]!r}')
+    if 'pose' in obj and obj['pose'] is not None and obj['pose'] not in REGISTRY['poses']:
+        errors.append(f'{where}: 未知 pose {obj["pose"]!r}')
+    if obj.get('prop') is not None and obj['prop'] not in REGISTRY['props']:
+        errors.append(f'{where}: 未知 prop {obj["prop"]!r}')
+    if obj.get('sfx') is not None and obj['sfx'] not in REGISTRY['sfx']:
+        errors.append(f'{where}: 未知 sfx {obj["sfx"]!r}')
+    if obj.get('voice') is not None and not (isinstance(obj['voice'], str) and VOICE_RE.match(obj['voice'])):
+        errors.append(f'{where}: voice 只能是本機檔名（英數、底線、連字號 + mp3/ogg/wav）')
+    d = obj.get('duration', 0)
+    if not isinstance(d, (int, float)) or d < 0 or d > 60:
+        errors.append(f'{where}: duration 須為 0～60 秒')
+
+
+def validate(data):
+    """回傳錯誤清單；空清單代表通過。"""
+    errors = []
+    if not isinstance(data, dict):
+        return ['腳本必須是 JSON 物件']
+    extra = set(data) - TOP_KEYS - {'_說明'}
+    if extra: errors.append(f'未知頂層欄位 {sorted(extra)}')
+    if not isinstance(data.get('show_id'), str) or not data.get('show_id'):
+        errors.append('缺少 show_id')
+    if data.get('version') != 1:
+        errors.append('version 必須是 1')
+    cues = data.get('cues')
+    if not isinstance(cues, list) or not cues:
+        return errors + ['cues 必須是非空陣列']
+    ids = set()
+    for i, c in enumerate(cues):
+        w = f'cues[{i}]'
+        if not isinstance(c, dict):
+            errors.append(f'{w}: 必須是物件'); continue
+        extra = set(c) - CUE_KEYS
+        if extra: errors.append(f'{w}: 未知欄位 {sorted(extra)}')
+        cid = c.get('id')
+        if not isinstance(cid, str) or not cid:
+            errors.append(f'{w}: 缺少 id')
+        elif cid in ids:
+            errors.append(f'{w}: id 重複 {cid!r}')
+        else:
+            ids.add(cid)
+            w = f'cue {cid}'
+        t = c.get('time')
+        if not isinstance(t, (int, float)) or t < 0:
+            errors.append(f'{w}: time 須為非負數')
+        if c.get('scene', 'main') not in REGISTRY['scenes']:
+            errors.append(f'{w}: 未知 scene {c.get("scene")!r}')
+        if c.get('line') is not None:
+            _check_line({k: v for k, v in c.items() if k in LINE_KEYS}, w, errors)
+        if c.get('when') is not None:
+            wh = c['when']
+            if not isinstance(wh, dict) or set(wh) - WHEN_KEYS:
+                errors.append(f'{w}: when 只能含 result、close')
+            elif 'result' in wh and wh['result'] not in ('p1', 'p2', 'draw'):
+                errors.append(f'{w}: when.result 只能是 p1、p2、draw')
+        if c.get('needs') not in (None, 'match_result'):
+            errors.append(f'{w}: needs 只能是 match_result')
+    for c in cues:
+        if isinstance(c, dict) and c.get('fallback') is not None and c['fallback'] not in ids:
+            errors.append(f'cue {c.get("id")}: fallback 指向不存在的 cue {c["fallback"]!r}')
+    times = [c.get('time') for c in cues if isinstance(c, dict) and isinstance(c.get('time'), (int, float))]
+    if times != sorted(times):
+        errors.append('cues 的 time 必須依序遞增（分支用 when 條件，不靠亂序）')
+
+    events = data.get('events', {})
+    if not isinstance(events, dict):
+        errors.append('events 必須是物件')
+    else:
+        for name, spec in events.items():
+            if name not in EVENT_NAMES:
+                errors.append(f'未知事件名稱 {name!r}'); continue
+            if not isinstance(spec, dict) or set(spec) - EVENT_KEYS:
+                errors.append(f'events.{name}: 欄位錯誤'); continue
+            if not isinstance(spec.get('lines'), list) or not spec['lines']:
+                errors.append(f'events.{name}: lines 須為非空陣列')
+            for j, ln in enumerate(spec.get('lines') or []):
+                _check_line(ln, f'events.{name}.lines[{j}]', errors)
+
+    sudden = data.get('sudden', {})
+    if not isinstance(sudden, dict) or set(sudden) - set(SUDDEN):
+        errors.append('sudden 只能含 viewer_question、game_stall、prop_fail')
+    else:
+        for kind, spec in sudden.items():
+            if not isinstance(spec, dict) or set(spec) - SUDDEN[kind]:
+                errors.append(f'sudden.{kind}: 欄位錯誤'); continue
+            for k, v in spec.items():
+                if k in ('first', 'second', 'after_reload', 'giveup', 'ack', 'fallback'):
+                    items = v if isinstance(v, list) else [v]
+                    if k == 'fallback' and not isinstance(v, list): errors.append(f'sudden.{kind}.fallback 須為陣列'); continue
+                    for j, ln in enumerate(items):
+                        _check_line(ln, f'sudden.{kind}.{k}[{j}]', errors)
+                elif k == 'giveup_cue':
+                    if v not in ids: errors.append(f'sudden.{kind}.giveup_cue 指向不存在的 cue {v!r}')
+                elif not isinstance(v, (int, float)) or v < 0:
+                    errors.append(f'sudden.{kind}.{k} 須為非負數')
+    return errors
+
+
+def load(path_or_dict):
+    data = path_or_dict if isinstance(path_or_dict, dict) else json.loads(Path(path_or_dict).read_text(encoding='utf-8'))
+    errs = validate(data)
+    if errs:
+        raise ScriptError('；'.join(errs))
+    return data

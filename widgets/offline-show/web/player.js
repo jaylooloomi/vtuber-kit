@@ -1,0 +1,201 @@
+// 離線主播播出頁：只照伺服器送來的指令演出。不碰模型、不連外網。
+// 遊戲與主持人沿用 ai-host 的檔案（以 /shared/ 引用，未修改）。
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const now = () => performance.now() / 1000;
+  const FAULT = { game_freeze: false, reload_fail: false, prop_no_receipt: false };
+  window.__FAULT = FAULT;
+  let seq = 0, capTimer = 0, talkUntil = 0, mood = 'calm', moodAt = 0, hb = 0, pendingReload = null;
+  let G = null, W = null, matchOn = false, hookedFor = null;
+
+  async function getJSON(p) { const r = await fetch(p, { cache: 'no-store' }); return r.json(); }
+  function post(p, body) {
+    return fetch(p, { method: 'POST', headers: { 'X-Show-Control': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body) }).then((r) => r.json()).catch(() => ({}));
+  }
+  const ack = (s, status, reason = '') => post('/api/ack', { seq: s, status, reason });
+
+  // ---- 場景 ----
+  function setScene(name) { document.body.dataset.scene = name; }
+
+  // ---- 字幕（嘴型依字幕時間動） ----
+  function caption(text, m, dur) {
+    const c = $('cap');
+    c.textContent = text;
+    c.classList.add('on');
+    mood = m || 'calm'; moodAt = now();
+    talkUntil = now() + (dur || 4);
+    clearTimeout(capTimer);
+    capTimer = setTimeout(() => { if (now() >= talkUntil - 0.05) c.classList.remove('on'); }, (dur || 4) * 1000 + 50);
+  }
+
+  // ---- 語音：有本機檔就播，沒有就靜音（只看字幕） ----
+  let voiceEl = null;
+  function playVoice(name) {
+    if (voiceEl) { voiceEl.pause(); voiceEl = null; }
+    if (!name) return;
+    const a = new Audio('/voice/' + name);
+    a.onerror = () => { /* 沒有檔就靜音 */ };
+    a.play().catch(() => {});
+    voiceEl = a;
+  }
+
+  // ---- 遊戲（沿用 ai-host 的做法：電腦對電腦，小青由 bot0 控制） ----
+  function slowHost() {
+    const w = $('host').contentWindow;
+    if (!w || !w.Anime25D) return setTimeout(slowHost, 150);
+    const raf = w.requestAnimationFrame.bind(w);
+    w.requestAnimationFrame = (cb) => raf(() => raf(cb));
+  }
+  slowHost();
+
+  function setupGame() {
+    W = $('game').contentWindow;
+    const A = W.__APEX__;
+    if (!A || !W.document.querySelector('#hud')) return setTimeout(setupGame, 150);
+    if (hookedFor === A) return;          // 同一個遊戲文件只掛一次 hook
+    hookedFor = A;
+    G = A; const g = A.game;
+    A.bot0 = new g.bot.constructor(0, 'medium');
+    const up = g.bot.update.bind(g.bot);
+    g.bot.update = (x, dt) => { up(x, dt); A.bot0.update(x, dt); };
+    const gu = g.update.bind(g);
+    let gl = 0;
+    g.update = () => {
+      if (FAULT.game_freeze) { gl = 0; return; }   // 模擬卡住：遊戲真的不動
+      const t = now(); let d = Math.min(0.3, gl ? t - gl : 0.016); gl = t;
+      while (d > 1e-4) { const h = Math.min(0.05, d); gu(h); d -= h; }
+    };
+    g.pause = () => {};
+    const ev = g.onEvent;
+    g.onEvent = (t, d) => { ev(t, d || {}); try { forward(t, d || {}); } catch (e) { console.error(e); } };
+    A.lite = (on) => { const w = A.world; w._r ??= w.render.bind(w); w.render = on ? () => w.renderer.render(w.scene, A.cameraRig.camera) : w._r; };
+    A.lite(true);
+    A.ui.showPause = () => {};
+    for (let i = 0; i < 4 && A.cameraRig.mode !== 'tactical'; i++) A.ui.h.onCameraToggle();
+    if (pendingReload) {
+      const s = pendingReload; pendingReload = null;
+      if (FAULT.reload_fail) { ack(s, 'failed', '模擬：重開失敗'); return; }
+      begin(); ack(s, 'done');
+    }
+  }
+
+  function begin() {
+    const u = G.ui;
+    u.store.players = 'bot'; u.players = 'bot';
+    u.botDiff = Math.random() < 0.5 ? 'medium' : 'hard';
+    u.h.onStart(u.mode, 'standard', true, u.botDiff);
+    G.bot0.reset(u.botDiff);
+    matchOn = true;
+    document.body.classList.add('game-on');   // 比賽開始才露出遊戲畫面，之前是黑底
+    post('/api/game', { name: 'start', data: {} });
+  }
+
+  function reloadGame(s) {
+    pendingReload = s; matchOn = false;
+    document.body.classList.remove('game-on');
+    $('game').src = '/shared/snake.html?r=' + Date.now();
+  }
+
+  function forward(t, d) {
+    if (FAULT.game_freeze) return;
+    if (t === 'matchEnd') {
+      matchOn = false;
+      const p = G.game.players;
+      const winner = d.winner === 0 ? 'p1' : d.winner === 1 ? 'p2' : 'draw';
+      const margin = Math.abs((p[0].score || 0) - (p[1].score || 0));
+      return post('/api/game', { name: 'matchEnd', data: { winner, margin } });
+    }
+    const N = ['小青', '小粉'], nm = (i) => N[i] || '';
+    let name = t, names = {};
+    if (t === 'eat') {
+      if (d.contested) name = 'contested';
+      else if (d.food && d.food.type === 'prism') name = 'prize';
+      else if ((d.combo || 0) >= 4) name = 'eat_streak';
+      else return;
+      names = { a: nm(d.playerId), b: nm(1 - d.playerId) };
+    } else if (t === 'crash') {
+      const m = { wall: 'wall', self: 'self', rival: 'rival', headOn: 'headOn' };
+      name = 'crash:' + (m[d.cause] || 'wall');
+      names = { a: nm(d.playerId), b: nm(1 - d.playerId) };
+    } else if (t === 'bladeSlash' || t === 'bladeHeadCut') {
+      names = { a: nm(d.attackerId), b: nm(d.victimId) };
+    } else if (t === 'bladeStart' || t === 'bladeEnd') {
+      names = { a: nm(d.playerId), b: nm(1 - d.playerId) };
+    } else if (!['start', 'bladeClash'].includes(t)) {
+      return;
+    }
+    post('/api/game', { name, data: names });
+  }
+
+  // 每秒送一次「還活著」：遊戲卡住時，伺服器會看到沉默超過 5 秒
+  setInterval(() => { if (matchOn && G && !FAULT.game_freeze) post('/api/game', { name: 'alive', data: {} }); }, 1000);
+
+  // ---- 主持人表情與嘴型 ----
+  const CH = new BroadcastChannel('anime25d-camera');
+  setInterval(() => {
+    const t = now(), talk = t < talkUntil ? 1 : 0;
+    const e = Math.max(0, 1 - (t - moodAt) / 3.5);
+    const wow = mood === 'wow' ? e : 0, oops = mood === 'oops' ? e : 0, joy = mood === 'joy' ? e : 0;
+    const mic = talk ? Math.abs(Math.sin(t * 11) * 0.8 + Math.sin(t * 7) * 0.2) : 0;
+    const look = talk && Math.sin(t * 0.7) > -0.2 ? 0 : -0.55;
+    CH.postMessage({ type: 'face', at: Date.now(), cam: { live: true, ax: look * 0.75 + Math.sin(t * 0.9) * 0.08,
+      ay: Math.sin(t * 1.3) * 0.07 + mic * 0.16 - oops * 0.25, az: Math.sin(t * 0.6) * 0.12 + wow * 0.22 * Math.sin(t * 5) + oops * 0.22,
+      eL: 1 - joy * 0.25, eR: 1 - joy * 0.25, mo: 0, ex: look * 0.9, ey: 0, br: wow * 0.9 + joy * 0.4 - oops * 0.35,
+      mf: joy * 0.7 + 0.15 - oops * 0.4, mic, micw: Math.sin(t * 9) * 0.3 * mic } });
+  }, 40);
+
+  // ---- 指令輪詢與回執 ----
+  async function handle(d) {
+    switch (d.kind) {
+      case 'scene': setScene(d.scene); break;
+      case 'subtitle': caption(d.text, d.mood, d.duration); playVoice(d.voice); break;
+      case 'clear_subtitle': $('cap').classList.remove('on'); talkUntil = 0; break;
+      case 'start_match': begin(); break;
+      case 'reload_game': reloadGame(d.seq); break;
+      case 'fx': {
+        if (FAULT.prop_no_receipt) break;   // 模擬：道具沒有回執
+        $('fx').textContent = '✦'; setTimeout(() => { $('fx').textContent = ''; }, 900);
+        ack(d.seq, 'done');
+        break;
+      }
+      default: break;
+    }
+  }
+  async function pump() {
+    window.__pumps = (window.__pumps || 0) + 1;
+    try {
+      const list = await getJSON('/api/next?after=' + seq);
+      for (const d of list) {
+        seq = Math.max(seq, d.seq);
+        try { await handle(d); } catch (e) { console.error('directive ' + d.kind + ' failed: ' + (e && e.message)); }
+      }
+    } catch (e) { /* 伺服器暫時連不上就下一輪再試 */ }
+    setTimeout(pump, 200);
+  }
+  async function pollState() {
+    try {
+      const s = await getJSON('/api/state');
+      Object.assign(FAULT, s.fault || {});
+      if (s.phase === 'ready') $('start').hidden = false; else $('start').hidden = true;
+    } catch (e) { /* 忽略 */ }
+    setTimeout(pollState, 500);
+  }
+
+  // ---- 安全畫面：純 DOM 計時，不依賴遊戲或模型 ----
+  setInterval(() => {
+    const d = new Date(), p = (n, w = 2) => String(n).padStart(w, '0');
+    $('clock').textContent = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${Math.floor(d.getMilliseconds() / 100)}`;
+  }, 100);
+  setInterval(() => { hb++; $('hbn').textContent = hb; post('/api/heartbeat', { scene: document.body.dataset.scene }); }, 1000);
+
+  $('start').onclick = async () => {
+    $('start').hidden = true;
+    await post('/api/start', {});
+  };
+  $('game').addEventListener('load', setupGame);
+  setupGame();
+  pump();
+  pollState();
+})();

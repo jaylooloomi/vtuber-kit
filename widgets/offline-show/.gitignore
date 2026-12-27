@@ -1,0 +1,5 @@
+rehearsal-local/
+*.mp4
+*.webm
+*.log.jsonl
+__pycache__/
