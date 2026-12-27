@@ -123,25 +123,41 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 - `registry.json` 的 `sfx` 目前全部 `file: null`（無素材），播放時回執 `skipped`，原因「無素材」。
 - `props` 目前全部是 `unavailable`（ai-host 畫面沒有特效模組），回執 `skipped`，台詞照常播出。
 
-## 接手演練（c）手動步驟
+## 接手演練（c）
 
-目標：遊戲卡住，重開也失敗 → 程式喚醒導播 → 導播接手、清除故障、重開、交還 → 節目演到結尾。
+目標：遊戲卡住，重開也失敗 → 程式通知導播 → 導播接手、清除故障、重開、交還 → 節目演到結尾。
 
-1. 設定喚醒指令（換成你自己的喚醒程式，參數陣列，不經 shell）。程式只會把事件 ID 放進環境變數 `OFFLINE_SHOW_EVENT_ID`，不會放觀眾留言：
+### 主要做法：watch 值班，recover 接手
+
+1. 設定外部喚醒指令（換成你自己的喚醒程式，參數陣列，不經 shell）。只有值班心跳中斷或通知後 20 秒無人接手才會執行，程式只放事件 ID 在環境變數 `OFFLINE_SHOW_EVENT_ID`，不會放觀眾留言。沒設定就照備援流程走，不會失敗：
    `OFFLINE_SHOW_WAKE_CMD='["<喚醒程式>", "<參數>"]'`（PowerShell 用 `$env:OFFLINE_SHOW_WAKE_CMD = '...'`）
-2. 啟動錄影與伺服器（一次一場，固定埠讓 CLI 連得上）。`--plan c` 會在第 40 秒注入「遊戲凍結 + 重開失敗」，之後故障由導播自己清除：
-   `python tools/rehearse.py --run c --plan c --script rehearsal-local/show-v1.json --sim --port 8777 --max-s 420`
+2. 啟動伺服器與錄影（一次一場，固定埠讓 CLI 連得上）。`--plan c` 會在第 40 秒注入「遊戲凍結 + 重開失敗」，之後故障由導播自己清除：
+   `python tools/rehearse.py --run <名稱> --plan c --script rehearsal-local/show-v1.json --sim --port 8777 --max-s 420`
    錄影端會自動開始演出（按鈕只在主持人與遊戲都載入後才出現）。
-3. 等程式喚醒導播（畫面是備援畫面：主持人與字幕；F1、F2 播完後重開失敗，之後等導播）。另開一個終端機，設定 `OFFLINE_SHOW_PORT=8777`：
+3. 導播在開演前就開始值班，另開一個終端機，設定 `OFFLINE_SHOW_PORT=8777`：
+   `python control.py watch --timeout 7000`
+   等它印出 `waiting_director` 的 JSON 並以結束碼 0 結束（異常時備援畫面已在播）。
+4. 接手：
+   `python control.py recover --by director`（預設回到比賽開始的 cue；要指定用 `--to <cue>`）
+   它依序：取得 lease（已持有就略過）→ `reload_game` 等回執 → `goto_cue` → `release`，每步印出回執與耗時。任一步失敗就停下，保留 lease 與備援畫面，回傳非零結束碼，**不會 release，也不會自動清除模擬故障**。
+5. 整理時間戳與秒數（順序不對會以非零結束碼結束）：
+   `python tools/c_timeline.py rehearsal-local/runs/<名稱>/show.jsonl rehearsal-local/runs/<名稱>/result.json`
+   秒數有三行：「發現異常 → take」（從遊戲沉默觸發算）、「通知 → take」（從程式通知導播算）、「take → release」，並標明喚醒方式（watch 或 external）。
+
+任何時候要緊急停止：`python control.py stop`。
+
+### 備援：手動五步
+
+若 `watch` 或 `recover` 不能用（例如指令出錯），照下面手動做。不需要續期：每個有效指令都會自動續期；若中途停住超過 `--ttl` 秒，程式會自動收回並再喚醒一次（同一事件只一次）。
+
+1. 等程式喚醒導播（畫面是備援畫面：主持人與字幕；F1、F2 播完後重開失敗，之後等導播）。另開一個終端機，設定 `OFFLINE_SHOW_PORT=8777`：
    `python control.py take --by director --ttl 60`
    `python control.py sim-fault --clear`（模擬故障解除）
    `python control.py reload_game`
    `python control.py goto_cue --cue B4`（從 B4 重新開始比賽）
    `python control.py release`（沒指定 `--to`，從 goto_cue 的 B4 接回）
-4. 不需要續期：每個有效指令都會自動續期；若中途停住超過 `--ttl` 秒，程式會自動收回並再喚醒一次（同一事件只一次）。
-5. 任何時候要緊急停止：`python control.py stop`。
-6. 整理時間戳與順序檢查（順序不對會以非零結束碼結束）：
-   `python tools/c_timeline.py rehearsal-local/runs/c/show.jsonl rehearsal-local/runs/c/result.json`
+2. 緊急停止：`python control.py stop`。
+3. 整理時間戳與順序檢查：同上方第 5 步。
 
 `tools/c_timeline.py` 列出：觸發、備援畫面、重開失敗、喚醒送出、take、第一個指令、reload 完成、goto、release、比賽重新開始、結尾，並檢查順序。自動化的假導播流程見 `tools/fake_director.py`（只透過本機 `control.py`，紀錄寫到 `OFFLINE_SHOW_DIRECTOR_LOG`）；`python tools/rehearse.py --run c-dry --plan c --sim --wake-cmd '[...,"tools/fake_director.py"]'` 會用它跑一次（輸出在 `rehearsal-local/runs/c-dry/`）。
 
@@ -153,6 +169,7 @@ python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
+python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
 ```
 
 前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。五個測試檔可以平行執行，整組約 30 秒內跑完。

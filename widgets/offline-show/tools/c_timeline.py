@@ -47,7 +47,6 @@ def main(log_path, result_path=None):
         ('緊急停止', stop),
     ]
     t0 = trigger['t'] if trigger else None
-    abnormal = reload_fail or trigger   # 異常的時刻：重開失敗（沒有值班時就是喚醒點）
     print(f'{"事件":<20}{"牆鐘時間":<22}{"相對觸發":>10}  說明')
     for name, rec in rows:
         if rec is None:
@@ -57,9 +56,12 @@ def main(log_path, result_path=None):
         note = rec.get('note') or rec.get('cmd') or rec.get('reason') or rec.get('to') or rec.get('scene') or ''
         print(f'{name:<20}{rec["wall"]:<22}{rel:>10}  {note}')
 
-    # 接手與交還的秒數（標明喚醒方式）
-    if abnormal and take:
-        print(f'異常 → take：{take["t"] - abnormal["t"]:.2f} 秒（喚醒方式：{(wake or {}).get("method") or "無"}）')
+    # 接手與交還的秒數（標明喚醒方式）：發現異常（遊戲沉默觸發）、通知、take、release
+    method = (wake or {}).get('method') or '無'
+    if trigger and take:
+        print(f'發現異常 → take：{take["t"] - trigger["t"]:.2f} 秒（喚醒方式：{method}）')
+    if wake and take:
+        print(f'通知 → take：{take["t"] - wake["t"]:.2f} 秒（喚醒方式：{method}）')
     if take and release:
         print(f'take → release：{release["t"] - take["t"]:.2f} 秒')
     # 順序檢查：c-dry 要求的完整流程都要出現，且時間遞增
