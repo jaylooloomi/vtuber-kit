@@ -52,8 +52,9 @@ MARK_RGB = (255, 0, 255)   # 同步標記（web/player.js 的 __mark）的顏色
 MARK_MIN_FRAMES = 5        # 標記至少要連續這麼多格才算數（約 400 毫秒）
 
 
-def marker_first_frame(video):
-    """在錄影裡找同步標記第一次出現的影片時間（秒）。找不到就丟例外，不退回舊算法。"""
+def marker_times(video):
+    """在錄影裡找出每一個同步標記（洋紅方塊）的影片時間（秒，取標記第一格與前一格的中點）。
+    沒有任何標記就丟例外，不退回舊算法。回傳依時間排序的清單。"""
     import numpy as np
     pts_out = subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pts_time',
                               '-of', 'default=nw=1:nk=1', str(video)], capture_output=True, text=True, timeout=600)
@@ -83,11 +84,13 @@ def marker_first_frame(video):
         proc.wait()
     if not hits:
         raise RuntimeError('錄影裡找不到同步標記（洋紅色方塊），無法對齊影片時間')
-    k = hits[0]
-    if k >= len(pts):
-        raise RuntimeError('同步標記的格數與時間戳對不上')
-    # 取前一格與標記第一格的中點（與 tools/av_sync.py 的字幕出現時刻取法相同）
-    return pts[k] if k == 0 else (pts[k - 1] + pts[k]) / 2
+    out = []
+    for k in hits:
+        if k >= len(pts):
+            raise RuntimeError('同步標記的格數與時間戳對不上')
+        # 取前一格與標記第一格的中點（與 tools/av_sync.py 的字幕出現時刻取法相同）
+        out.append(pts[k] if k == 0 else (pts[k - 1] + pts[k]) / 2)
+    return out
 
 
 def voice_timeline(logs, to_video, trim):
@@ -213,7 +216,7 @@ def run(a):
                     ready = True; break
                 page.wait_for_timeout(200)
             result['ready'] = ready
-            # 同步標記：瀏覽器時鐘記下標記亮起的時刻，之後在影片裡找到同一格（見 marker_first_frame）
+            # 同步標記：瀏覽器時鐘記下標記亮起的時刻，之後在影片裡找到同一格（見 marker_times）
             mark_client_ms = int(page.evaluate('() => window.__mark()'))
             result['mark_client_ms'] = mark_client_ms
             page.wait_for_timeout(2000)
@@ -237,6 +240,7 @@ def run(a):
                 # (c-dry)：卡住同時重開失敗 → 喚醒假導播 → 假導播清除故障、reload_game、goto、release
                 plan = [(40.0, 'fault', {'game_freeze': True, 'reload_fail': True}, 'c-stall')]
             end_seen = None
+            end_mark_client_ms = None
             try:
                 while time.time() - t0 < a.max_s:
                     el = time.time() - t0
@@ -262,6 +266,8 @@ def run(a):
                         injections.append({'at': round(el, 2), 'what': 'fault_clear', 'arg': 'game_freeze'})
                     if st['phase'] == 'ending' and end_seen is None:
                         end_seen = time.time()
+                        # 結束的同步標記：與開頭標記一起決定整段時間軸的斜率（量到的，不假設時鐘同速）
+                        end_mark_client_ms = int(page.evaluate('() => window.__mark()'))
                     if end_seen and time.time() - end_seen > END_HOLD_S:
                         break
                     if st['phase'] == 'stopped':
@@ -278,6 +284,7 @@ def run(a):
             result['injections'] = injections
             result['ended'] = end_seen is not None
             result['end_seen_client_ms'] = int(end_seen * 1000) if end_seen else None
+            result['mark_end_client_ms'] = end_mark_client_ms
             try:
                 page.wait_for_timeout(1000)
                 video = page.video
@@ -315,9 +322,13 @@ def run(a):
     if webm.exists():
         mp4 = out / f'{a.run}.mp4'
         silent = out / f'{a.run}-silent.mp4'
-        # 影片時間對應：同步標記第一格 = 瀏覽器時鐘 mark_client_ms；其他時間用毫秒差換算（不假設錄影起點）
+        # 影片時間對應：開頭標記 = (mark_client_ms, 影片秒)，結尾標記 = (mark_end_client_ms, 影片秒)；
+        # 兩點之間用線性對應，所以瀏覽器時鐘與錄影時鐘有多少漂移都在這一段量出來，不假設同速
         try:
-            marker_video = marker_first_frame(webm)
+            found = marker_times(webm)
+            if len(found) < 2 or result.get('mark_end_client_ms') is None:
+                raise RuntimeError(f'同步標記應有開頭與結尾兩個，找到 {len(found)} 個')
+            marker_video, marker_end_video = found[0], found[-1]
         except RuntimeError as e:   # 找不到標記：保留錄影與紀錄，不產出未對齊的 mp4
             marker_video = None
             result['run_error'] = f'對齊失敗：{e}'
@@ -325,9 +336,13 @@ def run(a):
             result['mp4'] = None
         else:
             mark_ms = result['mark_client_ms']
+            end_ms = result['mark_end_client_ms']
+            scale = (marker_end_video - marker_video) / ((end_ms - mark_ms) / 1000)   # 影片秒 / 瀏覽器秒
 
             def to_video(client_ms):
-                return marker_video + (client_ms - mark_ms) / 1000
+                return marker_video + (client_ms - mark_ms) / 1000 * scale
+            result['marker_end_video_s'] = round(marker_end_video, 3)
+            result['clock_scale'] = round(scale, 6)
             trim = max(0.0, to_video(result['t0_client_ms']) - 0.3)     # 正式影片從開始前 0.3 秒起算
             tail = to_video(result['end_seen_client_ms']) + 1.0 if result.get('end_seen_client_ms') else None
             result['marker_video_s'] = round(marker_video, 3)
