@@ -33,6 +33,13 @@ TTL_DEFAULT = 60
 CONTROL_CMDS = ['take', 'renew', 'release', 'goto_cue', 'say', 'scene', 'reload_game', 'restart_show', 'stop']
 
 
+class ServerDown(Exception):
+    """連不上伺服器（沒開、埠號不對、中途斷線）。"""
+
+
+EXIT_SERVER_DOWN = 5
+
+
 def req(method, path, body=None, timeout=15):
     data = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, method=method)
@@ -44,6 +51,8 @@ def req(method, path, body=None, timeout=15):
             return json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         return {'error': e.code, 'body': e.read().decode('utf-8', 'replace')[:200]}
+    except (urllib.error.URLError, OSError) as e:
+        raise ServerDown(str(getattr(e, 'reason', e)))
 
 
 def load_lease():
@@ -168,6 +177,10 @@ def cmd_recover(by, to, step_timeout=30.0):
     st = try_req('GET', '/api/state')
     if st is None:
         return finish(False, 'connect')
+    # 0) 預先檢查：recover 只在備援或安全畫面執行（異常時備援已在播）。正常畫面上直接接手，失敗時就沒有備援可保留。
+    if st.get('controller') != 'director' and st.get('scene') not in ('fallback', 'safe'):
+        record('precheck', 'failed', time.time(), reason=f'目前畫面是 {st.get("scene")}，不是備援或安全畫面，recover 拒絕接手')
+        return finish(False, 'precheck')
     # 1) take：已持有有效 lease 就略過，不重複接手
     t0 = time.time()
     if st.get('controller') == 'director' and load_lease():
@@ -234,6 +247,14 @@ def main(argv=None):
     f = sub.add_parser('sim-fault'); f.add_argument('--game-freeze', action='store_true'); f.add_argument('--reload-fail', action='store_true')
     f.add_argument('--prop-no-receipt', action='store_true'); f.add_argument('--clear', action='store_true')
     a = ap.parse_args(argv)
+    try:
+        return _dispatch(a)
+    except ServerDown as e:
+        print(f'無法連上伺服器 {BASE}（{e}）。確認伺服器已啟動，且 OFFLINE_SHOW_PORT 是 {PORT}。', file=sys.stderr)
+        return EXIT_SERVER_DOWN
+
+
+def _dispatch(a):
     if a.op == 'watch':
         return cmd_watch(a.timeout)
     if a.op == 'recover':

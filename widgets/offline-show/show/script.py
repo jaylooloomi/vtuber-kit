@@ -23,6 +23,12 @@ SUDDEN = {
     'prop_fail': {'timeout_s', 'first', 'second'},
 }
 WHEN_KEYS = {'result', 'close', 'tie'}
+# 引擎會直接取用的備援台詞（不論是否有預設值都必填）；game_stall.second 只在有設定時播放，所以不在此列
+REQUIRED_SUDDEN = {
+    'viewer_question': ('ack', 'fallback'),
+    'game_stall': ('first', 'after_reload', 'giveup'),
+    'prop_fail': ('first', 'second'),
+}
 
 
 class ScriptError(ValueError):
@@ -130,10 +136,24 @@ def validate(data):
             for j, ln in enumerate(spec.get('lines') or []):
                 _check_line(ln, f'events.{name}.lines[{j}]', errors)
 
-    sudden = data.get('sudden', {})
+    sudden = data.get('sudden')
+    if sudden is None:
+        errors.append('缺少 sudden（突發事件備援台詞是必填）')
+        sudden = {}
     if not isinstance(sudden, dict) or set(sudden) - set(SUDDEN):
         errors.append('sudden 只能含 viewer_question、game_stall、prop_fail')
     else:
+        # 程式會用到的備援台詞：缺漏、為空或型別不對都要擋下，不能等到演出中才拋例外或換成佔位台詞
+        for kind, keys in REQUIRED_SUDDEN.items():
+            spec = sudden.get(kind)
+            if not isinstance(spec, dict):
+                errors.append(f'sudden.{kind} 缺少（必填）')
+                continue
+            for key in keys:
+                if key not in spec:
+                    errors.append(f'sudden.{kind}.{key} 缺少（必填）')
+                elif key == 'fallback' and (not isinstance(spec[key], list) or not spec[key]):
+                    errors.append(f'sudden.{kind}.fallback 須為非空陣列')
         for kind, spec in sudden.items():
             if not isinstance(spec, dict) or set(spec) - SUDDEN[kind]:
                 errors.append(f'sudden.{kind}: 欄位錯誤'); continue

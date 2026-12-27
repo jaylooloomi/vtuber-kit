@@ -109,5 +109,20 @@ class ControlCliEndToEnd(unittest.TestCase):
         self.assertEqual(r['status'], 'failed')
 
 
+class ServerDownTests(unittest.TestCase):
+    """驗收：伺服器沒開時 control.py status 要給一行看得懂的錯誤，並以非 0 結束，不可印 traceback。"""
+
+    def test_status_with_server_down_is_one_line_and_nonzero(self):
+        s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()   # 這個埠沒有人聽
+        env = dict(os.environ, OFFLINE_SHOW_PORT=str(port), PYTHONIOENCODING='utf-8')
+        p = subprocess.run([sys.executable, str(HERE / 'control.py'), 'status'], capture_output=True,
+                           env=env, timeout=30)
+        err = p.stderr.decode('utf-8', 'replace')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn('Traceback', err)
+        self.assertEqual(len([l for l in err.splitlines() if l.strip()]), 1, err)
+        self.assertIn('伺服器', err)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

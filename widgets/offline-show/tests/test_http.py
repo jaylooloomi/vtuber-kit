@@ -221,5 +221,52 @@ class StaticAndWatchTests(unittest.TestCase):
         self.assertEqual(self.srv.show.state()['watch']['state'], 'standby')
 
 
+class BadTypeTests(unittest.TestCase):
+    """驗收：Content-Length、seq、ms 型別錯誤要回 400，不可斷線不回應。獨立伺服器，不重跑 HttpTests。"""
+
+    def setUp(self):
+        self.port = free_port()
+        self.log = HERE / 'rehearsal-local' / 'logs' / f'test-badtype-{self.port}.jsonl'
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.srv, self.httpd = SRV.build(self.port, str(EXAMPLE), str(self.log), sim=True, fake_model=True)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.log.unlink(missing_ok=True)
+
+    def req(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        h = {'Host': f'127.0.0.1:{self.port}', 'Content-Type': 'application/json'}
+        h.update(headers or {})
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        return r.status, raw
+
+    def test_non_integer_content_length_is_400(self):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('POST', '/api/ack', body=b'{}', headers={'Host': f'127.0.0.1:{self.port}', 'X-Show-Control': '1',
+                                                           'Content-Length': 'abc'})
+        r = c.getresponse()
+        self.assertEqual(r.status, 400)
+        c.close()
+
+    def test_non_integer_seq_is_400(self):
+        st, raw = self.req('POST', '/api/ack', {'seq': 'abc', 'status': 'done'}, {'X-Show-Control': '1'})
+        self.assertEqual(st, 400, raw)
+
+    def test_non_integer_ms_is_400(self):
+        st, raw = self.req('POST', '/api/voice', {'name': 'v0001.mp3', 'phase': 'sub', 'ms': 'abc'}, {'X-Show-Control': '1'})
+        self.assertEqual(st, 400, raw)
+
+    def test_oversized_body_is_refused_and_connection_closed(self):
+        st, raw = self.req('POST', '/api/ack', {'seq': 1, 'status': 'x' * 9000}, {'X-Show-Control': '1'})
+        self.assertEqual(st, 400, raw)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

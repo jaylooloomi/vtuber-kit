@@ -191,8 +191,13 @@ def make_handler(srv):
         def do_POST(self):
             if not self._host_ok() or not self._origin_ok() or self.headers.get('X-Show-Control') != '1':
                 return self._send(403, {'error': 'forbidden'})
-            n = int(self.headers.get('Content-Length') or 0)
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                self.close_connection = True   # 長度不明，不能再讀下一個請求
+                return self._send(400, {'error': 'body'})
             if not 0 < n <= 8192:
+                self.close_connection = True   # 沒讀完的 body 會讓下一個請求錯位，直接關連線
                 return self._send(400, {'error': 'body'})
             try:
                 d = json.loads(self.rfile.read(n).decode('utf-8'))
@@ -207,7 +212,11 @@ def make_handler(srv):
             if p == '/api/control':
                 return self._send(200, sh.command(d))
             if p == '/api/ack':
-                return self._send(200, sh.ack(int(d.get('seq', -1)), str(d.get('status', '')), str(d.get('reason', ''))[:80]))
+                try:
+                    seq = int(d.get('seq', -1))
+                except (TypeError, ValueError):
+                    return self._send(400, {'error': 'seq'})
+                return self._send(200, sh.ack(seq, str(d.get('status', '')), str(d.get('reason', ''))[:80]))
             if p == '/api/game':
                 name = str(d.get('name', ''))[:32]
                 data = d.get('data') if isinstance(d.get('data'), dict) else {}
@@ -228,7 +237,11 @@ def make_handler(srv):
                 phase = str(d.get('phase', ''))[:8]
                 if phase not in ('sub', 'start', 'end', 'cut', 'error', 'blocked'):   # sub：字幕顯示的瀏覽器時間
                     return self._send(400, {'error': 'phase'})
-                sh._log('voice', name=name, phase=phase, client_ms=int(d.get('ms') or 0))
+                try:
+                    ms = int(d.get('ms') or 0)
+                except (TypeError, ValueError):
+                    return self._send(400, {'error': 'ms'})
+                sh._log('voice', name=name, phase=phase, client_ms=ms)
                 return self._send(200, {'ok': True})
             if srv.sim and p == '/api/sim/question':
                 return self._send(200, sh.viewer_question(str(d.get('event_id', '')), str(d.get('text', ''))[:100]))

@@ -25,6 +25,7 @@ LEASE_CMDS = WHITELIST - {'take', 'stop'}
 DEFAULT_LINE_S = 4.0
 VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
 VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
+TICK_HALT_N = 5   # 計時連續失敗這麼多次就進安全畫面
 PLACEHOLDER = {'line': '（未設定台詞）', 'mood': 'calm'}   # 腳本漏寫突發事件台詞時才會出現
 EVENT_COOLDOWN_S = 8.0
 WATCH_STALE_S = 3.0     # 值班的 watch 心跳超過這麼久沒有回報，就視為值班中斷，改用外部喚醒
@@ -65,6 +66,8 @@ class Show:
         self.ask = ask
         self.log_path = Path(log_path) if log_path else None
         self.lock = threading.RLock()
+        self._tick_errors = 0
+        self._game_start_logged = False
         self.lease_ttl = lease_ttl
         self.cmd_timeout = cmd_timeout
         self.wake_timeout = wake_timeout if wake_timeout is not None else self.sud.get('game_stall', {}).get('wake_timeout_s', 120)
@@ -220,6 +223,7 @@ class Show:
             self.last_safe = cid
         if cue.get('start_match'):
             self.match = {'active': True, 'last_event': now, 'result': None}
+            self._game_start_logged = False   # 新的一場：下一次 start 才記一筆
             self._send('start_match', now)
             self._log('match_start', cue=cid)
         self._scene(cue.get('scene', 'main'), now)
@@ -305,25 +309,46 @@ class Show:
 
     # ---------- 時間推進 ----------
     def tick(self):
+        """計時推進。單次例外只留紀錄；連續 TICK_HALT_N 次失敗就進安全畫面、喚醒導播一次，不默默停住。"""
         with self.lock:
-            now = self.clock()
-            dt = (now - self.last_tick) if self.last_tick is not None else 0.0
-            self.last_tick = now
-            self._expire_waits(now)
-            self._expire_lease(now)
-            if self.phase == 'running':
-                self.show_time += dt
-                self._emit_due(now)
-                if self.phase == 'running' and self.match['active']:
-                    stall_s = self.sud.get('game_stall', {}).get('stall_s', 5)
-                    if now - self.match['last_event'] > stall_s:
-                        self._start_stall(now)
-            if self.held:
-                self._tick_held(now)
-            if self.phase == 'waiting_director' and self.held is None:
-                if now >= self._wake_deadline:
-                    self._giveup(now)
-            self._tick_watch(now)
+            try:
+                self._tick_inner(self.clock())
+                self._tick_errors = 0
+            except Exception as e:
+                self._tick_errors += 1
+                self._log('tick_error', err=type(e).__name__, n=self._tick_errors)
+                if self._tick_errors >= TICK_HALT_N and self.controller == 'program':
+                    self._halt_safe(self.clock(), type(e).__name__)
+
+    def _halt_safe(self, now, reason):
+        """計時連續失敗：安全畫面、等導播接手，只喚醒一次（同一次失敗不重複喚醒）。"""
+        self._log('halt_safe', reason=reason)
+        self.held = None
+        self.phase = 'waiting_director'
+        self._scene('safe', now)
+        self._wake_deadline = now + self.wake_timeout
+        self.director_event = f'halt-{self.stall_n}-{self._tick_errors}'
+        self._wake(self.director_event, now)
+        self._tick_errors = 0
+
+    def _tick_inner(self, now):
+        dt = (now - self.last_tick) if self.last_tick is not None else 0.0
+        self.last_tick = now
+        self._expire_waits(now)
+        self._expire_lease(now)
+        if self.phase == 'running':
+            self.show_time += dt
+            self._emit_due(now)
+            if self.phase == 'running' and self.match['active']:
+                stall_s = self.sud.get('game_stall', {}).get('stall_s', 5)
+                if now - self.match['last_event'] > stall_s:
+                    self._start_stall(now)
+        if self.held:
+            self._tick_held(now)
+        if self.phase == 'waiting_director' and self.held is None:
+            if now >= self._wake_deadline:
+                self._giveup(now)
+        self._tick_watch(now)
 
     def _tick_watch(self, now):
         wp = self.wake_pending
@@ -540,7 +565,7 @@ class Show:
                 self._log('cmd', cmd_id=c['cmd_id'], status='failed', reason='逾時')
 
     # ---------- 控制權與 lease ----------
-    def _expire_lease(self, now):
+    def _expire_lease(self, now, wake=True):
         if self.lease and now >= self.lease['expires']:
             old = self.lease
             self.lease = None
@@ -550,7 +575,8 @@ class Show:
             self._scene('safe', now)
             self.phase = 'waiting_director'
             self._wake_deadline = now + self.wake_timeout
-            self._wake(f'lease-{old["id"][:6]}', now)
+            if wake:   # 接手的指令會自己處理，這時不必再外部喚醒
+                self._wake(f'lease-{old["id"][:6]}', now)
 
     def _handover(self, frm, to, reason, now, by=None):
         rec = {'t': round(now, 3), 'from': frm, 'to': to, 'reason': reason, 'by': by or frm}
@@ -612,6 +638,7 @@ class Show:
         return x if TTL_MIN_S <= x <= TTL_MAX_S else None
 
     def _take(self, rec, payload, now):
+        self._expire_lease(now, wake=False)   # 先處理到期（留紀錄、切安全畫面），再判斷能不能接手
         if self.phase == 'stopped':
             rec.update(status='failed', reason='已緊急停止')
         elif self.controller == 'director' and self.lease and now < self.lease['expires']:
@@ -741,7 +768,9 @@ class Show:
                 return {'ok': True}
             if name == 'start':
                 self.match['last_event'] = now
-                self._log('game_start', source='browser')   # 每開始一局記一筆，驗收用
+                if not self._game_start_logged:   # 每場只記一筆（前端可能送兩次）
+                    self._game_start_logged = True
+                    self._log('game_start', source='browser')
                 return {'ok': True}
             if name in S.GAME_TRIGGERS:
                 # 觸發事件只記下來，由主線上等著它的 on_game cue 取用（同分與否在 data.tie）

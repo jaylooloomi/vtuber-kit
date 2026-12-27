@@ -654,5 +654,95 @@ class WatchWakeTests(unittest.TestCase):
         self.assertEqual(h.show.watch_report('bogus'), {'ok': False, 'reason': 'state'})
 
 
+class QaFixTests(unittest.TestCase):
+    """驗收必修：備援內容缺漏要擋、tick 連續失敗要留紀錄並進安全畫面、控制權到期要先處理、每場只記一筆 game_start。"""
+
+    def _data(self):
+        return json.loads(EXAMPLE.read_text(encoding='utf-8'))
+
+    def test_missing_fallback_is_rejected_with_field_name(self):
+        d = self._data()
+        del d['sudden']['viewer_question']['fallback']
+        errs = S.validate(d)
+        self.assertTrue(any('viewer_question' in e and 'fallback' in e for e in errs), errs)
+
+    def test_empty_fallback_list_is_rejected(self):
+        d = self._data()
+        d['sudden']['viewer_question']['fallback'] = []
+        errs = S.validate(d)
+        self.assertTrue(any('viewer_question' in e and 'fallback' in e for e in errs), errs)
+
+    def test_missing_required_sudden_lines_are_rejected(self):
+        for kind, key in [('viewer_question', 'ack'), ('game_stall', 'first'), ('game_stall', 'after_reload'),
+                          ('game_stall', 'giveup'), ('prop_fail', 'first'), ('prop_fail', 'second')]:
+            d = self._data()
+            del d['sudden'][kind][key]
+            errs = S.validate(d)
+            self.assertTrue(any(kind in e and key in e for e in errs), (kind, key, errs))
+
+    def test_fallback_line_must_be_a_valid_line_object(self):
+        d = self._data()
+        d['sudden']['viewer_question']['fallback'] = ['不是物件']
+        errs = S.validate(d)
+        self.assertTrue(any('fallback' in e for e in errs), errs)
+
+    def test_tick_failures_halt_to_safe_screen_and_wake_director(self):
+        h = Harness()
+        h.show.start()
+        real = h.show._tick_inner
+
+        def boom(now):
+            raise RuntimeError('壞掉的備援')
+        h.show._tick_inner = boom
+        for _ in range(12):
+            h.clock.t += 0.1
+            h.show.tick()        # 不得拋出例外，也不能默默停住
+        self.assertEqual(h.show.phase, 'waiting_director')
+        self.assertEqual(h.show.scene, 'safe')
+        self.assertEqual(len(h.wakes), 1)                     # 只喚醒一次
+        logs = [x['kind'] for x in h.show.log_view(0)]
+        self.assertIn('tick_error', logs)
+        self.assertIn('halt_safe', logs)
+        h.show._tick_inner = real
+
+    def test_single_tick_failure_does_not_halt(self):
+        h = Harness()
+        h.show.start()
+        real = h.show._tick_inner
+        calls = {'n': 0}
+
+        def once(now):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('一次就好')
+            return real(now)
+        h.show._tick_inner = once
+        h.step(1)
+        self.assertNotEqual(h.show.phase, 'waiting_director')
+        self.assertEqual(h.wakes, [])
+
+    def test_take_after_expiry_records_expiry_first_and_switches_safe(self):
+        h = Harness(lease_ttl=30.0)
+        h.show.start()
+        h.show.command(cmd('take', by='director', ttl=5))
+        h.clock.t += 5.05              # 到期了，但還沒有 tick
+        t = h.show.command(cmd('take', by='rival', ttl=30))
+        self.assertEqual(t['status'], 'done')
+        reasons = [x['reason'] for x in h.show.handovers]
+        self.assertIn('lease 過期未續', reasons)
+        self.assertLess(reasons.index('lease 過期未續'), len(reasons) - 1)   # 過期紀錄排在新接手之前
+        scenes = [d['scene'] for d in h.directives() if d['kind'] == 'scene']
+        self.assertIn('safe', scenes)
+        self.assertEqual(h.wakes, [])                   # 導播接手後不再外部喚醒
+
+    def test_game_start_logged_once_per_match(self):
+        h = Harness()
+        h.show.start()
+        h.show.game_event('start', {})
+        h.show.game_event('start', {})                  # 同一場的第二次送來（前端重複送出）
+        n = sum(1 for x in h.show.log_view(0) if x['kind'] == 'game_start')
+        self.assertEqual(n, 1)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
