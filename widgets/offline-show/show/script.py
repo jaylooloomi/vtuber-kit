@@ -15,7 +15,8 @@ LINE_KEYS = {'line', 'mood', 'pose', 'prop', 'sfx', 'duration', 'voice'}
 VOICE_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}\.(mp3|ogg|wav)$')
 EVENT_KEYS = {'cooldown', 'lines'}
 EVENT_NAMES = {'eat_streak', 'prize', 'contested', 'blade_start', 'blade_end', 'blade_slash',
-               'blade_head', 'blade_clash', 'crash_wall', 'crash_self', 'crash_rival', 'crash_head_on'}
+               'blade_head', 'blade_clash', 'crash_wall', 'crash_self', 'crash_rival', 'crash_head_on',
+               'lead_change'}
 SUDDEN = {
     'viewer_question': {'ack', 'fallback', 'timeout_s', 'ack_s', 'answer_s'},
     'game_stall': {'stall_s', 'first', 'second', 'after_reload', 'giveup', 'giveup_cue', 'reload_timeout_s', 'wake_timeout_s'},

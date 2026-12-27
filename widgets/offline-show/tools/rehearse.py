@@ -116,6 +116,12 @@ def run(a):
             api(port, 'GET', '/api/state'); break
         except Exception:
             time.sleep(0.1)
+    standby_proc = None
+    if a.standby:
+        # 值班：假導播跑 control.py watch，需要導播時自己跑 recover（不走外部喚醒指令）
+        senv = dict(env, OFFLINE_SHOW_DIRECTOR_LOG=str(out / 'fake-director.log'))
+        standby_proc = subprocess.Popen([sys.executable, str(HERE / 'tools' / 'fake_director.py'), '--standby'],
+                                        cwd=str(HERE), env=senv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     counts = {'local': 0, 'nonlocal': []}
     errors = []
     result = {'run': a.run, 'script': Path(a.script).name, 'port': port, 'sim': a.sim}
@@ -240,6 +246,8 @@ def run(a):
             except Exception:
                 pass
     finally:
+        if standby_proc is not None and standby_proc.poll() is None:
+            standby_proc.terminate()
         srv.terminate()
         try:
             srv.wait(timeout=5)
@@ -302,6 +310,7 @@ if __name__ == '__main__':
     ns.add_argument('--fake-model', action='store_true')
     ns.add_argument('--model-session', action='store_true', help='啟動常駐真模型（只給正式 (b)）')
     ns.add_argument('--wake-cmd', default='', help='喚醒指令的 JSON 陣列，例如 ["python","tools/fake_director.py"]')
+    ns.add_argument('--standby', action='store_true', help='值班：假導播以 watch＋recover 接手（不用外部喚醒指令）')
     ns.add_argument('--max-s', type=float, default=420)
     ns.add_argument('--port', type=int, default=0, help='固定埠（手動 (c) 時用，讓控制 CLI 能連上）')
     run(ns.parse_args())

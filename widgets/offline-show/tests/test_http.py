@@ -139,5 +139,87 @@ class HttpTests(unittest.TestCase):
             self.assertIn(k, c)
 
 
+class VoiceListTests(unittest.TestCase):
+    def test_voice_list_is_local_file_names_only(self):
+        from unittest import mock
+        fake = {'a': {'file': 'va123.mp3', 'sec': 1.0}, 'b': {'file': 'vb456.mp3', 'sec': 2.0}}
+        port = free_port()
+        log = HERE / 'rehearsal-local' / 'logs' / f'test-voices-{port}.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(SRV, 'load_voices', return_value=fake):
+            srv, httpd = SRV.build(port, str(EXAMPLE), str(log), sim=True, fake_model=True, voice=True)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            c.request('GET', '/api/voices', headers={'Host': f'127.0.0.1:{port}'})
+            r = c.getresponse()
+            body = json.loads(r.read().decode('utf-8'))
+            c.close()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(body, ['va123.mp3', 'vb456.mp3'])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            log.unlink(missing_ok=True)
+
+    def test_voice_list_empty_without_voice_flag(self):
+        port = free_port()
+        log = HERE / 'rehearsal-local' / 'logs' / f'test-voices-off-{port}.jsonl'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        srv, httpd = SRV.build(port, str(EXAMPLE), str(log), sim=True, fake_model=True)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            c.request('GET', '/api/voices', headers={'Host': f'127.0.0.1:{port}'})
+            r = c.getresponse()
+            self.assertEqual(json.loads(r.read().decode('utf-8')), [])
+            c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            log.unlink(missing_ok=True)
+
+
+class StaticAndWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.port = free_port()
+        self.log = HERE / 'rehearsal-local' / 'logs' / f'test-static-{self.port}.jsonl'
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.srv, self.httpd = SRV.build(self.port, str(EXAMPLE), str(self.log), sim=True, fake_model=True)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.log.unlink(missing_ok=True)
+
+    def _get(self, path):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('GET', path, headers={'Host': f'127.0.0.1:{self.port}'})
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return r.status, r.getheader('Content-Type'), body
+
+    def test_lead_js_is_served(self):
+        status, ctype, body = self._get('/lead.js')
+        self.assertEqual(status, 200)
+        self.assertIn('javascript', ctype)
+        self.assertIn(b'LeadChange', body)
+
+    def test_watch_heartbeat_needs_control_header_and_sets_state(self):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('POST', '/api/watch', body=json.dumps({'state': 'standby'}),
+                  headers={'Host': f'127.0.0.1:{self.port}', 'Content-Type': 'application/json'})
+        self.assertEqual(c.getresponse().status, 403)   # 沒有 X-Show-Control 不接受
+        c.close()
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('POST', '/api/watch', body=json.dumps({'state': 'standby'}),
+                  headers={'Host': f'127.0.0.1:{self.port}', 'Content-Type': 'application/json', 'X-Show-Control': '1'})
+        self.assertEqual(json.loads(c.getresponse().read().decode('utf-8')), {'ok': True})
+        c.close()
+        self.assertEqual(self.srv.show.state()['watch']['state'], 'standby')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

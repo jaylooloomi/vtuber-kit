@@ -25,7 +25,8 @@ from show import model  # noqa: E402
 
 SHARED = (HERE.parent / 'ai-host' / 'web').resolve()   # 只讀引用，不複製、不修改
 VOICE_DIR = (HERE / 'rehearsal-local' / 'voice').resolve()   # 本機語音檔，不進版控
-STATIC = {'/': 'index.html', '/index.html': 'index.html', '/player.js': 'player.js', '/player.css': 'player.css'}
+STATIC = {'/': 'index.html', '/index.html': 'index.html', '/player.js': 'player.js', '/player.css': 'player.css',
+          '/lead.js': 'lead.js'}
 SHARED_FILES = {'/shared/snake.html': 'snake.html'}
 MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
         '.json': 'application/json; charset=utf-8', '.psd': 'application/octet-stream', '.png': 'image/png',
@@ -88,6 +89,7 @@ class Server:
             ask = self.session.ask
         voices = load_voices() if voice else {}
         self.voice_count = len(voices)
+        self.voice_files = sorted({v['file'] for v in voices.values()})   # 播出頁開演前預先載入的清單
         self.show = Show(self.script, clock=time.monotonic, ask=ask, log_path=log_path,
                          lease_ttl=lease_ttl, wake_timeout=wake_timeout, voices=voices)
         self.last_hb = None
@@ -164,6 +166,8 @@ def make_handler(srv):
                 return self._file(target)
             if p == '/api/state':
                 return self._send(200, srv.show.state())
+            if p == '/api/voices':
+                return self._send(200, srv.voice_files)   # 只列出本機檔名，不連網
             if p == '/api/next':
                 after = int(q['after']) if q.get('after', '').isdigit() else 0
                 return self._send(200, srv.show.next_directives(after))
@@ -197,6 +201,9 @@ def make_handler(srv):
                 return self._send(400, {'error': 'json'})
             p = urlparse(self.path).path
             sh = srv.show
+            if p == '/api/watch':
+                # 值班 watch 的心跳／通知：只登記，不接手
+                return self._send(200, sh.watch_report(str(d.get('state', '')), (str(d.get('event') or '')[:64] or None)))
             if p == '/api/control':
                 return self._send(200, sh.command(d))
             if p == '/api/ack':

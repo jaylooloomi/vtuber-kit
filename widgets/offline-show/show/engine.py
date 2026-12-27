@@ -27,6 +27,8 @@ VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
 VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
 PLACEHOLDER = {'line': '（未設定台詞）', 'mood': 'calm'}   # 腳本漏寫突發事件台詞時才會出現
 EVENT_COOLDOWN_S = 8.0
+WATCH_STALE_S = 3.0     # 值班的 watch 心跳超過這麼久沒有回報，就視為值班中斷，改用外部喚醒
+WATCH_TAKE_S = 20.0      # 值班已通知後，這麼久內沒人 take，就改用外部喚醒
 TTL_DEFAULT_S = 60.0    # take 沒帶 --ttl 時的 lease 長度
 TTL_MIN_S, TTL_MAX_S = 5.0, 120.0
 
@@ -97,6 +99,9 @@ class Show:
         self.fault = {'game_freeze': False, 'reload_fail': False, 'prop_no_receipt': False}
         self.start_cursor = self._find_start_cursor()
         self._wake_deadline = 0.0
+        self.watch = None            # 值班登記：{'state': 'standby'|'notified', 'last': 時間, 'event': 事件 ID}
+        self.wake_pending = None     # 已交給值班的喚醒：{'event': ..., 'since': ...}
+        self.director_event = None   # 目前等導播的突發事件 ID
         self.stall_n = 0
 
     # ---------- 紀錄 ----------
@@ -318,6 +323,19 @@ class Show:
             if self.phase == 'waiting_director' and self.held is None:
                 if now >= self._wake_deadline:
                     self._giveup(now)
+            self._tick_watch(now)
+
+    def _tick_watch(self, now):
+        wp = self.wake_pending
+        if wp is None:
+            return
+        if self.controller == 'director' or self.phase != 'waiting_director':
+            self.wake_pending = None   # 導播已接手，或事件已結束
+            return
+        w = self.watch
+        gone = w is None or (w['state'] == 'standby' and now - w['last'] > WATCH_STALE_S)
+        if gone or now - wp['since'] >= WATCH_TAKE_S:
+            self._external_wake(wp['event'], now)
 
     # ---------- 突發事件：觀眾提問 ----------
     def viewer_question(self, event_id, text):
@@ -445,14 +463,38 @@ class Show:
         self.phase = 'waiting_director'
         self._scene('fallback', now)   # 等導播時仍看得到主持人與字幕（F2 不被蓋掉）
         self._wake_deadline = now + self.wake_timeout
+        self.director_event = h['event']
         self._wake(h['event'], now)
 
+    def _watch_present(self, now):
+        w = self.watch
+        return bool(w and w['state'] == 'standby' and now - w['last'] <= WATCH_STALE_S)
+
     def _wake(self, event_id, now):
+        """每個事件最多叫醒一次。有人值班就交給值班（watch 結束＝通知導播）；沒人值班就直接叫外部喚醒。"""
         if event_id in self.woken:
             return
         self.woken.add(event_id)
+        if self._watch_present(now):
+            self.wake_pending = {'event': event_id, 'since': now}
+            self._log('wake', event_id=event_id, sent=True, method='watch',
+                      note='值班中，等導播接手；20 秒內沒人接手才叫外部喚醒')
+            return
+        self._external_wake(event_id, now)
+
+    def _external_wake(self, event_id, now):
         ok = self.wake_fn(event_id)
-        self._log('wake', event_id=event_id, sent=bool(ok), note='' if ok else '未設定喚醒指令，照備援流程走')
+        self.wake_pending = None
+        self._log('wake', event_id=event_id, sent=bool(ok), method='external',
+                  note='' if ok else '未設定喚醒指令，照備援流程走')
+
+    def watch_report(self, state, event=None):
+        """值班 watch 的心跳（standby）與通知（notified）。只登記，不接手。"""
+        with self.lock:
+            if state not in ('standby', 'notified'):
+                return {'ok': False, 'reason': 'state'}
+            self.watch = {'state': state, 'last': self.clock(), 'event': event}
+            return {'ok': True}
 
     def _giveup(self, now):
         g = self.sud.get('game_stall', {})
@@ -681,6 +723,7 @@ class Show:
         'bladeStart': 'blade_start', 'bladeEnd': 'blade_end', 'bladeSlash': 'blade_slash',
         'bladeHeadCut': 'blade_head', 'bladeClash': 'blade_clash',
         'crash:wall': 'crash_wall', 'crash:self': 'crash_self', 'crash:rival': 'crash_rival', 'crash:headOn': 'crash_head_on',
+        'leadChange': 'lead_change',   # 播出頁比較分數算出來的（遊戲本身不發這個事件）
     }
 
     def game_event(self, name, data=None):
@@ -698,6 +741,7 @@ class Show:
                 return {'ok': True}
             if name == 'start':
                 self.match['last_event'] = now
+                self._log('game_start', source='browser')   # 每開始一局記一筆，驗收用
                 return {'ok': True}
             if name in S.GAME_TRIGGERS:
                 # 觸發事件只記下來，由主線上等著它的 on_game cue 取用（同分與否在 data.tie）
@@ -758,6 +802,10 @@ class Show:
                           'silent_s': round(now - self.match['last_event'], 1) if self.match['active'] else None},
                 'disabled_props': sorted(self.disabled_props),
                 'fault': dict(self.fault),
+                'start_cue': self.order[self.start_cursor],
+                'director_event': self.director_event if self.phase == 'waiting_director' else None,
+                'wake_pending': self.wake_pending['event'] if self.wake_pending else None,
+                'watch': ({'state': self.watch['state'], 'age_s': round(now - self.watch['last'], 1)} if self.watch else None),
             }
 
     def handovers_view(self):

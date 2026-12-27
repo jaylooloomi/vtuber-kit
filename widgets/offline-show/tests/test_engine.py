@@ -550,5 +550,109 @@ class ControlFixTests(unittest.TestCase):
         self.assertEqual(st['scene'], 'fallback')
 
 
+class LeadChangeTests(unittest.TestCase):
+    """領先易主：播出頁比較分數後送 leadChange，伺服器用 {a}＝新領先者、{b}＝被反超者 套台詞。"""
+
+    def _harness(self):
+        data = json.loads(EXAMPLE.read_text(encoding='utf-8'))
+        data['events']['lead_change'] = {'cooldown': 8, 'lines': [
+            {'line': '欸，{a}什麼時候跑到前面的？', 'mood': 'wow'},
+            {'line': '{b}被反超了，我剛剛還在誇你。', 'mood': 'wow'}]}
+        h = Harness(script=data)
+        h.show.start()
+        while h.show.speaking_until > h.clock():   # 等前面的台詞播完，才輪到事件台詞
+            h.step(0.25)
+        return h
+
+    def test_lead_change_names_new_leader_and_overtaken(self):
+        h = self._harness()
+        r = h.show.game_event('leadChange', {'a': '小粉', 'b': '小青'})
+        self.assertEqual(r.get('line'), 'lead_change')
+        self.assertIn('欸，小粉什麼時候跑到前面的？', h.texts())
+
+    def test_lead_change_cooldown_skips_repeat(self):
+        h = self._harness()
+        r1 = h.show.game_event('leadChange', {'a': '小粉', 'b': '小青'})
+        self.assertEqual(r1.get('line'), 'lead_change')
+        self.assertGreater(h.show.event_cool['lead_change'], h.clock())   # 冷卻已設定
+        r2 = h.show.game_event('leadChange', {'a': '小青', 'b': '小粉'})   # 剛播完一句，立刻再來
+        self.assertTrue(r2.get('skipped'))
+        self.assertNotIn('line', r2)
+
+    def test_lead_change_respects_busy_mainline(self):
+        h = self._harness()
+        h.show.game_event('leadChange', {'a': '小粉', 'b': '小青'})   # 這句還在播
+        r = h.show.game_event('leadChange', {'a': '小青', 'b': '小粉'})
+        self.assertTrue(r.get('skipped'))
+        self.assertNotIn('欸，小青什麼時候跑到前面的？', h.texts())
+
+
+def _stall_to_waiting(h, beat=None, beat_steps=40):
+    """從開演走到「重開失敗、等導播」（共 20 秒：前 9 秒正常，之後遊戲沉默、重開失敗）。
+    beat 若有給，前 beat_steps 個半秒送一次值班心跳；之後不再送（模擬值班中斷）。"""
+    h.show.start()
+    for i in range(40):
+        if i == 18:
+            h.alive = False
+        if beat and i < beat_steps:
+            beat()
+        h.step(0.5)
+    h.ack_all('failed', kind='reload_game')
+    h.step(0.2)
+    assert h.show.state()['phase'] == 'waiting_director', h.show.state()['phase']
+
+
+class WatchWakeTests(unittest.TestCase):
+    """值班：有人值班就交給 watch（不叫外部）；值班中斷超過 3 秒或通知後 20 秒沒人接手，才叫外部一次。"""
+
+    def _wake_methods(self, h):
+        return [e.get('method') for e in h.show.log_view() if e.get('kind') == 'wake']
+
+    def test_watcher_present_defers_then_external_after_20s(self):
+        h = Harness()
+        beat = lambda: h.show.watch_report('standby')
+        _stall_to_waiting(h, beat=beat, beat_steps=40)
+        self.assertEqual(h.wakes, [])                       # 值班中：不叫外部
+        self.assertEqual(self._wake_methods(h), ['watch'])
+        st = h.show.state()
+        self.assertEqual(st['wake_pending'], st['director_event'])
+        self.assertEqual(st['watch']['state'], 'standby')
+        h.show.watch_report('notified', st['director_event'])   # watch 已通知後結束
+        h.step(19)
+        self.assertEqual(h.wakes, [])                       # 還沒滿 20 秒
+        h.step(2)
+        self.assertEqual(len(h.wakes), 1)                   # 20 秒內沒人接手 → 外部喚醒一次
+        self.assertEqual(self._wake_methods(h), ['watch', 'external'])
+        h.step(20)
+        self.assertEqual(len(h.wakes), 1)                   # 同一事件不重複
+
+    def test_stale_watch_heartbeat_falls_back_at_once(self):
+        h = Harness()
+        _stall_to_waiting(h, beat=lambda: h.show.watch_report('standby'), beat_steps=4)   # 心跳在開頭就停了
+        self.assertEqual(len(h.wakes), 1)
+        self.assertEqual(self._wake_methods(h), ['external'])
+
+    def test_no_watch_at_all_is_external_immediately(self):
+        h = Harness()
+        _stall_to_waiting(h)
+        self.assertEqual(len(h.wakes), 1)
+        self.assertEqual(self._wake_methods(h), ['external'])
+
+    def test_take_cancels_pending_watch_wake(self):
+        h = Harness()
+        beat = lambda: h.show.watch_report('standby')
+        _stall_to_waiting(h, beat=beat, beat_steps=40)
+        self.assertEqual(h.show.state()['wake_pending'] is not None, True)
+        t = h.show.command(cmd('take', by='director', cmd_id='tk-watch'))
+        self.assertEqual(t['status'], 'done')
+        h.step(25)
+        self.assertEqual(h.wakes, [])                       # 導播已接手，不再叫外部
+        self.assertIsNone(h.show.state()['wake_pending'])
+
+    def test_watch_report_rejects_unknown_state(self):
+        h = Harness()
+        self.assertEqual(h.show.watch_report('bogus'), {'ok': False, 'reason': 'state'})
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

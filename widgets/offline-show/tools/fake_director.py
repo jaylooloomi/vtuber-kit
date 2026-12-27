@@ -1,6 +1,9 @@
-"""假導播（只給 (c-dry) 與測試）。伺服器以 OFFLINE_SHOW_WAKE_CMD 啟動它，每個事件只會被喚醒一次。
+"""假導播（只給 (c-dry) 與測試）。
 
-依序：take → 清除故障（sim-fault --clear）→ reload_game（等播出頁回報）→ goto_cue B4 → release。
+兩種模式：
+- 預設（外部喚醒）：伺服器以 OFFLINE_SHOW_WAKE_CMD 啟動它，每個事件只會被喚醒一次。
+  依序：take → 清除故障（sim-fault --clear）→ reload_game（等播出頁回報）→ goto_cue B4 → release。
+- --standby（值班）：先跑 control.py watch（只觀察）；它一結束（代表需要導播）就清除故障、跑 control.py recover。
 只透過本機 control.py 與 127.0.0.1 操作，不連外。紀錄寫到 OFFLINE_SHOW_DIRECTOR_LOG（預設 rehearsal-local/fake-director.log）。
 """
 import json
@@ -39,7 +42,25 @@ def api(path):
         return json.loads(r.read().decode('utf-8'))
 
 
+def standby():
+    """值班模式：watch 通知 → 假導播清除故障並 recover。"""
+    log('值班開始（watch）')
+    w = subprocess.run([sys.executable, str(CTL), 'watch', '--timeout', os.environ.get('OFFLINE_SHOW_WATCH_TIMEOUT', '7000')],
+                       capture_output=True, text=True, encoding='utf-8', timeout=7300)
+    log(f'watch 結束碼 {w.returncode}')
+    if w.returncode != 0:
+        return w.returncode
+    ctl('sim-fault', '--clear')
+    p = subprocess.run([sys.executable, str(CTL), 'recover', '--by', 'fake-director'],
+                       capture_output=True, text=True, encoding='utf-8', timeout=300)
+    log(f'recover 結束碼 {p.returncode}')
+    log(p.stdout[-800:])
+    return p.returncode
+
+
 def main():
+    if '--standby' in sys.argv:
+        return standby()
     log(f'喚醒 event={os.environ.get("OFFLINE_SHOW_EVENT_ID", "?")}')
     time.sleep(3)   # 導播看一眼畫面的時間
     t = ctl('take', '--by', 'fake-director', '--ttl', '60')

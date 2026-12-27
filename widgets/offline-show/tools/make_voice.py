@@ -103,7 +103,21 @@ def main(paths):
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
     info = {t: {'file': fname(t), 'slot': s, 'rate': RATES[0], 'sec': None, 'overflow': False} for t, s in items.items()}
     stats = {'lines': len(info), 'requests': 0, 'retries': 0, 'failures': 0, 'stopped': None}
-    pending = [(info[t]['file'], t, RATES[0]) for t in info]
+    # 沿用上一次已產好、檔案還在、而且放得下格子的句子（同一句不重複請求）
+    prev = {}
+    rp = VOICE_DIR / 'voice-report.json'
+    if rp.exists():
+        prev = {r['file']: r for r in json.loads(rp.read_text(encoding='utf-8'))}
+    reused = 0
+    for t, v in info.items():
+        old = prev.get(v['file'])
+        if old and not old.get('overflow') and (VOICE_DIR / v['file']).exists():
+            sec = mp3_seconds(VOICE_DIR / v['file'])
+            if sec + GAP_S <= v['slot']:
+                v.update(rate=old['rate'], sec=round(sec, 2))
+                reused += 1
+    pending = [(info[t]['file'], t, RATES[0]) for t in info if info[t]['sec'] is None]
+    print(f'沿用已產好的 {reused} 句，需要重新產生 {len(pending)} 句')
     try:
         for i, rate in enumerate(RATES):
             if not pending:

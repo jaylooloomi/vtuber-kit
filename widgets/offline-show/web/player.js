@@ -44,12 +44,33 @@
 
   // ---- 語音：有本機檔就播，沒有就靜音（只看字幕） ----
   let voiceEl = null, voiceName = null;
+  const voiceCache = {};   // 檔名 → 預先載入好的 Audio 元素
+  let voicesReady = false;
+  // 開演前把所有本機語音載入（只讀本機 /voice/，不連網）；全部就緒或逾時才露出「開始演出」
+  async function preloadVoices() {
+    try {
+      const list = await getJSON('/api/voices');
+      await Promise.all(list.map((name) => new Promise((resolve) => {
+        const a = new Audio();
+        a.preload = 'auto';
+        const done = () => resolve();
+        a.oncanplaythrough = done; a.onerror = done;
+        setTimeout(done, 15000);
+        voiceCache[name] = a;
+        a.src = '/voice/' + name;
+        a.load();
+      })));
+    } catch (e) { /* 沒有語音清單就照常（全部靜音加字幕） */ }
+    voicesReady = true;
+  }
   // 語音的實際開始、結束、被切掉，用瀏覽器時鐘回報給伺服器（紀錄裡的 client_ms）
   const logVoice = (name, phase) => post('/api/voice', { name, phase, ms: Date.now() });
   function playVoice(name) {
     if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
     if (!name) return;
-    const a = new Audio('/voice/' + name);
+    // 開演前已預先載入（preloadVoices），直接用同一個元素從頭播，避免第一次播放時才解碼而晚到
+    let a = voiceCache[name];
+    if (a && a.readyState >= 2) { a.currentTime = 0; } else { a = new Audio('/voice/' + name); voiceCache[name] = a; }
     voiceName = name;
     logVoice(name, 'sub');   // 字幕顯示的時間（與播放開始的時間差就是音字同步的誤差）
     a.onplay = () => logVoice(name, 'start');
@@ -101,7 +122,8 @@
     if (pendingReload) {
       const s = pendingReload; pendingReload = null;
       if (FAULT.reload_fail) { ack(s, 'failed', '模擬：重開失敗'); return; }
-      begin(); ack(s, 'done');
+      // 重開成功只代表遊戲載入好了，不開始比賽：畫面留在備援，由 B4 的 start_match 開始唯一一次比賽
+      ack(s, 'done');
     }
   }
 
@@ -114,8 +136,23 @@
     matchOn = true;
     everStarted = true; setTitleSub();
     document.body.classList.add('game-on');   // 比賽開始才露出遊戲畫面，之前是黑底
+    leadState = { leader: null };
     post('/api/game', { name: 'start', data: {} });
   }
+
+  // 領先易主：遊戲不發事件，這裡比較雙方分數（遲滯見 web/lead.js）
+  let leadState = { leader: null };
+  setInterval(() => {
+    if (!matchOn || !G || !G.game || !window.LeadChange) return;
+    const p = G.game.players;
+    if (!p || !p[0] || !p[1]) return;
+    const r = window.LeadChange.leadStep(leadState, p[0].score, p[1].score);
+    leadState = r.state;
+    if (r.event) {
+      const N = ['小青', '小粉'];
+      post('/api/game', { name: 'leadChange', data: { a: N[r.event.newLeader], b: N[r.event.oldLeader] } });
+    }
+  }, 250);
 
   function reloadGame(s) {
     pendingReload = s; matchOn = false;
@@ -186,7 +223,8 @@
         if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
         break;
       }
-      case 'start_match': begin(); break;
+      // 延後 0.7 秒才開始比賽：讓 B4 的台詞先開口，避免遊戲開場的重負載拖慢語音起播
+      case 'start_match': setTimeout(begin, 700); break;
       case 'reload_game': reloadGame(d.seq); break;
       case 'fx': {
         if (FAULT.prop_no_receipt) break;   // 模擬：道具沒有回執
@@ -213,7 +251,7 @@
       const s = await getJSON('/api/state');
       Object.assign(FAULT, s.fault || {});
       // 只有主持人與遊戲都載入完成，且還沒開演，才露出「開始演出」
-      $('start').hidden = !(s.phase === 'ready' && G && hostReady());
+      $('start').hidden = !(s.phase === 'ready' && G && hostReady() && voicesReady);
     } catch (e) { /* 忽略 */ }
     setTimeout(pollState, 500);
   }
@@ -233,4 +271,5 @@
   setupGame();
   pump();
   pollState();
+  preloadVoices();
 })();

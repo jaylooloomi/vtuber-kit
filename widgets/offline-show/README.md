@@ -57,6 +57,20 @@ python control.py status | log | handovers
 - 每次交接寫入紀錄：時間、原因、前後擁有者。
 - 控制 CLI 的端到端測試（`tests/test_control_cli.py`）用真的子行程跑完 take → renew → scene → say → reload_game → release，再 take → stop。
 
+### 值班：watch 與 recover
+
+導播開演前就可以在背景值班，不用等事件發生才開始找指令。
+
+```bash
+python control.py watch [--timeout 7000]          # 只觀察、不 take；需要導播時印出摘要並結束
+python control.py recover --by director [--to C]  # 接手 → reload_game → goto_cue → release；任一步失敗就停下
+```
+
+- `watch`：每 0.5 秒讀一次狀態並送心跳（`POST /api/watch`）。進入 `waiting_director` 時印出精簡 JSON（事件 ID、場景、cue、最後安全 cue、故障旗標、最近幾筆相關紀錄、已等待秒數）並以結束碼 0 結束。結束碼：0 需要導播、2 節目正常結束、3 緊急停止、4 逾時、5 連不上伺服器（伺服器啟動前最多等 120 秒）。`watch` 只觀察，**不會自動 take**；輸出只含白名單欄位，不含觀眾留言原文。
+- `recover`：已持有有效 lease 就略過 take；reload_game 要等播出頁回執；沒給 `--to` 就用比賽開始的 cue（`start_cue`）。每一步印出回執與耗時。任一步失敗就停下，保留 lease 與備援畫面，回傳非零結束碼，**不會 release**。不會自動清除模擬故障。
+- 值班登記：有人值班時，突發事件的喚醒交給 watch（紀錄 `wake` 的 `method` 為 `watch`）。外部喚醒指令只在兩種情況執行（`method` 為 `external`）：值班心跳中斷超過 3 秒（或根本沒有值班），或 watch 已通知後 20 秒內沒有人接手。每個事件的喚醒最多一次。
+- 假導播值班版：`python tools/fake_director.py --standby`（`rehearse.py --standby` 會自動啟動）。watch 結束後清除模擬故障並跑 `recover`。
+
 ## 突發事件
 
 | 事件 | 偵測 | 處理 | 會不會叫模型 |
@@ -82,7 +96,7 @@ python control.py status | log | handovers
 
 ## 喚醒導播
 
-設定環境變數 `OFFLINE_SHOW_WAKE_CMD` 為 JSON 陣列，例如 `["<喚醒程式>", "<參數>"]`。程式以參數陣列執行（不經 shell），只帶事件 ID（放在環境變數 `OFFLINE_SHOW_EVENT_ID`），**絕不放觀眾留言**。沒設定就照備援流程走，不會失敗。
+（值班中有人接手時不會用到這裡，見「值班：watch 與 recover」。）設定環境變數 `OFFLINE_SHOW_WAKE_CMD` 為 JSON 陣列，例如 `["<喚醒程式>", "<參數>"]`。程式以參數陣列執行（不經 shell），只帶事件 ID（放在環境變數 `OFFLINE_SHOW_EVENT_ID`），**絕不放觀眾留言**。沒設定就照備援流程走，不會失敗。
 
 ## 安全
 
@@ -134,12 +148,14 @@ python control.py status | log | handovers
 ## 測試
 
 ```bash
-python tests/test_engine.py          # 流程：假時鐘，39 項
-python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位
+python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5），47 項
+python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch，13 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop
+python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）
+python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 ```
 
-前兩項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。三個測試檔可以平行執行。
+前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。五個測試檔可以平行執行，整組約 30 秒內跑完。
 
 ## 彩排錄影
 
@@ -148,6 +164,8 @@ python tools/make_voice.py rehearsal-local/show-v1.json rehearsal-local/show-v1-
 python tools/rehearse.py --run a --script rehearsal-local/show-v1.json --plan a              # 固定腳本，不啟動任何模型程序
 python tools/rehearse.py --run b --script rehearsal-local/show-v1-b.json --plan b --sim --model-session   # 三種突發事件，真模型只在這裡
 python tools/rehearse.py --run c-dry --script rehearsal-local/show-v1.json --plan c --sim --wake-cmd '["python","tools/fake_director.py"]'   # 假導播乾跑，不是 (c) 正式演練
+python tools/rehearse.py --run c-dry2 --script rehearsal-local/show-v1.json --plan c --sim --standby   # 假導播值班版（watch 常駐，異常時 recover），不是正式演練
+# 正式接手（由主人執行，輸出 runs/c2）：先在另一個終端機 `python control.py watch`，出現 waiting_director 後再執行 `python control.py recover --by director`
 python tools/check_audio.py rehearsal-local/runs/a                                           # 聲音驗證數字 → audio-check.json
 ```
 
@@ -164,5 +182,7 @@ python tools/check_audio.py rehearsal-local/runs/a                              
 - 語音：曉伊是 edge-tts（非官方介面）；能否用於公開或營利直播尚未確認，開播前要由主人決定。只用於本機彩排。
 - 語音只在開演前產檔。演出中若缺檔就靜音加字幕，不會臨時補產。
 - 字幕排隊：播出頁在上一句語音播放中收到新字幕時會等它播完才顯示，避免切掉語音（反應句如道具失敗、重開完成）。排隊的句子字幕與語音同時出現，但會比伺服器的計時晚，最長以上一句的長度為準。
-- 音字同步的實測：(a) 36 句中 36 句在 0.3 秒內（最大 0.011 秒）；(b) 49 句中 48 句在 0.3 秒內，有一句 0.47 秒（播放開始比字幕晚），原因未查明，可能是瀏覽器首次載入檔案。
+- 音字同步：播出頁開演前就把所有語音檔預先載入（`/api/voices`，`preload='auto'`），開始演出時只重設播放位置再播，不再臨時載入。舊版 (b) 有一句晚 0.47 秒，原因是遊戲開始時的載入與語音同時發生，已改為重開比賽延後 0.7 秒開始。修正後實測：a2 35 句中 35 句在 0.3 秒內（最大 0.008 秒）；b2 49 句中 49 句（最大 0.009 秒）；c-dry2 39 句中 39 句（最大 0.01 秒）。這些數字是播放紀錄與字幕時間的差，不是現場側錄。
+- 領先易主：遊戲本身不送出「換人領先」事件，播出頁是比較兩邊分數推導的。分差要到 2 分以上才算領先，換人後 8 秒內不重複觸發（冷卻）；分數不穩時靠分差門檻避免來回觸發。這假設分數是整數、同一局內分數不會倒退，若遊戲實際規則不同，要重新檢查。「領先易主」台詞是依完整台本補上缺的句子（經主人同意），既有台詞沒有改動；新句子的語音在開演前用曉伊產檔。
+- 重開比賽：重新載入遊戲只確認可用，仍停在備援畫面，只有 B4 的「開始比賽」會真的開賽（避免開兩次）。
 - 冷啟動模型：常駐的 claude 程序在第一次提問時超過 3 秒（實測 3.01 秒逾時，見 `rehearsal-local/probe-model.json`），因此第一則提問會落到備援句；之後的提問約 1 秒內回答。3 秒上限沒有放寬。

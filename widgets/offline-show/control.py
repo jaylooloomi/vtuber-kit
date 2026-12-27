@@ -8,6 +8,9 @@
   python control.py release --to C1             # 交還，從 C1 接回（沒指定就從 goto_cue 的 cue 接回）
   python control.py stop                        # 任何時候、不論誰有控制權都有效
   python control.py status | log | handovers
+值班（導播開演前在背景跑）：
+  python control.py watch [--timeout 7000]        # 只觀察、不 take；需要導播時印出摘要並以結束碼 0 結束
+  python control.py recover --by director [--to C] # take（已持有就略過）→ reload_game → goto_cue → release；任一步失敗就停下
 模擬（伺服器需 --sim）：
   python control.py sim-question --event q1 --text "主播你是 AI 嗎？"
   python control.py sim-fault --game-freeze --reload-fail     # 清除：sim-fault --clear
@@ -16,6 +19,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import uuid
 import urllib.error
 import urllib.request
@@ -59,11 +63,154 @@ def save_lease(lease_id):
         LEASE_FILE.write_text(json.dumps({'lease': lease_id}), encoding='utf-8')
 
 
-def send(cmd, **fields):
-    body = {'cmd': cmd, 'cmd_id': uuid.uuid4().hex, **{k: v for k, v in fields.items() if v is not None}}
+def send(cmd, cmd_id=None, **fields):
+    body = {'cmd': cmd, 'cmd_id': cmd_id or uuid.uuid4().hex, **{k: v for k, v in fields.items() if v is not None}}
     if cmd not in ('take', 'stop'):
         body['lease'] = load_lease()
     return req('POST', '/api/control', body)
+
+
+# ---------- 值班：watch 與 recover ----------
+WATCH_EXIT = {'waiting_director': 0, 'ended': 2, 'stopped': 3, 'timeout': 4, 'unreachable': 5}
+WATCH_CONNECT_S = float(os.environ.get('OFFLINE_SHOW_WATCH_CONNECT_S') or 120)   # 伺服器尚未啟動時最多等這麼久（測試可縮短）
+RELATED = ('event', 'wake', 'reload', 'reload_game', 'cmd', 'handover', 'giveup', 'question',
+           'match_end', 'ending', 'stop', 'scene')
+KEEP_FIELDS = ('t', 'kind', 'event_id', 'event', 'status', 'reason', 'cmd', 'result', 'method', 'sent', 'scene', 'cue',
+               'kind_detail', 'note', 'count')
+
+
+def try_req(method, path, body=None, timeout=5):
+    """連不上伺服器時回傳 None（不丟例外），給 watch 用。"""
+    try:
+        data = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None
+        r = urllib.request.Request(BASE + path, data=data, method=method)
+        r.add_header('X-Show-Control', '1')
+        if data is not None:
+            r.add_header('Content-Type', 'application/json; charset=utf-8')
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def related_records(limit=10):
+    """最近幾筆相關紀錄；只留欄位白名單，不含任何留言文字。"""
+    log = try_req('GET', '/api/log') or []
+    rows = [x for x in log if isinstance(x, dict) and x.get('kind') in RELATED]
+    out = []
+    for x in rows[-limit:]:
+        out.append({k: x[k] for k in KEEP_FIELDS if k in x and k not in ('text',)})
+    return out
+
+
+def cmd_watch(timeout):
+    start = time.time()
+    seen = False
+    while True:
+        st = try_req('GET', '/api/state')
+        now = time.time()
+        if st is None:
+            if not seen and now - start < WATCH_CONNECT_S:
+                time.sleep(0.5); continue
+            return _watch_exit('unreachable', f'伺服器連不上（{"已連上過" if seen else "等了 120 秒仍未啟動"}）')
+        seen = True
+        try_req('POST', '/api/watch', {'state': 'standby'})   # 值班登記（心跳）
+        phase = st.get('phase')
+        if phase == 'waiting_director':
+            ev = st.get('director_event')
+            try_req('POST', '/api/watch', {'state': 'notified', 'event': ev})   # 通知已送出；之後 20 秒內要有人 take
+            out = {'result': 'waiting_director', 'event_id': ev, 'phase': phase, 'scene': st.get('scene'),
+                   'cue': st.get('cue_id'), 'last_safe': st.get('last_safe'), 'fault': st.get('fault'),
+                   'recent': related_records(), 'waited_s': round(now - start, 1)}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+        if phase == 'ending':
+            return _watch_exit('ended', '節目正常結束')
+        if phase == 'stopped':
+            return _watch_exit('stopped', '緊急停止')
+        if now - start >= timeout:
+            return _watch_exit('timeout', f'逾時（{timeout} 秒內沒有需要導播的事件）')
+        time.sleep(0.5)
+
+
+def _watch_exit(kind, reason):
+    print(json.dumps({'result': kind, 'exit': WATCH_EXIT[kind], 'reason': reason}, ensure_ascii=False, indent=2))
+    return WATCH_EXIT[kind]
+
+
+def wait_cmd(cmd_id, timeout=30.0):
+    """輪詢 /api/log，等這個 cmd_id 的最終結果（done／failed）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for x in (try_req('GET', '/api/log') or []):
+            if isinstance(x, dict) and x.get('kind') == 'cmd' and x.get('cmd_id') == cmd_id \
+                    and x.get('status') in ('done', 'failed', 'timeout'):
+                return x
+        time.sleep(0.25)
+    return {'status': 'timeout', 'reason': f'{timeout} 秒內沒有回執'}
+
+
+def cmd_recover(by, to, step_timeout=30.0):
+    steps, t_all = [], time.time()
+
+    def record(name, status, t0, **extra):
+        row = {'step': name, 'status': status, 'seconds': round(time.time() - t0, 2), **extra}
+        steps.append(row)
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+        return status
+
+    def finish(ok, failed_at=None):
+        out = {'ok': ok, 'failed_at': failed_at, 'seconds': round(time.time() - t_all, 2), 'steps': steps,
+               'lease_kept': ok is False}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
+
+    st = try_req('GET', '/api/state')
+    if st is None:
+        return finish(False, 'connect')
+    # 1) take：已持有有效 lease 就略過，不重複接手
+    t0 = time.time()
+    if st.get('controller') == 'director' and load_lease():
+        record('take', 'skipped', t0, reason='已持有有效 lease')
+    else:
+        out = send('take', by=by, ttl=TTL_DEFAULT)
+        if out.get('status') != 'done' or not out.get('lease'):
+            record('take', 'failed', t0, reason=out.get('reason') or out.get('body') or '')
+            return finish(False, 'take')
+        save_lease(out['lease'])
+        record('take', 'done', t0)
+    # 2) reload_game：等播出頁回執
+    t0 = time.time()
+    cid = uuid.uuid4().hex
+    out = send('reload_game', cmd_id=cid)
+    if out.get('error'):
+        record('reload_game', 'failed', t0, reason=str(out.get('body', ''))[:120])
+        return finish(False, 'reload_game')
+    res = wait_cmd(cid, step_timeout)
+    if res.get('status') != 'done':
+        record('reload_game', res.get('status', 'failed'), t0, reason=res.get('reason', ''))
+        return finish(False, 'reload_game')
+    record('reload_game', 'done', t0)
+    # 3) goto_cue：沒給 --to 就用比賽開始的 cue
+    t0 = time.time()
+    cue = to or (try_req('GET', '/api/state') or {}).get('start_cue')
+    if not cue:
+        record('goto_cue', 'failed', t0, reason='找不到比賽開始的 cue')
+        return finish(False, 'goto_cue')
+    out = send('goto_cue', cue=cue)
+    if out.get('status') != 'done':
+        record('goto_cue', out.get('status', 'failed'), t0, reason=out.get('reason', ''))
+        return finish(False, 'goto_cue')
+    record('goto_cue', 'done', t0, cue=cue)
+    # 4) release：交還，從 goto 的 cue 接回
+    t0 = time.time()
+    out = send('release')
+    if out.get('status') != 'done':
+        record('release', out.get('status', 'failed'), t0, reason=out.get('reason', ''))
+        return finish(False, 'release')
+    save_lease(None)
+    record('release', 'done', t0, resume=out.get('resume'))
+    return finish(True)
 
 
 def main(argv=None):
@@ -81,10 +228,16 @@ def main(argv=None):
     s = sub.add_parser('say'); s.add_argument('--text', required=True); s.add_argument('--mood', default=None)
     sc = sub.add_parser('scene'); sc.add_argument('--scene', required=True)
     sub.add_parser('status'); sub.add_parser('log'); sub.add_parser('handovers')
+    w = sub.add_parser('watch'); w.add_argument('--timeout', type=float, default=7000, help='秒，預設 7000')
+    rc = sub.add_parser('recover'); rc.add_argument('--by', default='director'); rc.add_argument('--to', default=None)
     q = sub.add_parser('sim-question'); q.add_argument('--event', required=True); q.add_argument('--text', required=True)
     f = sub.add_parser('sim-fault'); f.add_argument('--game-freeze', action='store_true'); f.add_argument('--reload-fail', action='store_true')
     f.add_argument('--prop-no-receipt', action='store_true'); f.add_argument('--clear', action='store_true')
     a = ap.parse_args(argv)
+    if a.op == 'watch':
+        return cmd_watch(a.timeout)
+    if a.op == 'recover':
+        return cmd_recover(a.by, a.to)
 
     if a.op == 'status':
         out = req('GET', '/api/state')
