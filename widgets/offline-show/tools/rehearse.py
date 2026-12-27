@@ -67,8 +67,9 @@ STOP_JS = """() => new Promise((r) => { window.__rec.onstop = r; window.__rec.st
 
 # 量畫面更新間隔（rAF）：錄影前後各一段，分清是節目畫面卡，還是錄影漏格
 RAF_JS = "window.__raf=[];(function f(t){window.__raf.push(performance.now());requestAnimationFrame(f);})();"
-LONGTASK_JS = ("window.__lt=[];try{new PerformanceObserver(l=>{for(const e of l.getEntries())"
-               "window.__lt.push([Math.round(e.startTime),Math.round(e.duration)])}).observe({entryTypes:['longtask']})}catch(e){}")
+LONGTASK_JS = ("window.__lt=[];try{new PerformanceObserver(l=>{for(const e of l.getEntries()){const a=(e.attribution&&e.attribution[0])||{};"
+               "window.__lt.push([Math.round(e.startTime),Math.round(e.duration),a.containerName||'',a.containerSrc||'',a.containerType||''])}"
+               "}).observe({entryTypes:['longtask']})}catch(e){}")
 
 
 class CaptureError(RuntimeError):
@@ -331,6 +332,8 @@ def run(a):
                 lts = [x for x in page.evaluate('window.__lt') if x[0] >= perf_click]
                 result['longtasks_show'] = {'n': len(lts), 'total_ms': sum(x[1] for x in lts),
                                             'max_ms': max((x[1] for x in lts), default=0)}
+                result['perf_click_ms'] = perf_click
+                result['longtasks_show_list'] = [[round(x[0] - perf_click), x[1]] + list(x[2:]) for x in lts]   # 相對按下開始的毫秒；後三欄為來源（容器名、網址、類型）
                 if not a.no_capture:
                     # 錄影前 3 秒與錄影期間的畫面更新間隔（rAF）
                     pre_ts = [t for t in raf_before if t >= raf_before[-1] - 3000] if raf_before else []
