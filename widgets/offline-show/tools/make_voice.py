@@ -31,6 +31,7 @@ MAX_RETRY = 3
 NAMES = [('小青', '小粉'), ('小粉', '小青')]   # 事件台詞的 {a}、{b}
 EVENT_SLOT_S = 8.0
 SUDDEN_SLOT_S = 4.0
+IDLE_SLOT_S = 10.0
 
 
 def fname(text):
@@ -65,6 +66,9 @@ def collect(paths):
                 elif key == 'fallback':
                     for ln in val:
                         add(ln['line'], SUDDEN_SLOT_S)
+                elif key == 'idle':   # 待機台詞不綁時間軸，格子放寬到 cue 預設的 10 秒
+                    for ln in val:
+                        add(ln['line'], IDLE_SLOT_S)
     return items
 
 

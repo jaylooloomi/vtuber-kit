@@ -1,0 +1,148 @@
+"""備援待機台詞輪播測試：假時鐘、假導播、合成台詞。不啟動瀏覽器、不呼叫真模型。
+
+規則：F1、F2 之後（等導播時）才輪播；12 句都播過一輪前不重複；每句語音結束後隔 3～5 秒；
+take／release／stop 要立刻切掉正在播的待機台詞；腳本沒有這個欄位時行為不變；欄位錯誤要擋下並指出欄位名稱。
+"""
+import copy
+import json
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+from show import script as S  # noqa: E402
+from show.engine import VOICE_GAP_S  # noqa: E402
+from test_engine import Harness, cmd, EXAMPLE  # noqa: E402
+
+POOL = [{'line': f'合成待機{i}', 'mood': 'calm'} for i in range(12)]
+
+
+def with_idle(pool=POOL):
+    d = json.loads(EXAMPLE.read_text(encoding='utf-8'))
+    d['sudden']['game_stall']['idle'] = copy.deepcopy(pool)
+    return d
+
+
+class IdleRunner:
+    """把 Harness 包成「看見新字幕就記下來」的工具。"""
+
+    def __init__(self, script):
+        self.h = Harness(script=script, wake_timeout=10000)   # 放寬放棄等待，才能測多輪輪播
+        self.h.show.start()
+        self.h.show._await_director(self.h.clock(), {'event': 'test-stall'})
+        self.after = 0
+        self.seen = []          # (時間, 文字, idle_next, speaking_until)
+
+    def run(self, seconds):
+        n = int(round(seconds / 0.1))
+        for _ in range(n):
+            self.h.step(0.1)
+            for d in self.h.show.next_directives(self.after):
+                self.after = max(self.after, d['seq'])
+                if d['kind'] == 'subtitle':
+                    self.seen.append((self.h.clock(), d['text'], d['duration'], self.h.show.idle_next))
+
+    def idle_texts(self):
+        return [t for (_, t, _, _) in self.seen]
+
+    def kinds_after(self, seq):
+        return [d['kind'] for d in self.h.show.next_directives(seq)]
+
+
+class IdleRotationTests(unittest.TestCase):
+    def test_rotation_plays_every_line_once_per_cycle_and_never_repeats_back_to_back(self):
+        r = IdleRunner(with_idle())
+        r.run(230)                            # 每句約 8 秒，230 秒約 28 句，跨過第一輪並進入第二輪
+        texts = r.idle_texts()
+        self.assertGreaterEqual(len(texts), 24)
+        pool = {p['line'] for p in POOL}
+        self.assertEqual(set(texts[:12]), pool)                  # 第一輪 12 句各一次
+        self.assertEqual(set(texts[12:24]), pool)                # 第二輪也是 12 句各一次
+        for a, b in zip(texts, texts[1:]):
+            self.assertNotEqual(a, b)                            # 不連續重複（含跨輪）
+
+    def test_idle_only_starts_after_waiting_for_director_not_before(self):
+        d = with_idle()
+        h = Harness(script=d)
+        h.show.start()
+        h.step(2)
+        self.assertEqual(h.show.idle_on, False)
+        self.assertEqual([t for t in h.texts() if t.startswith('合成待機')], [])
+
+    def test_gap_between_idle_lines_is_3_to_5_seconds(self):
+        r = IdleRunner(with_idle())
+        r.run(90)
+        self.assertGreaterEqual(len(r.seen), 4)
+        for (t_prev, _, dur_prev, next_at), (t_next, _, _, _) in zip(r.seen, r.seen[1:]):
+            # 下一句的時間 − 上一句語音結束的時間（字幕 duration 含 VOICE_GAP_S）
+            audio_end = t_prev + dur_prev - VOICE_GAP_S
+            gap = t_next - audio_end
+            self.assertGreaterEqual(gap, 3.0 - 0.15, gap)   # 允許一格（0.1 秒）的取樣誤差
+            self.assertLessEqual(gap, 5.0 + 0.15, gap)
+
+    def test_take_cuts_idle_line_immediately_and_nothing_follows(self):
+        r = IdleRunner(with_idle())
+        r.run(10)
+        self.assertTrue(r.seen)
+        seq_before = r.after
+        res = r.h.show.command(cmd('take', by='director', ttl=60))
+        self.assertEqual(res['status'], 'done')                  # 接手不被待機台詞拖慢
+        kinds = r.kinds_after(seq_before)
+        self.assertIn('clear_subtitle', kinds)                   # 立刻切掉正在播的台詞
+        n_at_take = len(r.seen)
+        r.run(15)
+        self.assertEqual(len(r.seen), n_at_take)                 # 接手後不再有待機台詞
+        self.assertFalse(r.h.show.idle_on)
+
+    def test_release_and_stop_also_stop_idle_lines(self):
+        for end in ('release', 'stop'):
+            r = IdleRunner(with_idle())
+            r.run(8)
+            r.h.show.command(cmd('take', by='director', ttl=60))
+            n_before = len(r.seen)
+            if end == 'release':
+                r.h.show.command(cmd('release'))
+            else:
+                r.h.show.command(cmd('stop', by='director'))
+            r.run(15)
+            self.assertEqual(len(r.seen), n_before, end)
+            self.assertFalse(r.h.show.idle_on, end)
+
+    def test_without_idle_field_the_fallback_screen_stays_quiet(self):
+        d = json.loads(EXAMPLE.read_text(encoding='utf-8'))      # 原有腳本，沒有 idle
+        r = IdleRunner(d)
+        r.run(60)
+        self.assertEqual(r.seen, [])
+        self.assertFalse(r.h.show.idle_on)
+
+
+class IdleValidationTests(unittest.TestCase):
+    def _errs(self, pool):
+        d = json.loads(EXAMPLE.read_text(encoding='utf-8'))
+        d['sudden']['game_stall']['idle'] = pool
+        return S.validate(d)
+
+    def test_example_without_idle_is_still_valid(self):
+        self.assertEqual(S.validate(json.loads(EXAMPLE.read_text(encoding='utf-8'))), [])
+
+    def test_valid_pool_passes(self):
+        self.assertEqual(self._errs(copy.deepcopy(POOL)), [])
+
+    def test_empty_idle_list_is_rejected_with_field_name(self):
+        errs = self._errs([])
+        self.assertTrue(any('game_stall' in e and 'idle' in e for e in errs), errs)
+
+    def test_idle_must_be_a_list(self):
+        errs = self._errs('合成待機0')
+        self.assertTrue(any('game_stall' in e and 'idle' in e for e in errs), errs)
+
+    def test_idle_item_must_be_a_valid_line_object(self):
+        errs = self._errs(['不是物件'])
+        self.assertTrue(any('idle' in e for e in errs), errs)
+        errs = self._errs([{'line': ''}])
+        self.assertTrue(any('idle' in e for e in errs), errs)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

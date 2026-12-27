@@ -8,6 +8,7 @@
 """
 import json
 import os
+import random
 import re
 import secrets
 import shlex
@@ -32,6 +33,7 @@ WATCH_STALE_S = 3.0     # 值班的 watch 心跳超過這麼久沒有回報，�
 WATCH_TAKE_S = 20.0      # 值班已通知後，這麼久內沒人 take，就改用外部喚醒
 TTL_DEFAULT_S = 60.0    # take 沒帶 --ttl 時的 lease 長度
 TTL_MIN_S, TTL_MAX_S = 5.0, 120.0
+IDLE_GAP_MIN_S, IDLE_GAP_MAX_S = 3.0, 5.0   # 備援待機台詞：每句語音結束後隔 3～5 秒再播下一句
 
 
 def default_wake(event_id):
@@ -54,7 +56,7 @@ def default_wake(event_id):
 
 class Show:
     def __init__(self, script, clock=time.monotonic, wake=None, ask=None, log_path=None,
-                 lease_ttl=TTL_DEFAULT_S, cmd_timeout=10.0, wake_timeout=None, voices=None):
+                 lease_ttl=TTL_DEFAULT_S, cmd_timeout=10.0, wake_timeout=None, voices=None, idle_rng=None):
         self.voices = voices or {}    # 文字 → {'file', 'sec'}：來自 rehearsal-local/voice/manifest.json
         self.s = script
         self.cues = {c['id']: c for c in script['cues']}
@@ -106,6 +108,13 @@ class Show:
         self.wake_pending = None     # 已交給值班的喚醒：{'event': ..., 'since': ...}
         self.director_event = None   # 目前等導播的突發事件 ID
         self.stall_n = 0
+        # 備援待機台詞（選填）：等導播時輪播；12 句一輪、輪內不重複、跨輪不連續重複
+        self.idle_rng = idle_rng or random.Random()
+        self._idle_pool = list(self.sud.get('game_stall', {}).get('idle') or [])
+        self._idle_order = []
+        self._idle_last = None
+        self.idle_on = False
+        self.idle_next = None
 
     # ---------- 紀錄 ----------
     def _log(self, ev, **kv):
@@ -180,6 +189,7 @@ class Show:
                    voice=d['voice'])
         self._log('subtitle', text_len=len(d['text']), mood=d['mood'], pose=d['pose'], voice=d['voice'],
                   duration=d['duration'])
+        return d
 
     def _scene(self, name, now):
         if self.scene != name:
@@ -323,6 +333,7 @@ class Show:
     def _halt_safe(self, now, reason):
         """計時連續失敗：安全畫面、等導播接手，只喚醒一次（同一次失敗不重複喚醒）。"""
         self._log('halt_safe', reason=reason)
+        self._idle_stop(now, 'halt')
         self.held = None
         self.phase = 'waiting_director'
         self._scene('safe', now)
@@ -348,6 +359,7 @@ class Show:
         if self.phase == 'waiting_director' and self.held is None:
             if now >= self._wake_deadline:
                 self._giveup(now)
+        self._tick_idle(now)
         self._tick_watch(now)
 
     def _tick_watch(self, now):
@@ -487,9 +499,53 @@ class Show:
         self.held = None
         self.phase = 'waiting_director'
         self._scene('fallback', now)   # 等導播時仍看得到主持人與字幕（F2 不被蓋掉）
+        self._idle_start(now)          # F1、F2 播完後才開始輪播待機台詞
         self._wake_deadline = now + self.wake_timeout
         self.director_event = h['event']
         self._wake(h['event'], now)
+
+    # ---------- 備援待機台詞（等導播時輪播） ----------
+    def _idle_gap(self):
+        return self.idle_rng.uniform(IDLE_GAP_MIN_S, IDLE_GAP_MAX_S)
+
+    def _idle_start(self, now):
+        if not self._idle_pool:
+            return
+        self.idle_on = True
+        self.idle_next = max(self.speaking_until, now) + self._idle_gap()
+        self._log('idle', status='start', pool=len(self._idle_pool))
+
+    def _idle_pick(self):
+        # 每一輪是整個台詞庫的隨機排列，所以一輪之內不會重複；換下一輪時避開上一句
+        if not self._idle_order:
+            order = list(range(len(self._idle_pool)))
+            self.idle_rng.shuffle(order)
+            if len(order) > 1 and order[0] == self._idle_last:
+                order[0], order[-1] = order[-1], order[0]
+            self._idle_order = order
+        i = self._idle_order.pop(0)
+        self._idle_last = i
+        return self._idle_pool[i]
+
+    def _tick_idle(self, now):
+        if not self.idle_on:
+            return
+        if self.phase != 'waiting_director' or self.controller != 'program' or self.held:
+            self._idle_stop(now, 'phase')
+            return
+        if self.idle_next is not None and now >= self.idle_next:
+            d = self._subtitle(self._idle_pick(), now)
+            # 下一句 = 這句語音結束 + 3～5 秒（字幕 duration 含 VOICE_GAP_S，要扣掉）
+            self.idle_next = now + d['duration'] - VOICE_GAP_S + self._idle_gap()
+
+    def _idle_stop(self, now, why):
+        """接手、交還、stop、放棄等待、計時失敗時立刻切掉正在播的待機台詞，不等它播完。"""
+        if not self.idle_on:
+            return
+        self.idle_on = False
+        self.idle_next = None
+        self._send('clear_subtitle', now)
+        self._log('idle', status='stop', reason=why)
 
     def _watch_present(self, now):
         w = self.watch
@@ -522,6 +578,7 @@ class Show:
             return {'ok': True}
 
     def _giveup(self, now):
+        self._idle_stop(now, 'giveup')
         g = self.sud.get('game_stall', {})
         self._log('giveup', wait_s=self.wake_timeout)
         self._subtitle(g.get('giveup', PLACEHOLDER), now)
@@ -656,6 +713,7 @@ class Show:
                           'expires': now + ttl, 'ttl': ttl}
             self.controller = 'director'
             self.phase = 'director'
+            self._idle_stop(now, 'take')
             self._handover(prev, 'director', str(payload.get('reason') or '導播接手')[:80], now, by=self.lease['holder'])
             rec.update(status='done', reason='已接手', lease=self.lease['id'], expires_in=ttl, ttl=ttl)
         self._log('cmd', cmd_id=rec['cmd_id'], cmd='take', status=rec['status'], reason=rec['reason'])
@@ -666,6 +724,7 @@ class Show:
         if to is not None and to not in self.cues:
             rec.update(status='failed', reason='cue 不存在')
             return self._public(rec)
+        self._idle_stop(now, 'release')
         self.lease = None
         self.controller = 'program'
         self._handover('director', 'program', str(payload.get('reason') or '導播交還')[:80], now)
@@ -731,6 +790,7 @@ class Show:
         return self._public(rec)
 
     def _stop(self, now, by):
+        self._idle_stop(now, 'stop')
         self.phase = 'stopped'
         self.held = None
         self.pending_game = None

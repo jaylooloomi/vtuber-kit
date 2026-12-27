@@ -19,7 +19,7 @@ EVENT_NAMES = {'eat_streak', 'prize', 'contested', 'blade_start', 'blade_end', '
                'lead_change'}
 SUDDEN = {
     'viewer_question': {'ack', 'fallback', 'timeout_s', 'ack_s', 'answer_s'},
-    'game_stall': {'stall_s', 'first', 'second', 'after_reload', 'giveup', 'giveup_cue', 'reload_timeout_s', 'wake_timeout_s'},
+    'game_stall': {'stall_s', 'first', 'second', 'after_reload', 'giveup', 'giveup_cue', 'reload_timeout_s', 'wake_timeout_s', 'idle'},
     'prop_fail': {'timeout_s', 'first', 'second'},
 }
 WHEN_KEYS = {'result', 'close', 'tie'}
@@ -158,7 +158,12 @@ def validate(data):
             if not isinstance(spec, dict) or set(spec) - SUDDEN[kind]:
                 errors.append(f'sudden.{kind}: 欄位錯誤'); continue
             for k, v in spec.items():
-                if k in ('first', 'second', 'after_reload', 'giveup', 'ack', 'fallback'):
+                if k == 'idle':   # 選填：等導播時輪播的待機台詞；有欄位就必須是非空陣列，每句都是合法台詞
+                    if not isinstance(v, list) or not v:
+                        errors.append(f'sudden.{kind}.idle 須為非空陣列（不要留空，沒有待機台詞就刪掉這個欄位）'); continue
+                    for j, ln in enumerate(v):
+                        _check_line(ln, f'sudden.{kind}.idle[{j}]', errors)
+                elif k in ('first', 'second', 'after_reload', 'giveup', 'ack', 'fallback'):
                     items = v if isinstance(v, list) else [v]
                     if k == 'fallback' and not isinstance(v, list): errors.append(f'sudden.{kind}.fallback 須為陣列'); continue
                     for j, ln in enumerate(items):
