@@ -1,34 +1,77 @@
-"""彩排錄影工具：啟動伺服器、用 Playwright 開播出頁、錄影、記錄時間戳與計數。
-錄影改用 CDP screencast：每一格畫面都帶著擷取時間（與頁面 Date.now() 同一時鐘），影片時間直接由這些時間組成（見 tools/timeline.py）。
+"""彩排錄影工具：啟動伺服器、用 Playwright 開播出頁，並由瀏覽器錄下本分頁的畫面與播出的聲音。
+
+錄影：頁面內 getDisplayMedia（只選本分頁，靠 --auto-accept-this-tab-capture；suppressLocalAudioPlayback 讓聲音不從主人電腦喇叭出來）
+加 MediaRecorder。畫面與聲音在同一個 webm、同一個時鐘，不再事後混音；資料每秒交給 Python 寫檔，Python 不逐格處理影像。
+mp4 由 ffmpeg 轉出（影格補到固定 50 fps），聲音取自錄影本身。時間對應只用錄影開始的時刻；av_sync 在成品裡自己找聲音的位置，
+所以這裡的對應只需約略正確。
 
 用法（一次只跑一場）：
   python tools/rehearse.py --run a --script rehearsal-local/show-v1.json
   python tools/rehearse.py --run b --script rehearsal-local/show-v1-b.json --sim
 
 --sim 會開模擬端點；(b) 會依時間注入：觀眾提問（兩次，第二次是重複）、遊戲卡住（凍結 ~7 秒後解凍，重開）、道具沒反應。
-錄影存到 rehearsal-local/runs/<run>/，用完的影格會刪除，只留 mp4（時間對不上就不產出 mp4）。
+錄影存到 rehearsal-local/runs/<run>/：<run>-rec.webm（原始錄影，保留）與 <run>.mp4。
+長度與實際錄影時間對不上、或缺畫面或聲音，就不產出 mp4，並在 result.json 寫明原因。
 """
 import argparse
 import base64
 import json
 import os
-import shutil
+import socket
 import subprocess
 import sys
 import time
-import socket
-from playwright.sync_api import sync_playwright  # noqa: E402
 import urllib.request
 from pathlib import Path
-import timeline as T  # noqa: E402  （tools/ 目錄，純計算）
+
+from playwright.sync_api import sync_playwright  # noqa: E402
 
 HERE = Path(__file__).resolve().parents[1]
 RUNS = HERE / 'rehearsal-local' / 'runs'
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
 VOICE_DIR = HERE / 'rehearsal-local' / 'voice'   # 開演前產好的語音（edge-tts 曉伊），演出中只讀本機檔
-END_HOLD_S = 1.0                                  # 節目結束後再錄這麼久就停（之後影片裁到這裡）
+END_HOLD_S = 1.0                                  # 節目結束後再錄這麼久就停
 END_PHASES = ('end', 'cut', 'error', 'blocked')
+CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間照原樣補進這個格子，約 20 毫秒一格）
+CAPTURE_TOL_S = 1.0     # 成品長度與實際錄影時間相差超過這麼多，就不可信，不產出 mp4
+LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
+
+# 只在彩排錄影時注入，不影響正式播出頁
+CAPTURE_JS = """async () => {
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: 30, width: {ideal: 1280}, height: {ideal: 720}}, audio: true, preferCurrentTab: true,
+      selfBrowserSurface: 'include', systemAudio: 'exclude', suppressLocalAudioPlayback: true});
+    if (!s.getAudioTracks().length || !s.getVideoTracks().length) return {error: '擷取到的不是畫面加聲音'};
+    const surf = s.getVideoTracks()[0].getSettings();
+    if (surf.displaySurface !== 'browser') { s.getTracks().forEach((x) => x.stop()); return {error: '擷取到的不是本分頁（' + surf.displaySurface + '），已取消'}; }
+    window.__stream = s;
+    window.__chain = Promise.resolve();
+    const rec = new MediaRecorder(s, {mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 4000000, audioBitsPerSecond: 160000});
+    rec.ondataavailable = (e) => { if (!e.data.size) return; window.__chain = window.__chain.then(async () => {
+      const b = new Uint8Array(await e.data.arrayBuffer());
+      let bin = ''; for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+      await window.saveChunk(btoa(bin)); }); };
+    window.__rec = rec;
+    window.__recStart = Date.now();   // 開始錄的時刻（onstart 在負載高時可能延遲，不用它）
+    rec.start(1000);
+    return {width: surf.width, height: surf.height};
+  } catch (e) { return {error: e.name + ': ' + e.message}; }
+}"""
+
+STOP_JS = """() => new Promise((r) => { window.__rec.onstop = r; window.__rec.stop(); })
+  .then(() => window.__chain)
+  .then(() => Date.now())"""
+# 不在這裡停掉擷取的軌道：停掉本分頁的擷取軌道會讓 Chrome 關掉分頁（實測）；瀏覽器關閉時軌道一併結束
+
+# 量畫面更新間隔（rAF）：錄影前後各一段，分清是節目畫面卡，還是錄影漏格
+RAF_JS = "window.__raf=[];(function f(t){window.__raf.push(performance.now());requestAnimationFrame(f);})();"
+LONGTASK_JS = ("window.__lt=[];try{new PerformanceObserver(l=>{for(const e of l.getEntries())"
+               "window.__lt.push([Math.round(e.startTime),Math.round(e.duration)])}).observe({entryTypes:['longtask']})}catch(e){}")
+
+
+class CaptureError(RuntimeError):
+    pass
 
 
 def free_port():
@@ -51,63 +94,9 @@ def mp3_seconds(path):
     return float(r.stdout.strip())
 
 
-JPEG_Q = int(os.environ.get("REHEARSE_JPEG_Q", "90"))   # 錄影影格的 JPEG 品質（診斷用，預設 90）
-MARK_EVERY_S = 20.0        # 開演後每隔這麼久再閃一次同步標記（驗證用；標記是洋紅色 400 毫秒方塊，見 web/player.js）
-
-
-def is_magenta_frame(path):
-    """影格（JPEG）左上角是否為同步標記的洋紅色。先降採樣到 1/4 再取平均，速度快。"""
-    from PIL import Image
-    im = Image.open(path)
-    im.draft('RGB', (320, 180))
-    px = list(im.convert('RGB').crop((0, 0, 30, 30)).getdata())
-    n = len(px)
-    r = sum(p[0] for p in px) / n
-    g = sum(p[1] for p in px) / n
-    b = sum(p[2] for p in px) / n
-    return r > 200 and b > 200 and g < 80
-
-
-def render_frames(out, run, frames, marks_client_ms, t0_client_ms, end_client_ms, logs, result):
-    """frames：[(擷取時間秒, 影格路徑)]，已去重、依時間排序。
-    1) 同步標記驗證（數量、殘差）；不過就丟 T.TimelineError，不產出影片。
-    2) 用每格的擷取時間組成 25 fps 影片，裁頭（開始前 0.3 秒）與尾（結束後 1 秒）。
-    回傳 (silent 影片路徑, 影片時間對應函式, 裁頭秒數)。"""
-    origin = frames[0][0]
-    flags = [(ts, is_magenta_frame(p)) for ts, p in frames]
-    found_ts = T.marker_runs(flags)
-    result['marker_check'] = T.check_markers(sorted(marks_client_ms), found_ts)   # 不過就丟例外
-    result['frame_gaps'] = T.frame_gaps([ts for ts, _ in frames])
-    durs = T.concat_durations([ts for ts, _ in frames])
-    lst = out / 'frames' / 'concat.txt'
-    with lst.open('w', encoding='utf-8') as f:
-        for (ts, p), d in zip(frames, durs):
-            f.write(f"file '{p.resolve().as_posix()}'\nduration {d:.6f}\n")
-        f.write(f"file '{frames[-1][1].resolve().as_posix()}'\n")   # concat 格式：最後一格要再列一次
-    full = out / f'{run}-full.mp4'
-    subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', str(lst),
-                    '-vf', 'fps=25,scale=1280:720', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
-                    '-pix_fmt', 'yuv420p', '-an', str(full)], check=True)
-    def to_video(client_ms):
-        return T.to_video(client_ms, origin)
-    trim = max(0.0, to_video(t0_client_ms) - 0.3)     # 正式影片從開始前 0.3 秒起算
-    tail = to_video(end_client_ms) + 1.0 if end_client_ms else None
-    result['origin_epoch_s'] = round(origin, 3)
-    result['trim_start_s'] = round(trim, 3)
-    result['mp4_end_video_s'] = round(tail, 3) if tail else None
-    result['mp4_trim_start_s'] = round(trim, 3)
-    silent = out / f'{run}-silent.mp4'
-    cut = ['-t', f'{tail - trim:.3f}'] if tail else []
-    subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-ss', f'{trim:.3f}', '-i', str(full), *cut,
-                    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '32', '-pix_fmt', 'yuv420p', '-an', str(silent)],
-                   check=True)
-    full.unlink(missing_ok=True)
-    return silent, to_video, trim
-
-
 def voice_timeline(logs, to_video, trim):
     """依 show.jsonl 的語音紀錄算每句在 mp4 時間軸上的位置。
-    to_video 把瀏覽器時鐘（毫秒）換成錄影時間（由同步標記對應）；trim 是裁掉的開頭秒數。"""
+    to_video 把瀏覽器時鐘（毫秒）換成錄影時間（相對錄影開始）；trim 是裁掉的開頭秒數。"""
     rows, failed = [], []
     for i, x in enumerate(logs):
         if x.get('kind') != 'voice' or x.get('phase') != 'start':
@@ -132,23 +121,41 @@ def voice_timeline(logs, to_video, trim):
     return rows, failed
 
 
-def mix_voice(silent, out_mp4, rows, work):
-    """把每句語音依播放時間（adelay）混進影片，音訊 AAC；不做音量正規化（normalize=0）。"""
-    inputs, parts, labels = [], [], []
-    for i, r in enumerate(rows):
-        inputs += ['-i', str(VOICE_DIR / r['name'])]
-        ms = max(0, round(r['start_s'] * 1000))
-        cut = f"atrim=0:{r['played_s']:.3f}," if r['cut'] else ''
-        parts.append(f"[{i + 1}:a]{cut}asetpts=PTS-STARTPTS,adelay={ms}|{ms},aformat=sample_rates=48000:channel_layouts=stereo[a{i}]")
-        labels.append(f'[a{i}]')
-    parts.append(''.join(labels) + f'amix=inputs={len(rows)}:normalize=0:dropout_transition=0[aout]')
-    fc = work / 'mix-filter.txt'
-    fc.write_text(';\n'.join(parts), encoding='utf-8')
-    cmd = [FFMPEG, '-y', '-loglevel', 'error', '-i', str(silent)] + inputs + [
-        '-filter_complex_script', str(fc), '-map', '0:v', '-map', '[aout]', '-c:v', 'copy',
-        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', str(out_mp4)]
-    subprocess.run(cmd, check=True)
-    fc.unlink(missing_ok=True)
+def gaps_summary(ts):
+    """ts：毫秒時間戳（rAF 或影格），回傳相鄰間隔的摘要。"""
+    g = [b - a for a, b in zip(ts, ts[1:])]
+    if not g:
+        return None
+    span = (ts[-1] - ts[0]) / 1000
+    return {'n': len(g), 'max_ms': round(max(g), 1), 'over_120_ms': sum(1 for x in g if x > 120),
+            'mean_hz': round(len(g) / span, 1) if span > 0 else None}
+
+
+def webm_frame_times(webm):
+    """錄影檔裡每一格視訊的時間（秒）。"""
+    r = subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time',
+                        '-of', 'csv=p=0', str(webm)], capture_output=True, text=True, timeout=300)
+    return [float(x) for x in r.stdout.split() if x.strip() and x.strip() != 'N/A']
+
+
+def make_mp4(webm, mp4, trim_s, length_s):
+    subprocess.run([FFMPEG, '-v', 'error', '-y', '-ss', f'{trim_s:.3f}', '-i', str(webm), '-t', f'{length_s:.3f}',
+                    '-vf', 'scale=1280:720', '-r', str(CAPTURE_FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(mp4)], check=True, timeout=1800)
+
+
+def check_mp4(mp4, length_s):
+    """成品要有畫面與聲音，長度與實際錄影時間相符；不符就報錯（不可信的錄影不產出）。"""
+    r = subprocess.run([FFPROBE, '-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', str(mp4)],
+                       capture_output=True, text=True, timeout=60)
+    d = json.loads(r.stdout)
+    kinds = {s['codec_type'] for s in d.get('streams', [])}
+    if not {'video', 'audio'} <= kinds:
+        raise CaptureError(f'成品缺少{"畫面" if "video" not in kinds else "聲音"}軌')
+    dur = float(d['format']['duration'])
+    if abs(dur - length_s) > CAPTURE_TOL_S:
+        raise CaptureError(f'成品長度 {dur:.2f} 秒與錄影時間 {length_s:.2f} 秒相差超過 {CAPTURE_TOL_S} 秒')
+    return dur
 
 
 def run(a):
@@ -184,21 +191,23 @@ def run(a):
     errors = []
     result = {'run': a.run, 'script': Path(a.script).name, 'port': port, 'sim': a.sim}
     injections = []
-    frames_dir = out / 'frames'
-    frames_dir.mkdir(exist_ok=True)
-    frame_list = []     # [(擷取時間秒, 影格路徑)]
-    marks = []          # 頁面送出的同步標記時間（毫秒）
+    webm = out / f'{a.run}-rec.webm'
+    mp4 = out / f'{a.run}.mp4'
+    rec_file = webm.open('wb')
+    rec_start_ms = stop_ms = t0 = None
     try:
         with sync_playwright() as p:
-            # 有頭模式但視窗放在螢幕外：headless 用軟體 WebGL，幀率只有 5～18，錄影會斷；有頭才用到 GPU（約 60 fps）
-            # --mute-audio：錄影時不出聲；語音仍照常播放並回報起訖時間，聲音之後依紀錄混進 mp4
-            br = p.chromium.launch(headless=False, args=['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist', '--mute-audio',
+            # 有頭模式但視窗放在螢幕外：headless 用軟體 WebGL，幀率只有 5～18；有頭才用到 GPU
+            # 不加 --mute-audio：靜音會讓擷取到的聲音也是空的；改由 suppressLocalAudioPlayback 只擷取、不出聲
+            br = p.chromium.launch(headless=False, args=['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist',
                                                          '--window-position=-3000,-3000', '--window-size=1280,760',
+                                                         '--auto-accept-this-tab-capture',
                                                          '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
                                                          '--disable-background-timer-throttling',
                                                          '--disable-features=CalculateNativeWinOcclusion'])
             ctx = br.new_context(viewport={'width': 1280, 'height': 720})
-            ctx.add_init_script("window.__lt=[];try{new PerformanceObserver(l=>{for(const e of l.getEntries())window.__lt.push([Math.round(e.startTime),Math.round(e.duration)])}).observe({entryTypes:['longtask']})}catch(e){}")
+            ctx.add_init_script(LONGTASK_JS)
+            ctx.add_init_script(RAF_JS)
 
             def route(r):
                 u = r.request.url
@@ -215,22 +224,13 @@ def run(a):
                     r.abort()
             ctx.route('**/*', route)
             page = ctx.new_page()
-            # CDP screencast：每一格畫面附上擷取時間；收到就存檔並回報（不回報會停止送影格）
-            cdp = ctx.new_cdp_session(page)
-            def on_frame(ev):
-                path = frames_dir / f'{len(frame_list):07d}.jpg'
-                path.write_bytes(base64.b64decode(ev['data']))
-                frame_list.append((float(ev['metadata']['timestamp']), path))
-                cdp.send('Page.screencastFrameAck', {'sessionId': ev['sessionId']})
-            cdp.on('Page.screencastFrame', on_frame)
+            page.expose_binding('saveChunk', lambda _src, b64: rec_file.write(base64.b64decode(b64)))
             page.on('pageerror', lambda e: errors.append(str(e)[:200]))
             page.on('crash', lambda _p: errors.append('PAGE CRASHED'))
-            br.on('disconnected', lambda _b: errors.append('BROWSER DISCONNECTED'))
+            br.on('disconnected', lambda _b: errors.append('BROWSER DISCONNECTED ' + time.strftime('%H:%M:%S')))
             page.on('console', lambda m: errors.append('console.' + m.type + ': ' + m.text[:200]) if m.type == 'error' else None)
+            # 127.0.0.1 是安全來源，navigator.mediaDevices（錄影用）可用
             page.goto(f'http://127.0.0.1:{port}/', wait_until='load')
-            # 錄影從頁面載入完成後才開始（載入途中開始，影格會在導覽時中斷）
-            cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': JPEG_Q, 'maxWidth': 1280, 'maxHeight': 720, 'everyNthFrame': 1})
-            # 等遊戲與主持人載入完成
             ready = False
             for _ in range(300):
                 ok = page.evaluate("() => { const w = document.getElementById('game').contentWindow; return !!(w && w.__APEX__ && w.__APEX__.game); }")
@@ -239,16 +239,18 @@ def run(a):
                     ready = True; break
                 page.wait_for_timeout(200)
             result['ready'] = ready
-            # 同步標記：瀏覽器時鐘記下標記亮起的時刻，之後在影格裡找到同一格（見 is_magenta_frame／timeline.check_markers）
-            mark_client_ms = int(page.evaluate('() => window.__mark()'))
-            result['mark_client_ms'] = mark_client_ms
-            marks.append(mark_client_ms)
             page.wait_for_timeout(2000)
+            raf_before = page.evaluate('window.__raf')
+            cap = page.evaluate(CAPTURE_JS)
+            result['capture_start'] = cap
+            if cap.get('error'):
+                raise CaptureError('錄影無法開始：' + cap['error'])
+            rec_start_ms = page.evaluate('window.__recStart')
+            page.wait_for_timeout(1000)
             page.click('#start')
             t0 = time.time()
-            last_mark_wall = t0
-            result['t0_wall'] = t0
             result['t0_client_ms'] = int(t0 * 1000)
+            result['rec_start_client_ms'] = rec_start_ms
             # (b) 的注入排程（相對於開始按下的秒數）
             plan = []
             # 故障解除不靠固定秒數（字幕間隔會延後台詞），改依伺服器狀態：
@@ -265,7 +267,6 @@ def run(a):
                 # (c-dry)：卡住同時重開失敗 → 喚醒假導播 → 假導播清除故障、reload_game、goto、release
                 plan = [(40.0, 'fault', {'game_freeze': True, 'reload_fail': True}, 'c-stall')]
             end_seen = None
-            end_mark_client_ms = None
             try:
                 while time.time() - t0 < a.max_s:
                     el = time.time() - t0
@@ -289,18 +290,8 @@ def run(a):
                         api(port, 'POST', '/api/sim/fault', {'game_freeze': False})
                         clear_when['freeze'] = round(el, 2)
                         injections.append({'at': round(el, 2), 'what': 'fault_clear', 'arg': 'game_freeze'})
-                    if end_seen is None and time.time() - last_mark_wall >= MARK_EVERY_S:
-                        # 定期標記：每 MARK_EVERY_S 秒閃一次，驗證整段影格時間與頁面時間的一致性
-                        marks.append(int(page.evaluate('() => window.__mark()')))
-                        last_mark_wall = time.time()
                     if st['phase'] == 'ending' and end_seen is None:
                         end_seen = time.time()
-                        if marks and time.time() - last_mark_wall < 2.0:
-                            # 剛閃過定期標記：同一影格不再閃第二次（否則影片裡只找到一個，數量對不上）
-                            end_mark_client_ms = marks[-1]
-                        else:
-                            end_mark_client_ms = int(page.evaluate('() => window.__mark()'))
-                            marks.append(end_mark_client_ms)
                     if end_seen and time.time() - end_seen > END_HOLD_S:
                         break
                     if st['phase'] == 'stopped':
@@ -316,23 +307,25 @@ def run(a):
                 pass
             result['injections'] = injections
             result['ended'] = end_seen is not None
-            result['end_seen_client_ms'] = int(end_seen * 1000) if end_seen else None
-            result['mark_end_client_ms'] = end_mark_client_ms
             try:
-                page.wait_for_timeout(1000)
-                try:
-                    cdp.send('Page.stopScreencast')
-                except Exception:
-                    pass
-                page.close()
-                ctx.close()
-            except Exception as e:   # 頁面已崩潰時，影片可能還在；至少保留紀錄
-                result.setdefault('run_error', f'close: {type(e).__name__}: {str(e)[:160]}')
+                stop_ms = page.evaluate(STOP_JS)
+                raf_all = page.evaluate('window.__raf')
+                # 錄影前 3 秒與錄影期間的畫面更新間隔（rAF）
+                pre_ts = [t for t in raf_before if t >= raf_before[-1] - 3000] if raf_before else []
+                result['raf_before_capture'] = gaps_summary(pre_ts)
+                result['raf_during_capture'] = gaps_summary(raf_all[len(raf_before):])
+            except Exception as e:
+                result.setdefault('run_error', f'stop: {type(e).__name__}: {str(e)[:160]}')
+            # 停止之後才關閉；關閉時的錯誤不影響已停止的錄影（實測：關分頁會讓 context 先關，屬預期）
             try:
+                page.wait_for_timeout(500)
                 br.close()
-            except Exception:
-                pass
+            except Exception as e:
+                errors.append(f'close: {type(e).__name__}: {str(e)[:120]}')
+    except CaptureError as e:
+        result['run_error'] = str(e)
     finally:
+        rec_file.close()
         if standby_proc is not None and standby_proc.poll() is None:
             standby_proc.terminate()
         srv.terminate()
@@ -352,41 +345,36 @@ def run(a):
     result['browser_requests_nonlocal'] = counts['nonlocal']
     result['browser_paths'] = counts.get('paths', {})
     result['page_errors'] = errors[:20]
-    # 影格 → 影片：時間軸由每格的擷取時間決定；標記驗證不過就不產出 mp4（保留影格與紀錄以便查）
-    mp4 = out / f'{a.run}.mp4'
-    result['marks_client_ms'] = marks
-    result['frames'] = len(frame_list)
-    result['clock'] = 'cdp-frame-timestamps'
-    (frames_dir / 'index.json').write_text(json.dumps([[ts, pth.name] for ts, pth in frame_list]), encoding='utf-8')   # 每格的擷取時間（診斷用）
-    frames = T.dedupe_frames(frame_list)
-    try:
-        if not frames:
-            raise T.TimelineError('沒有任何畫面（screencast 沒有送出影格）')
-        if result.get('t0_client_ms') is None:
-            raise T.TimelineError('沒有開演時間')
-        silent, to_video, trim = render_frames(out, a.run, frames, marks, result['t0_client_ms'],
-                                               result.get('end_seen_client_ms'), logs, result)
-    except (T.TimelineError, RuntimeError, subprocess.CalledProcessError) as e:
-        result['run_error'] = f'對齊失敗：{e}'
-        result['mp4'] = None
-        silent = None
-    if silent is not None:
-        rows, failed = voice_timeline(logs, to_video, trim)
-        (out / 'voice-timeline.json').write_text(json.dumps({'rows': rows, 'failed': failed}, ensure_ascii=False, indent=1),
-                                                 encoding='utf-8')
-        result['voice_lines_played'] = len(rows)
-        result['voice_lines_failed'] = failed
-        result['voice_note'] = '聲音是依播放紀錄後製混入，不是現場側錄'
-        if silent.exists() and rows:
-            mix_voice(silent, mp4, rows, out)
-            silent.unlink(missing_ok=True)
-        elif silent.exists():
-            silent.replace(mp4)   # 沒有任何語音紀錄：保留無聲影片，並在結果中標明
-        if mp4.exists():
+    result['clock'] = 'webm-capture'
+    result['rec_bytes'] = webm.stat().st_size if webm.exists() else 0
+    # 成品：裁到開演前 LEAD_S 秒，長度到錄影結束為止；缺任何條件就不產出 mp4
+    if 'run_error' not in result and rec_start_ms and stop_ms and t0 and webm.exists():
+        try:
+            trim = max(0.0, (result['t0_client_ms'] - rec_start_ms) / 1000 - LEAD_S)
+            length = (stop_ms - rec_start_ms) / 1000 - trim
+            times = webm_frame_times(webm)
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            result['frames_captured'] = len(times)
+            result['frame_gap_max_s'] = round(max(gaps), 3) if gaps else None
+            result['frame_gap_over_0_12_s'] = sum(1 for g in gaps if g > 0.12)
+            make_mp4(webm, mp4, trim, length)
+            dur = check_mp4(mp4, length)
             result['mp4'] = str(mp4)
+            result['mp4_s'] = round(dur, 2)
             result['mp4_mb'] = round(mp4.stat().st_size / 1e6, 1)
-    if mp4.exists() or 'run_error' not in result:
-        shutil.rmtree(frames_dir, ignore_errors=True)    # 影格只是中間檔；對齊失敗時保留，方便查
+            result['trim_start_s'] = round(trim, 3)
+            rows, failed = voice_timeline(logs, lambda ms: (ms - rec_start_ms) / 1000, trim)
+            (out / 'voice-timeline.json').write_text(json.dumps({'rows': rows, 'failed': failed}, ensure_ascii=False, indent=1),
+                                                     encoding='utf-8')
+            result['voice_lines_played'] = len(rows)
+            result['voice_lines_failed'] = failed
+        except (CaptureError, subprocess.CalledProcessError) as e:
+            result['run_error'] = f'錄影不可信：{e}'
+            if mp4.exists():
+                mp4.unlink()
+            result['mp4'] = None
+    elif 'run_error' not in result:
+        result['run_error'] = '錄影不完整：沒有開演時間或停止時間'
     (out / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({k: v for k, v in result.items() if k not in ('model_call_events',)}, ensure_ascii=False, indent=2))
     return result

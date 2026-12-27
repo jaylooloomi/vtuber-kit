@@ -18,11 +18,11 @@
 | `control.py` | 本機控制 CLI |
 | `web/` | 播出頁（貓耳主持人、3D 貪食蛇、字幕、安全畫面、結束畫面） |
 | `examples/synthetic-script.json` | 合成範例腳本（不是節目台詞），供 schema 與測試使用 |
-| `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁、錄影、計數、轉 720p mp4（時間軸以頁面的同步標記對齊） |
+| `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁，由瀏覽器錄下本分頁的畫面與聲音（getDisplayMedia＋MediaRecorder），轉成 1280×720 mp4 |
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：字幕第一次出現的格，對上該句語音的聲音起點（不用播放紀錄量結果） |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，記錄整棵子行程樹的非本機連線與子行程數 |
 | `tools/remix_synced.py` | 依量到的偏移重新混聲音（畫面不動），用於無法重錄的場次 |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數（九個檔，共 123 項） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數（八個檔，共 110 項） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 開始
@@ -120,7 +120,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 授權：edge-tts 是非官方介面，曉伊能否用於公開或營利直播尚未確認。這次只用於本機彩排；開播前要由主人決定。
 
 彩排影片的聲音是依播放紀錄後製混入（`tools/rehearse.py` 用 `adelay` 把每句放在實際開始的時間），不是現場側錄。`tools/check_audio.py` 產生驗證數字（音訊串流、volumedetect、silencedetect、音字同步）。
-錄影改用 CDP screencast：每一格畫面附上擷取時間（`metadata.timestamp`，與頁面 `Date.now()` 同一時鐘，已用探針證實），影片時間直接由這些時間組成（`tools/timeline.py`），不再用兩點線性對應。開演前、每 20 秒與節目結束時，畫面左上角會閃一個 400 毫秒（至少 12 個影格）的洋紅方塊（`window.__mark()`），只用來驗證：影格裡找到的標記數量與時間必須與頁面送出的一致，不一致就報失敗、不產出 mp4。影片開頭裁到第一句語音前 0.3 秒，結尾裁到結束後 1 秒。
+錄影改用瀏覽器內建擷取（見下段）：畫面與聲音在同一個檔、同一個時鐘，時間軸不再需要同步標記或兩點線性對應。先前的 CDP 逐格錄影與洋紅色同步標記已移除（播出頁的 `window.__mark()` 仍在，但錄影不再呼叫，不會進影片）。
 
 ## 音效與特效
 
@@ -175,11 +175,10 @@ python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應�
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
 python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease，8 項
-python tests/test_timeline.py        # 錄影時間軸：非線性時鐘的合成案例（兩點線性對應會錯、擷取時間就對）、影格去重與長度、同步標記驗證（數量、殘差）不過就報錯，13 項
 python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，11 項
 ```
 
-前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。九個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
+前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。八個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
 
 ## 彩排錄影
 
@@ -193,7 +192,7 @@ python tools/rehearse.py --run c-dry2 --script rehearsal-local/show-v1.json --pl
 python tools/check_audio.py rehearsal-local/runs/a                                           # 聲音驗證數字 → audio-check.json
 ```
 
-錄影存到 `rehearsal-local/runs/<run>/`，產出 720p mp4，原始 webm 用完即刪。每場都帶 `--voice`，瀏覽器以 `--mute-audio` 開啟（不出聲）；語音由播出頁回報每句的 `sub`（字幕顯示）、`start`（實際開始播放）、`end`／`cut`（播完或被切掉）時間，錄完後由 `tools/rehearse.py` 依 `start` 時間用 `adelay` 把語音混進 mp4（AAC），並寫出 `voice-timeline.json`。**聲音是依播放紀錄後製混入，不是現場側錄。**影片從按下「開始演出」前 0.3 秒起算，主持人載入的等待畫面已剪掉（`result.json` 的 `trim_start_s`）。一次只跑一場。錄影用有頭模式（視窗放在螢幕外），需要桌面工作階段。
+錄影存到 `rehearsal-local/runs/<run>/`：`<run>-rec.webm`（瀏覽器原始錄影，保留）與 `<run>.mp4`（ffmpeg 轉成 1280×720、50 fps，聲音取自錄影本身）。錄影用頁面內 `getDisplayMedia`（只選本分頁：`--auto-accept-this-tab-capture`；`suppressLocalAudioPlayback` 讓聲音不從主人電腦的喇叭出來；不擷取桌面、其他視窗、麥克風或系統聲音）加 `MediaRecorder`，資料每秒交給 Python 寫檔。擷取到的若不是本分頁（`displaySurface` 不是 `browser`）就取消。錄影長度與實際錄影時間相差超過 1 秒、或缺畫面或聲音，就不產出 mp4，並在 `result.json` 寫明原因。影片從按下「開始演出」前 0.3 秒起算（`trim_start_s`）。一次只跑一場。錄影用有頭模式（視窗放在螢幕外），需要桌面工作階段。
 
 伺服器行程層級的計數（`/api/counters`）：`ext_connect` 對外 socket 連線、`ext_dns` DNS 查詢、`child_procs` 啟動的子行程（只計數，不記位址與參數）。(a) 三者都必須是 0。(b) 的常駐模型程序由伺服器啟動，會計入 `child_procs`（1 個）；它自己的網路連線發生在子行程裡，不在伺服器行程的稽核範圍內，所以 `ext_connect` 仍應為 0，這點要照實寫，不能當成「模型程序沒有連外」的證據。
 

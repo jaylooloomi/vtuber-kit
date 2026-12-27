@@ -122,7 +122,6 @@ class WatchRecoverE2E(unittest.TestCase):
                 break
             except OSError:
                 time.sleep(0.1)
-        cls.http('POST', '/api/start', {})
 
     @classmethod
     def tearDownClass(cls):
@@ -146,9 +145,20 @@ class WatchRecoverE2E(unittest.TestCase):
 
     def test_standby_watch_then_recover_without_external_wake(self):
         # 1) 值班 watch 在背景跑；沉默＋重開沒有回執 → watch 結束（通知）
+        # 先讓 watch 登記心跳，才開演：比賽沒有動靜 5 秒後會自動停滯，watch 若晚到就會變成外部喚醒（設計上的備援，不是這個測試要驗的）。
+        # 負載高（平行跑多個測試）時 Python 啟動可能超過 5 秒，所以不能先開演再啟動 watch。
         watch = subprocess.Popen([sys.executable, str(CONTROL), 'watch', '--timeout', '90'], env=self.env,
                                  cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                  encoding='utf-8')
+        for _ in range(300):
+            w = self.http('GET', '/api/state').get('watch')
+            if w and w.get('state') == 'standby':
+                break
+            time.sleep(0.1)
+        else:
+            watch.kill()
+            self.fail('watch 沒有登記心跳')
+        self.http('POST', '/api/start', {})
         out, err = watch.communicate(timeout=90)
         self.assertEqual(watch.returncode, 0, err)
         summary = json.loads(out)
