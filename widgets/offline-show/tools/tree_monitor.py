@@ -115,7 +115,7 @@ def main(argv):
                     conns = []
                 cpu = psutil.cpu_percent(interval=None)
                 cpu_vals.append(cpu)
-                cpu_log.write(json.dumps({'t': round(time.time() - t_start, 2), 'cpu': cpu}) + '\n')
+                cpu_log.write(json.dumps({'t': round(time.time() - t_start, 2), 'wall': round(time.time(), 3), 'cpu': cpu}) + '\n')
                 with lock:
                     desc, table, srv = shared['desc'], shared['table'], shared['server']
                 for c in conns:

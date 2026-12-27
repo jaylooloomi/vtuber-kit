@@ -36,18 +36,19 @@ END_PHASES = ('end', 'cut', 'error', 'blocked')
 CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間照原樣補進這個格子，約 20 毫秒一格）
 CAPTURE_TOL_S = 1.0     # 成品長度與實際錄影時間相差超過這麼多，就不可信，不產出 mp4
 LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
+CODEC_MIME = {'vp8': 'video/webm;codecs=vp8,opus', 'h264': 'video/mp4;codecs=avc1.42E01E,mp4a.40.2'}
 
 # 只在彩排錄影時注入，不影響正式播出頁
-CAPTURE_JS = """async () => {
+CAPTURE_JS = """async (o) => {
   try {
-    const s = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: 30, width: {ideal: 1280}, height: {ideal: 720}}, audio: true, preferCurrentTab: true,
+    const s = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: o.fps, width: {ideal: 1280}, height: {ideal: 720}}, audio: true, preferCurrentTab: true,
       selfBrowserSurface: 'include', systemAudio: 'exclude', suppressLocalAudioPlayback: true});
     if (!s.getAudioTracks().length || !s.getVideoTracks().length) return {error: '擷取到的不是畫面加聲音'};
     const surf = s.getVideoTracks()[0].getSettings();
     if (surf.displaySurface !== 'browser') { s.getTracks().forEach((x) => x.stop()); return {error: '擷取到的不是本分頁（' + surf.displaySurface + '），已取消'}; }
     window.__stream = s;
     window.__chain = Promise.resolve();
-    const rec = new MediaRecorder(s, {mimeType: 'video/webm;codecs=vp8,opus', videoBitsPerSecond: 4000000, audioBitsPerSecond: 160000});
+    const rec = new MediaRecorder(s, {mimeType: o.mime, videoBitsPerSecond: o.vbps, audioBitsPerSecond: 160000});
     rec.ondataavailable = (e) => { if (!e.data.size) return; window.__chain = window.__chain.then(async () => {
       const b = new Uint8Array(await e.data.arrayBuffer());
       let bin = ''; for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
@@ -55,7 +56,7 @@ CAPTURE_JS = """async () => {
     window.__rec = rec;
     window.__recStart = Date.now();   // 開始錄的時刻（onstart 在負載高時可能延遲，不用它）
     rec.start(1000);
-    return {width: surf.width, height: surf.height};
+    return {width: surf.width, height: surf.height, fps: surf.frameRate, mime: o.mime, vbps: o.vbps};
   } catch (e) { return {error: e.name + ': ' + e.message}; }
 }"""
 
@@ -191,9 +192,9 @@ def run(a):
     errors = []
     result = {'run': a.run, 'script': Path(a.script).name, 'port': port, 'sim': a.sim}
     injections = []
-    webm = out / f'{a.run}-rec.webm'
+    webm = out / f"{a.run}-rec.{'mp4' if a.codec == 'h264' else 'webm'}"
     mp4 = out / f'{a.run}.mp4'
-    rec_file = webm.open('wb')
+    rec_file = webm.open('wb') if not a.no_capture else open(os.devnull, 'wb')
     rec_start_ms = stop_ms = t0 = None
     try:
         with sync_playwright() as p:
@@ -241,12 +242,24 @@ def run(a):
             result['ready'] = ready
             page.wait_for_timeout(2000)
             raf_before = page.evaluate('window.__raf')
-            cap = page.evaluate(CAPTURE_JS)
-            result['capture_start'] = cap
-            if cap.get('error'):
-                raise CaptureError('錄影無法開始：' + cap['error'])
-            rec_start_ms = page.evaluate('window.__recStart')
+            result['codec_support'] = page.evaluate("() => ({vp8_webm: MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus'), "
+                                                    "h264_mp4: MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,mp4a.40.2')})")
+            result['capture_mode'] = 'off' if a.no_capture else 'on'
+            result['settings'] = {'fps': a.fps, 'vbps': a.vbps, 'codec': a.codec}
+            if not a.no_capture:
+                wall_capture_start = time.time()
+                cap = page.evaluate(CAPTURE_JS, {'fps': a.fps, 'vbps': a.vbps, 'mime': CODEC_MIME[a.codec]})
+                result['capture_start'] = cap
+                if cap.get('error'):
+                    raise CaptureError('錄影無法開始：' + cap['error'])
+                rec_start_ms = page.evaluate('window.__recStart')
+                page.wait_for_timeout(1000)
+                result['wall_capture_start'] = wall_capture_start
             page.wait_for_timeout(1000)
+            # 節目窗口的量測起點：按下開始前的 rAF 與長任務位置
+            raf_click_idx = len(page.evaluate('window.__raf'))
+            perf_click = page.evaluate('performance.now()')
+            result['wall_click'] = time.time()
             page.click('#start')
             t0 = time.time()
             result['t0_client_ms'] = int(t0 * 1000)
@@ -308,12 +321,21 @@ def run(a):
             result['injections'] = injections
             result['ended'] = end_seen is not None
             try:
-                stop_ms = page.evaluate(STOP_JS)
+                if not a.no_capture:
+                    stop_ms = page.evaluate(STOP_JS)
+                    result['wall_stop'] = time.time()
                 raf_all = page.evaluate('window.__raf')
-                # 錄影前 3 秒與錄影期間的畫面更新間隔（rAF）
-                pre_ts = [t for t in raf_before if t >= raf_before[-1] - 3000] if raf_before else []
-                result['raf_before_capture'] = gaps_summary(pre_ts)
-                result['raf_during_capture'] = gaps_summary(raf_all[len(raf_before):])
+                # 節目窗口（按開始 → 停止）的畫面更新間隔與長任務；兩種模式都量，才能對照
+                result['wall_show_end'] = time.time()
+                result['raf_show'] = gaps_summary(raf_all[raf_click_idx:])
+                lts = [x for x in page.evaluate('window.__lt') if x[0] >= perf_click]
+                result['longtasks_show'] = {'n': len(lts), 'total_ms': sum(x[1] for x in lts),
+                                            'max_ms': max((x[1] for x in lts), default=0)}
+                if not a.no_capture:
+                    # 錄影前 3 秒與錄影期間的畫面更新間隔（rAF）
+                    pre_ts = [t for t in raf_before if t >= raf_before[-1] - 3000] if raf_before else []
+                    result['raf_before_capture'] = gaps_summary(pre_ts)
+                    result['raf_during_capture'] = gaps_summary(raf_all[len(raf_before):])
             except Exception as e:
                 result.setdefault('run_error', f'stop: {type(e).__name__}: {str(e)[:160]}')
             # 停止之後才關閉；關閉時的錯誤不影響已停止的錄影（實測：關分頁會讓 context 先關，屬預期）
@@ -373,8 +395,9 @@ def run(a):
             if mp4.exists():
                 mp4.unlink()
             result['mp4'] = None
-    elif 'run_error' not in result:
+    elif 'run_error' not in result and not a.no_capture:
         result['run_error'] = '錄影不完整：沒有開演時間或停止時間'
+    result['wall_result'] = time.time()
     (out / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({k: v for k, v in result.items() if k not in ('model_call_events',)}, ensure_ascii=False, indent=2))
     return result
@@ -393,4 +416,8 @@ if __name__ == '__main__':
     ns.add_argument('--standby', action='store_true', help='值班：假導播以 watch＋recover 接手（不用外部喚醒指令）')
     ns.add_argument('--max-s', type=float, default=420)
     ns.add_argument('--port', type=int, default=0, help='固定埠（手動 (c) 時用，讓控制 CLI 能連上）')
+    ns.add_argument('--no-capture', action='store_true', help='對照用：同一段節目但不錄影（只量畫面與長任務）')
+    ns.add_argument('--fps', type=int, default=30, help='錄影的目標影格率（不低於 20）')
+    ns.add_argument('--vbps', type=int, default=4000000, help='錄影的視訊位元率')
+    ns.add_argument('--codec', choices=['vp8', 'h264'], default='vp8', help='錄影編碼（h264 需瀏覽器支援）')
     run(ns.parse_args())
