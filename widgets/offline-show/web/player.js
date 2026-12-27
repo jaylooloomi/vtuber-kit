@@ -263,6 +263,18 @@
   }, 100);
   setInterval(() => { hb++; $('hbn').textContent = hb; post('/api/heartbeat', { scene: document.body.dataset.scene }); }, 1000);
 
+  // 錄影同步標記（只給彩排錄影呼叫）：左上角亮一塊洋紅色方塊 400 毫秒，回傳瀏覽器時鐘（Date.now，毫秒）。
+  // 錄影工具在影片裡找到這塊顏色的第一格，就能把瀏覽器時間換成影片時間，不用猜錄影的起點。
+  window.__mark = () => {
+    const m = document.createElement('div');
+    m.id = 'mk';
+    m.style.cssText = 'position:fixed;left:0;top:0;width:120px;height:120px;background:#ff00ff;z-index:99999;pointer-events:none';
+    document.body.appendChild(m);
+    const t = Date.now();
+    setTimeout(() => m.remove(), 400);
+    return t;
+  };
+
   $('start').onclick = async () => {
     $('start').hidden = true;
     await post('/api/start', {});

@@ -24,6 +24,7 @@ RUNS = HERE / 'rehearsal-local' / 'runs'
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
 VOICE_DIR = HERE / 'rehearsal-local' / 'voice'   # 開演前產好的語音（edge-tts 曉伊），演出中只讀本機檔
+END_HOLD_S = 1.0                                  # 節目結束後再錄這麼久就停（之後影片裁到這裡）
 END_PHASES = ('end', 'cut', 'error', 'blocked')
 
 
@@ -47,9 +48,51 @@ def mp3_seconds(path):
     return float(r.stdout.strip())
 
 
-def voice_timeline(logs, t_page, trim):
+MARK_RGB = (255, 0, 255)   # 同步標記（web/player.js 的 __mark）的顏色
+MARK_MIN_FRAMES = 5        # 標記至少要連續這麼多格才算數（約 400 毫秒）
+
+
+def marker_first_frame(video):
+    """在錄影裡找同步標記第一次出現的影片時間（秒）。找不到就丟例外，不退回舊算法。"""
+    import numpy as np
+    pts_out = subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pts_time',
+                              '-of', 'default=nw=1:nk=1', str(video)], capture_output=True, text=True, timeout=600)
+    pts = [float(x) for x in pts_out.stdout.split() if x.strip()]
+    n = 120 * 120 * 3
+    proc = subprocess.Popen([FFMPEG, '-v', 'error', '-i', str(video), '-vf', 'crop=120:120:0:0',
+                             '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE)
+    hits, i, run_start = [], 0, None
+    try:
+        while True:
+            buf = proc.stdout.read(n)
+            if len(buf) < n:
+                break
+            m = np.frombuffer(buf, np.uint8).reshape(120, 120, 3).reshape(-1, 3).mean(axis=0)
+            magenta = m[0] > 200 and m[2] > 200 and m[1] < 80
+            if magenta and run_start is None:
+                run_start = i
+            if not magenta and run_start is not None:
+                if i - run_start >= MARK_MIN_FRAMES:
+                    hits.append(run_start)
+                run_start = None
+            i += 1
+        if run_start is not None and i - run_start >= MARK_MIN_FRAMES:
+            hits.append(run_start)
+    finally:
+        proc.stdout.close()
+        proc.wait()
+    if not hits:
+        raise RuntimeError('錄影裡找不到同步標記（洋紅色方塊），無法對齊影片時間')
+    k = hits[0]
+    if k >= len(pts):
+        raise RuntimeError('同步標記的格數與時間戳對不上')
+    # 取前一格與標記第一格的中點（與 tools/av_sync.py 的字幕出現時刻取法相同）
+    return pts[k] if k == 0 else (pts[k - 1] + pts[k]) / 2
+
+
+def voice_timeline(logs, to_video, trim):
     """依 show.jsonl 的語音紀錄算每句在 mp4 時間軸上的位置。
-    mp4 的 0 秒 = 頁面建立時間 t_page + 裁掉的 trim 秒；瀏覽器時鐘（client_ms）與 time.time() 同一個時鐘。"""
+    to_video 把瀏覽器時鐘（毫秒）換成錄影時間（由同步標記對應）；trim 是裁掉的開頭秒數。"""
     rows, failed = [], []
     for i, x in enumerate(logs):
         if x.get('kind') != 'voice' or x.get('phase') != 'start':
@@ -59,7 +102,7 @@ def voice_timeline(logs, t_page, trim):
                     and y.get('phase') in END_PHASES), None)
         sub = next((y for y in reversed(logs[:i]) if y.get('kind') == 'voice' and y.get('name') == name
                     and y.get('phase') == 'sub'), None)
-        start_s = x['client_ms'] / 1000 - t_page - trim
+        start_s = to_video(x['client_ms']) - trim
         if end is None or end['phase'] in ('error', 'blocked'):
             failed.append({'name': name, 'phase': end['phase'] if end else 'no_end'})
             continue
@@ -67,7 +110,7 @@ def voice_timeline(logs, t_page, trim):
         played = (end['client_ms'] - x['client_ms']) / 1000 if cut else mp3_seconds(VOICE_DIR / name)
         rows.append({'name': name, 'start_s': round(start_s, 3), 'played_s': round(played, 3), 'cut': cut,
                      'end_phase': end['phase'],
-                     'sub_s': round(sub['client_ms'] / 1000 - t_page - trim, 3) if sub else None})
+                     'sub_s': round(to_video(sub['client_ms']) - trim, 3) if sub else None})
     for r in rows:
         r['gap_s'] = None if r['sub_s'] is None else round(r['start_s'] - r['sub_s'], 3)
     rows.sort(key=lambda r: r['start_s'])
@@ -156,7 +199,6 @@ def run(a):
                     r.abort()
             ctx.route('**/*', route)
             page = ctx.new_page()
-            t_page = time.time()   # 錄影時間軸大約從這裡開始；之後用它裁掉開始前的等待畫面
             page.on('pageerror', lambda e: errors.append(str(e)[:200]))
             page.on('crash', lambda _p: errors.append('PAGE CRASHED'))
             br.on('disconnected', lambda _b: errors.append('BROWSER DISCONNECTED'))
@@ -171,12 +213,14 @@ def run(a):
                     ready = True; break
                 page.wait_for_timeout(200)
             result['ready'] = ready
+            # 同步標記：瀏覽器時鐘記下標記亮起的時刻，之後在影片裡找到同一格（見 marker_first_frame）
+            mark_client_ms = int(page.evaluate('() => window.__mark()'))
+            result['mark_client_ms'] = mark_client_ms
             page.wait_for_timeout(2000)
             page.click('#start')
             t0 = time.time()
             result['t0_wall'] = t0
-            # 正式影片從開始前 0.3 秒起算，等待畫面（主持人載入）剪掉
-            result['trim_start_s'] = round(max(0.0, t0 - t_page - 0.3), 2)
+            result['t0_client_ms'] = int(t0 * 1000)
             # (b) 的注入排程（相對於開始按下的秒數）
             plan = []
             # 故障解除不靠固定秒數（字幕間隔會延後台詞），改依伺服器狀態：
@@ -218,7 +262,7 @@ def run(a):
                         injections.append({'at': round(el, 2), 'what': 'fault_clear', 'arg': 'game_freeze'})
                     if st['phase'] == 'ending' and end_seen is None:
                         end_seen = time.time()
-                    if end_seen and time.time() - end_seen > 4:
+                    if end_seen and time.time() - end_seen > END_HOLD_S:
                         break
                     if st['phase'] == 'stopped':
                         break
@@ -233,6 +277,7 @@ def run(a):
                 pass
             result['injections'] = injections
             result['ended'] = end_seen is not None
+            result['end_seen_client_ms'] = int(end_seen * 1000) if end_seen else None
             try:
                 page.wait_for_timeout(1000)
                 video = page.video
@@ -270,31 +315,48 @@ def run(a):
     if webm.exists():
         mp4 = out / f'{a.run}.mp4'
         silent = out / f'{a.run}-silent.mp4'
-        trim = result.get('trim_start_s', 0.0)
-        subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-i', str(webm), '-ss', str(trim), '-vf', 'scale=1280:720',
-                        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '32', '-pix_fmt', 'yuv420p', '-an', str(silent)],
-                       check=False)
-        result['mp4_trim_start_s'] = trim
-        rows, failed = voice_timeline(logs, t_page, trim)
-        (out / 'voice-timeline.json').write_text(json.dumps({'rows': rows, 'failed': failed}, ensure_ascii=False, indent=1),
-                                                 encoding='utf-8')
-        result['voice_lines_played'] = len(rows)
-        result['voice_lines_failed'] = failed
-        result['voice_note'] = '聲音是依播放紀錄後製混入，不是現場側錄'
-        if silent.exists() and rows:
-            mix_voice(silent, mp4, rows, out)
-            silent.unlink(missing_ok=True)
-        elif silent.exists():
-            silent.replace(mp4)   # 沒有任何語音紀錄：保留無聲影片，並在結果中標明
-        if mp4.exists():
-            result['mp4'] = str(mp4)
-            result['mp4_mb'] = round(mp4.stat().st_size / 1e6, 1)
-        result['t_page_wall'] = t_page
-        webm.unlink(missing_ok=True)
+        # 影片時間對應：同步標記第一格 = 瀏覽器時鐘 mark_client_ms；其他時間用毫秒差換算（不假設錄影起點）
         try:
-            shutil.rmtree(rec_dir)
-        except OSError:
-            pass
+            marker_video = marker_first_frame(webm)
+        except RuntimeError as e:   # 找不到標記：保留錄影與紀錄，不產出未對齊的 mp4
+            marker_video = None
+            result['run_error'] = f'對齊失敗：{e}'
+        if marker_video is None:
+            result['mp4'] = None
+        else:
+            mark_ms = result['mark_client_ms']
+
+            def to_video(client_ms):
+                return marker_video + (client_ms - mark_ms) / 1000
+            trim = max(0.0, to_video(result['t0_client_ms']) - 0.3)     # 正式影片從開始前 0.3 秒起算
+            tail = to_video(result['end_seen_client_ms']) + 1.0 if result.get('end_seen_client_ms') else None
+            result['marker_video_s'] = round(marker_video, 3)
+            result['trim_start_s'] = round(trim, 3)
+            result['mp4_end_video_s'] = round(tail, 3) if tail else None
+            cut = ['-t', f'{tail - trim:.3f}'] if tail else []
+            subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-i', str(webm), '-ss', f'{trim:.3f}', *cut,
+                            '-vf', 'scale=1280:720', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '32',
+                            '-pix_fmt', 'yuv420p', '-an', str(silent)], check=False)
+            result['mp4_trim_start_s'] = round(trim, 3)
+            rows, failed = voice_timeline(logs, to_video, trim)
+            (out / 'voice-timeline.json').write_text(json.dumps({'rows': rows, 'failed': failed}, ensure_ascii=False, indent=1),
+                                                     encoding='utf-8')
+            result['voice_lines_played'] = len(rows)
+            result['voice_lines_failed'] = failed
+            result['voice_note'] = '聲音是依播放紀錄後製混入，不是現場側錄'
+            if silent.exists() and rows:
+                mix_voice(silent, mp4, rows, out)
+                silent.unlink(missing_ok=True)
+            elif silent.exists():
+                silent.replace(mp4)   # 沒有任何語音紀錄：保留無聲影片，並在結果中標明
+            if mp4.exists():
+                result['mp4'] = str(mp4)
+                result['mp4_mb'] = round(mp4.stat().st_size / 1e6, 1)
+            webm.unlink(missing_ok=True)
+            try:
+                shutil.rmtree(rec_dir)
+            except OSError:
+                pass
     (out / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({k: v for k, v in result.items() if k not in ('model_call_events',)}, ensure_ascii=False, indent=2))
     return result
