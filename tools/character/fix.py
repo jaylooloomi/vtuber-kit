@@ -66,6 +66,14 @@ def open_mouth(crop, inner):
 def head_and_clip(clip, bow_y):
     """髮飾從 headwear 拆出來（之後放到瀏海上面）；bow_y 以下是和後髮重複的蝴蝶結，刪掉。"""
     h = full("headwear")
+    if clip:
+        h = cut_clip(h, clip)
+    if bow_y:
+        h[bow_y:] = 0
+    save("headwear", h)
+
+
+def cut_clip(h, clip):
     yy, xx = np.mgrid[0:N, 0:N]
     right = np.interp(yy, clip["cut_y"], clip["cut_x"])
     m = (yy > clip["top"]) & (yy < clip["bottom"]) & (xx > clip["left"]) & (xx < right) & (h[..., 3] > 0)
@@ -73,9 +81,7 @@ def head_and_clip(clip, bow_y):
     c[~m] = 0
     save("clip", c)
     h[m] = 0
-    if bow_y:
-        h[bow_y:] = 0
-    save("headwear", h)
+    return h
 
 
 def back_hair(top, bottom, color):
@@ -116,8 +122,8 @@ def eyelids(x0, width, y, arch, mirror, color):
 
 closed_mouth(cfg["mouth_close"])
 open_mouth(cfg["mouth_open"], cfg["mouth_open_inner"])
-if cfg.get("clip"):
-    head_and_clip(cfg["clip"], cfg.get("bow_y"))
+if cfg.get("clip") or cfg.get("bow_y"):
+    head_and_clip(cfg.get("clip"), cfg.get("bow_y"))
 if cfg.get("back_hair"):
     back_hair(**cfg["back_hair"])
 if cfg.get("eyelids"):

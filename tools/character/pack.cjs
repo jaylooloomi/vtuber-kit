@@ -18,6 +18,7 @@ for (const l of c) if (/^(eyewhite|irides|eyelash|eyebrow)-[lr]$/.test(l.name)) 
 c.splice(at('mouth'), 1, layer('mouth_close', 'mouth_close'), layer('mouth_open', 'mouth_open', cfg.mouth_open));
 if (cfg.back_hair) c[at('back hair')] = layer('back hair', 'back_hair');
 if (cfg.eyelids) c.splice(Math.max(at('eyelash-1'), at('eyelash-2')) + 1, 0, layer('eye_close-1', 'eye_close-1'), layer('eye_close-2', 'eye_close-2'));
-if (cfg.clip) { c[at('headwear')] = layer('headwear', 'headwear'); c.push(layer('headwear-2', 'clip')) }
+if (cfg.clip || cfg.bow_y) c[at('headwear')] = layer('headwear', 'headwear');
+if (cfg.clip) c.push(layer('headwear-2', 'clip'));
 fs.writeFileSync(out, Buffer.from(A.writePsd(psd, { generateThumbnail: false })));
 console.log(c.map(l => l.name).join('、'));

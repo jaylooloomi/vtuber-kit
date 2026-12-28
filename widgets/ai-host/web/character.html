@@ -9,8 +9,10 @@ button:focus-visible{outline:4px solid #fff}
 <script>
 // 只預覽動作，不出聲。character.html?model=neko.psd
 const m=new URLSearchParams(location.search).get('model')||'neko.psd';
-document.getElementById('f').src='rig/index.html?obs=1&model='+encodeURIComponent(/^[\w-]+\.psd$/.test(m)?m:'neko.psd');
-const ch=new BroadcastChannel('anime25d-camera'),b=document.getElementById('b'),t0=performance.now();
+// 每個預覽頁用自己的頻道，不會干擾同時開著的直播頁
+const id='preview-'+Math.random().toString(36).slice(2);
+document.getElementById('f').src='rig/index.html?obs=1&ch='+id+'&model='+encodeURIComponent(/^[\w-]+\.psd$/.test(m)?m:'neko.psd');
+const ch=new BroadcastChannel(id),b=document.getElementById('b'),t0=performance.now();
 let talk=false,blink=2,blinkAt=-1;
 b.onclick=()=>{talk=!talk;b.setAttribute('aria-pressed',talk);b.textContent=talk?'停下來':'動嘴巴'};
 setInterval(()=>{const t=(performance.now()-t0)/1000,mic=talk?Math.max(0,Math.sin(t*11)*Math.sin(t*2.7)):0;
