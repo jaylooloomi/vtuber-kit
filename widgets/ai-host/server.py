@@ -75,10 +75,13 @@ class H(SimpleHTTPRequestHandler):
 if __name__=='__main__':
     if len(sys.argv)>1: youtube.connect(sys.argv[1])
     httpd=ThreadingHTTPServer(('127.0.0.1',PORT),partial(H,directory=str(ROOT/'web')))
-    def stop(*_): raise KeyboardInterrupt
-    for n in ('SIGTERM','SIGBREAK','SIGHUP'):
+    stopping=[]
+    def stop(*_):
+        if not stopping: stopping.append(1);raise KeyboardInterrupt   # 再按一次不打斷收尾
+    for n in ('SIGINT','SIGTERM','SIGBREAK','SIGHUP'):
         if hasattr(signal,n): signal.signal(getattr(signal,n),stop)
-    brain.warm();print(f'http://127.0.0.1:{PORT}/live.html',flush=True)
-    try: httpd.serve_forever()
+    try:
+        brain.warm();print(f'http://127.0.0.1:{PORT}/live.html',flush=True)
+        httpd.serve_forever()
     except KeyboardInterrupt: pass
     finally: brain.close()

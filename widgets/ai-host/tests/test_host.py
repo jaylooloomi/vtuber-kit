@@ -1,4 +1,4 @@
-import json,queue,shutil,subprocess,sys,threading,time,unittest,urllib.request
+import json,os,queue,shutil,subprocess,sys,threading,time,unittest,urllib.request
 from functools import partial
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
@@ -46,21 +46,27 @@ class Y(unittest.TestCase):
             y=YouTube(Chat(),f);y.loop('v',threading.Event());self.assertIn(word,y.status()['text'])
 class Fake:
     """假的 claude 程序：可以讓它壞掉、卡住、恢復。"""
+    hook=None;born=None
     def __init__(self):
-        self.turns=0;self.closed=False;self.timeouts=[];Fake.made.append(self)
+        self.turns=0;self.closed=False;self.dead=threading.Event();self.timeouts=[];Fake.made.append(self)
+        if Fake.born: h,Fake.born=Fake.born,None;h()
     def ask(self,text,timeout):
         self.turns+=1;self.timeouts.append(timeout)
-        if Fake.gate: Fake.gate.wait(5)
+        end=time.monotonic()+5
+        while Fake.gate and not Fake.gate.is_set() and not self.dead.is_set() and time.monotonic()<end: time.sleep(.01)
+        if self.dead.is_set(): raise RuntimeError('程序被關了')
         if Fake.fail: raise queue.Empty
         return {'result':Fake.reply}
-    def close(self): self.closed=True
+    def close(self):
+        if Fake.hook: h,Fake.hook=Fake.hook,None;h()
+        self.dead.set();self.closed=True
 def until(f):
     end=time.monotonic()+3
     while not f():
         assert time.monotonic()<end,'等太久';time.sleep(.01)
 class B(unittest.TestCase):
     def setUp(s):
-        Fake.made=[];Fake.fail=False;Fake.gate=None;Fake.reply='{"say":"好喔","mood":"joy"}';s.t=1000.0
+        Fake.made=[];Fake.hook=Fake.born=None;Fake.fail=False;Fake.gate=None;Fake.reply='{"say":"好喔","mood":"joy"}';s.t=1000.0
         for p in [mock.patch.object(brain,'Proc',Fake),mock.patch.object(brain,'time',SimpleNamespace(time=lambda:s.t)),mock.patch('builtins.print')]: p.start();s.addCleanup(p.stop)
         s.addCleanup(lambda:Fake.gate and Fake.gate.set())
     def settle(s): until(lambda:not any(t.name=='warm' or '_prepare' in t.name for t in threading.enumerate()))
@@ -88,6 +94,45 @@ class B(unittest.TestCase):
         b=brain.Brain();b.warm();s.settle();b.think('x');cur=Fake.made[0];cur.turns=brain.TURNS-6;Fake.gate=threading.Event()
         b.warm();until(lambda:len(Fake.made)==2);b.close();s.assertEqual([p.closed for p in Fake.made],[True,True])
         Fake.gate.set();s.settle();b.warm();s.settle();s.assertEqual(len(Fake.made),2);s.assertIsNone(b.think('x'))
+    def closer(s,b):
+        """回傳 (在另一條執行緒呼叫 close 的函式, 執行緒, close 回來那一刻各程序關了沒)"""
+        seen=[]
+        t=threading.Thread(target=lambda:(b.close(),seen.append([p.closed for p in Fake.made])))
+        return (lambda:(t.start(),t.join(.3))),t,seen
+    def test_close_between_spawn_and_register(s):
+        b=brain.Brain();Fake.born,t,seen=s.closer(b);b.warm();until(lambda:seen);t.join(3);s.settle()
+        s.assertEqual(seen,[[True]])
+    def test_close_while_failed_warm_is_closing(s):
+        Fake.fail=True;b=brain.Brain();Fake.hook,t,seen=s.closer(b);b.warm();until(lambda:seen);t.join(3);s.settle()
+        s.assertEqual(seen,[[True]])
+    def test_close_while_think_drops_broken(s):
+        b=brain.Brain();b.warm();s.settle();Fake.fail=True;Fake.hook,t,seen=s.closer(b);b.think('x');t.join(3);s.settle()
+        s.assertTrue(seen and all(seen[0]),seen)
+    def test_close_not_blocked_by_ask(s):
+        b=brain.Brain();b.warm();s.settle();Fake.gate=threading.Event();cur=Fake.made[0];cur.dead=threading.Event()
+        def stuck(self,text,timeout): Fake.gate.wait(5);raise queue.Empty
+        with mock.patch.object(Fake,'ask',stuck):
+            t=threading.Thread(target=b.think,args=('x',));t.start();until(lambda:b.lock.locked())
+            start=time.monotonic();b.close();s.assertLess(time.monotonic()-start,1);s.assertTrue(cur.closed);Fake.gate.set();t.join(3)
+        s.assertEqual(len(Fake.made),1)
+class K(unittest.TestCase):
+    def test_kill_even_if_taskkill_fails(s):
+        for error in [OSError(),subprocess.TimeoutExpired('taskkill',10)]:
+            p=brain.Proc.__new__(brain.Proc);p.p=mock.Mock();p.p.poll.return_value=None
+            with mock.patch.object(brain,'os',SimpleNamespace(name='nt')),mock.patch.object(brain.subprocess,'run',side_effect=error),mock.patch.object(brain.subprocess,'CREATE_NO_WINDOW',0,create=True): p.close()
+            p.p.kill.assert_called_once();p.p.wait.assert_called_once()
+    def test_second_ctrl_c_still_cleans_up(s):
+        code='''import runpy,signal,sys
+from http.server import ThreadingHTTPServer
+sys.path.insert(0,sys.argv[1]);import brain
+def close(self):
+    signal.raise_signal(signal.SIGINT);print('收乾淨了',flush=True)
+brain.Brain.warm=lambda self:None;brain.Brain.close=close
+ThreadingHTTPServer.serve_forever=lambda self:signal.raise_signal(signal.SIGINT)
+runpy.run_path(sys.argv[1]+'/server.py',run_name='__main__')
+'''
+        r=subprocess.run([sys.executable,'-c',code,str(Path(__file__).parents[1])],capture_output=True,text=True,encoding='utf-8',timeout=30,env={**os.environ,'PORT':'0','PYTHONIOENCODING':'utf-8'})
+        s.assertIn('收乾淨了',r.stdout,r.stderr);s.assertEqual(r.returncode,0,r.stderr)
 class S(unittest.TestCase):
     def test_think_answers(s):
         calls=[];answers=[None,{},{'say':'嗨'},None]
@@ -103,6 +148,6 @@ class S(unittest.TestCase):
 class P(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'),'沒有 node，略過網頁留言測試')
     def test_page(s):
-        r=subprocess.run([shutil.which('node'),str(Path(__file__).with_name('test_page.js'))],capture_output=True,text=True,encoding='utf-8',timeout=60)
+        r=subprocess.run([shutil.which('node'),str(Path(__file__).with_name('live-page.test.js'))],capture_output=True,text=True,encoding='utf-8',timeout=60)
         s.assertEqual(r.returncode,0,r.stdout+r.stderr)
 if __name__=='__main__': unittest.main()

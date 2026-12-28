@@ -50,65 +50,75 @@ class Proc:
         if d is None or d.get('is_error'): raise RuntimeError('AI 沒有回應')
         return d
     def close(self):
-        try:
-            if self.p.poll() is None:
-                # Windows 上 claude 可能是 .cmd 包一層，只殺外層會留下裡面那個
-                if os.name=='nt': subprocess.run(['taskkill','/F','/T','/PID',str(self.p.pid)],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=10)
-                self.p.kill();self.p.wait(5)
+        if self.p.poll() is not None: return
+        # Windows 上 claude 可能是 .cmd 包一層，只殺外層會留下裡面那個
+        if os.name=='nt':
+            try: subprocess.run(['taskkill','/F','/T','/PID',str(self.p.pid)],capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=10)
+            except (OSError,subprocess.TimeoutExpired): pass   # 沒殺成，下面的 kill 照做
+        try: self.p.kill();self.p.wait(5)
         except (OSError,subprocess.TimeoutExpired): pass
 
 class Brain:
     def __init__(self):
         self.lock=threading.Lock();self.cur=None;self.spare=None;self.fails=0;self.retry=0
-        self.warming=threading.Lock();self.guard=threading.Lock();self.starting=None;self.closed=False
+        self.warming=threading.Lock();self.thread=None;self.closed=False
+        self.guard=threading.Lock();self.procs=set()   # guard 保護 cur／spare／procs；procs 是所有還沒收掉的程序
         self.stats={'calls':0,'fail':0,'rejected':0,'sec':[],'usd':0.0}
     def _prepare(self):
         p=None
         try:
-            p=Proc()
-            with self.guard:
+            with self.guard:        # 開程序和登記要一起做，close() 才不會漏掉
                 if self.closed: return
-                self.starting=p
+                p=Proc();self.procs.add(p)
             p.ask('先暖場，隨便講一句開台的話。',WARM_TIMEOUT)
             with self.guard:
                 if not self.closed: self.spare,p=p,None;self.fails=0
         except Exception as e:
             self.fails+=1;self.retry=time.time()+min(120,3*2**min(self.fails,6));print('brain spare',type(e).__name__,flush=True)   # 連續失敗就越等越久
         finally:
-            self.starting=None
-            if p: p.close()     # 沒用上的程序一定關掉
+            if p: self._drop(p)     # 沒用上的程序一定關掉
             self.warming.release()
+    def _drop(self,p):
+        p.close()                   # 關完才從名單拿掉，中途 close() 仍看得到它
+        with self.guard: self.procs.discard(p)
     def warm(self):
         """背景開一個備用程序；同時間只開一個。"""
         if self.closed or self.spare or time.time()<self.retry or not self.warming.acquire(blocking=False): return
         if self.spare: return self.warming.release()
-        threading.Thread(target=self._prepare,name='warm',daemon=True).start()
+        with self.guard:
+            if self.closed: return self.warming.release()
+            t=threading.Thread(target=self._prepare,name='warm',daemon=True);t.start();self.thread=t
     def think(self,prompt,timeout=12):
         """回傳 {say,mood,to}；AI 拒答（台詞不合格）回 {}；忙碌、逾時、壞掉、還沒暖好回 None。"""
         if self.closed or not self.lock.acquire(blocking=False): return None
+        p=old=None
         try:
-            if self.spare and (self.cur is None or self.cur.turns>=TURNS):
-                if self.cur: self.cur.close()
-                self.cur,self.spare=self.spare,None
-            if self.cur is None or self.cur.turns>=TURNS-6: self.warm()
-            if self.cur is None: return None
-            t=time.time();cost0=getattr(self.cur,'usd',0)
-            d=self.cur.ask(prompt,timeout)
-            self.cur.usd=d.get('total_cost_usd') or 0
-            s=self.stats;s['calls']+=1;s['usd']+=max(0,self.cur.usd-cost0);s['sec']=(s['sec']+[round(time.time()-t,2)])[-200:]
+            with self.guard:        # 只鎖換手這一下；ask 在鎖外，close() 不用等它
+                if self.closed: return None
+                if self.spare and (self.cur is None or self.cur.turns>=TURNS): old,self.cur,self.spare=self.cur,self.spare,None
+                p=self.cur
+            if old: self._drop(old)
+            if p is None or p.turns>=TURNS-6: self.warm()
+            if p is None: return None
+            t=time.time();cost0=getattr(p,'usd',0)
+            d=p.ask(prompt,timeout)
+            p.usd=d.get('total_cost_usd') or 0
+            s=self.stats;s['calls']+=1;s['usd']+=max(0,p.usd-cost0);s['sec']=(s['sec']+[round(time.time()-t,2)])[-200:]
             self.fails=0;r=parse(d.get('result'))
             if r is None: s['rejected']+=1
             return r or {}
         except Exception as e:
             print('brain',type(e).__name__,flush=True)
             self.stats['fail']+=1
-            if self.cur: self.cur.close()
-            self.cur=None;self.warm()
+            with self.guard:
+                if self.cur is p: self.cur=None
+            if p: self._drop(p)
+            self.warm()
             return None
         finally: self.lock.release()
     def close(self):
-        """伺服器關閉時呼叫：所有 claude 程序都收掉。"""
+        """伺服器關閉時呼叫：回來時所有 claude 程序都收掉了。"""
         with self.guard:
-            self.closed=True;procs=[self.cur,self.spare,self.starting];self.cur=self.spare=None
-        for p in procs:
-            if p: p.close()
+            self.closed=True;procs=list(self.procs);thread=self.thread;self.cur=self.spare=None
+        for p in procs: self._drop(p)
+        if thread: thread.join(30)

@@ -58,11 +58,13 @@ const FACT={bladeSlash:d=>`${nm(d.attackerId)}砍掉${nm(d.victimId)}${d.cutCoun
 async function think(kind,comments){if(AI.busy)return;AI.busy=true;AI.lastAt=now();const lead=C.leader;
  try{const r=await post('think',{kind,comments,state:state(),recent:AI.recent});
   if(comments){if(r.say){const c=comments.find(x=>x.name===r.to)||(comments.length===1?comments[0]:null);await clip(r.say,r.mood);AI.replies.push({kind:'reply',p:5,mood:r.mood,text:r.say,at:now(),until:now()+20,ai:true,c})}
-   else{if(r.rejected)comments.forEach(c=>{c.tries=(c.tries||0)+1});keep(comments)}}
+   else if(!('say' in r)){if(r.rejected)comments.forEach(c=>{c.tries=(c.tries||0)+1});keep(comments)}}   // say 是空字串：AI 決定略過，就此結束
   else if(r.say){await clip(r.say,r.mood);AI.ready={kind,p:1,mood:r.mood,text:r.say,at:now(),until:now()+(kind==='recap'?8:9),ai:true,lead}}}
  catch(e){if(comments)keep(comments)}finally{AI.busy=false}}
 // 腦暫時不能用：留言放回去、隔幾秒再問，不算次數；AI 拒答三次才丟
-function keep(l){AI.retryAt=now()+4;AI.pending=l.filter(c=>(c.tries||0)<3).concat(AI.pending);tidy();C.put('heard','heard',{},now())}
+function keep(l){const k=l.filter(c=>(c.tries||0)<3);AI.retryAt=now()+4;AI.pending=k.concat(AI.pending);tidy();
+ // 「有看到留言」每則最多聽一次
+ if(k.some(c=>AI.pending.includes(c))&&!k.some(c=>c.heard)){C.put('heard','heard',{},now());k.forEach(c=>c.heard=true)}}
 // 贊助排前面；放超過三分鐘的不回了；一般留言最多排 40 則
 function tidy(){const l=AI.pending.filter(c=>now()-c.got<180);AI.pending=l.filter(c=>c.paid).concat(l.filter(c=>!c.paid).slice(-40))}
 async function poll(){try{const l=await(await fetch('comments?after='+AI.seen)).json();for(const c of l){AI.seen=Math.max(AI.seen,c.id);c.got=now();c.paid?AI.pending.unshift(c):AI.pending.push(c)}}catch{}tidy();setTimeout(poll,700)}
