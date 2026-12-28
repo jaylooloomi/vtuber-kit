@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {avatars} from './avatars.js'
-import {bind,poseMesh} from './rig.js'
+import {bind} from './rig.js'
+import {bindSeparate,poseSeparate} from './separate-head.js'
 import {broadcast} from './broadcast.js'
 import {pose} from './motions.js'
 
@@ -9,8 +10,23 @@ let maxDrift=0
 for(const a of avatars){
   const png=readFileSync(new URL(a.src,import.meta.url))
   const rig=bind(a,png.readUInt32BE(16),png.readUInt32BE(20))
+  bindSeparate(rig,a)
   for(const x of [-1,1])for(const y of [-1,1]){
-    const v=poseMesh(rig,{x,y,roll:x,brow:y,mouth:1,swing:x,body:x*1.45,breath:.5})
+    poseSeparate(rig,{x,y,roll:x,brow:y,mouth:1,swing:x,body:x*1.45,breath:.5})
+    const v=rig.torso
+    // Between eye line and chin, a vertical meridian must rotate as one
+    // segment. Its x drift is allowed only from the specified roll.
+    const angle=x*(rig.adult?.071:.095)
+    const centre=rig.points.filter(p=>Math.abs(p.dx)<rig.d*.30 && p.v>=a.e && p.v<rig.neck)
+    assert.ok(centre.length>=4)
+    for(const p of centre){
+      const idx=rig.points.indexOf(p)*4
+      const q=centre.find(q=>q.u===p.u)
+      const prev=rig.points.indexOf(q)*4
+      const gap=p.v-q.v
+      assert.ok(Math.abs(rig.vertices[idx]-rig.vertices[prev]+gap*Math.sin(angle))<.001,a.name)
+      assert.ok(Math.abs(rig.vertices[idx+1]-rig.vertices[prev+1]-gap*Math.cos(angle))<.001,a.name)
+    }
     rig.points.forEach((p,i)=>{
       if(p.v<rig.neck||Math.abs(p.dx)>rig.d)return
       const dx=Math.abs(v[i*4]-p.u)

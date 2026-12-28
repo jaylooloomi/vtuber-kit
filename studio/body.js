@@ -69,7 +69,7 @@ const frontOrder=[
 
 // Fit the chin from the edge under the cheeks, not the outer silhouette
 // (often a scarf or a ponytail). Follow a separate path on each side.
-function jawLine(rgba,w,a){
+export function jawLine(rgba,w,a){
   const {x,y,e,d}=a, adult=!!a.style
   const radius=(a.style==='帥氣'?2.02:adult?1.8:1.88)*d
   const line=new Int16Array(w)

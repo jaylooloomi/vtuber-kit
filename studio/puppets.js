@@ -1,3 +1,4 @@
+import {separateHead,poseSeparate} from './separate-head.js'
 // A registered surface owns its own texture, triangle subset and local warp.
 // The common head projection is evaluated only once per frame.
 import {loadPlates} from './plates.js'
@@ -6,6 +7,8 @@ import {paintEye} from './eyes.js'
 import {paintMouth} from './mouth.js'
 import {bind,poseMesh} from './rig.js'
 
+// The back hair rests on the shoulders. Side locks and bangs follow the skull.
+const torsoParts=new Set(['underpaint','hairBackL','hairBackR','costume','shoulderL','shoulderR','neck'])
 const models=new WeakMap()
 const canvas=(width,height)=>Object.assign(document.createElement('canvas'),{width,height})
 function part(name,source,rig,bounds){
@@ -42,6 +45,7 @@ async function build(img,a){
   const plates=a.direction ? undefined : await loadPlates(img,a)
   const body=bodyLayers(img,a,plates)
   const rig=bind(a,img.width,img.height)
+  if(plates)separateHead(img,body,rig,a)
   const parts=[]
   for(const [name,layer] of Object.entries(body)){
     if(name==='hairCrown'){
@@ -82,7 +86,7 @@ export function localWarp(name,s,a){
   const far=Math.max(0,side*x)
   if(name==='eyeL'||name==='eyeR')return [.024*x*d,.009*y*d,-.055*far*far,0]
   if(name==='mouth')return [.037*x*d,.014*y*d,-.033*x*x,0]
-  if(name==='nose')return [(a.style?.068:.039)*x*d,.026*y*d,0,0]
+  if(name==='nose'&&!a.style)return [.039*x*d,.026*y*d,0,0]
   if(name.startsWith('brow'))return [.018*x*d,-.085*d*brow,0,0]
   if(name.startsWith('ear'))return [-.048*x*d,-.018*(y-side*roll)*d,0,0]
   if(name.startsWith('hairBack'))return [-.014*x*d,0,0,.017*swing-.005*x]
@@ -112,8 +116,15 @@ export function drawMeshes(gl,program){
   gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA)
   return (model,s)=>{
     const {rig,parts,a}=model
-    gl.bufferData(gl.ARRAY_BUFFER,poseMesh(rig,s),gl.DYNAMIC_DRAW)
+    if(rig.torso)poseSeparate(rig,s)
+    else poseMesh(rig,s)
+    let activeMesh
     for(const p of parts){
+      const mesh=rig.torso&&torsoParts.has(p.name)?rig.torso:rig.vertices
+      if(mesh!==activeMesh){
+        gl.bufferData(gl.ARRAY_BUFFER,mesh,gl.DYNAMIC_DRAW)
+        activeMesh=mesh
+      }
       let texture=textures.get(p)
       const init=!texture
       if(init){

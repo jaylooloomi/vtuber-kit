@@ -142,7 +142,7 @@ function build(img,g) {
     const tint=samples[u>0?2:0]
     // Keep the surrounding hair, frame edges and skin texture anchored.
     const skinDistance=adult?distance:Math.hypot(dx*.985,(dy+.04)*.98)
-    const brow=adult?0:ease(clamp((-v/d-.57)*8))
+    const brow=adult?0:ease(clamp((-v/d-(id===23?.68:.57))*8))
     const edge=Math.max(brow,ease(clamp((skinDistance-(adult?.79:.92))/(adult?.31:.18))))
     const depth=clamp((1-dy)*.5)
     const shade=1-depth*(adult?.21:.034)-(adult?.093*Math.exp(-dy*dy*4):0)
@@ -302,7 +302,7 @@ export function paintEye(ctx,img,a,s,side) {
   ctx.save()
   local(ctx,g)
   const alpha=ctx.globalAlpha
-  const blink=ease(clamp(t/.065))
+  const blink=ease(clamp(t/.105))
   ctx.drawImage(g.neutral.canvas,-X,-Y)
   const opening=aperture(g,t)
   // Only cover the part swept by the lid. Never wash skin over the iris.
@@ -317,8 +317,11 @@ export function paintEye(ctx,img,a,s,side) {
   }
   if(t<1&&(dx||dy)){
     ctx.save()
-    ctx.globalAlpha*=clamp(Math.hypot(dx,dy)*1.3)
     ctx.clip(opening)
+    // Subpixel gaze changes should move the existing glints, not blend
+    // the white of the eye through a second semi-transparent iris.
+    ctx.drawImage(g.neutral.canvas,-X+dx,-Y+dy)
+    ctx.globalAlpha*=ease(clamp((Math.hypot(dx,dy)-.65)/1.45))
     ctx.drawImage(parts.sclera.canvas,-X,-Y)
     ctx.drawImage(parts.iris.canvas,-X+dx,-Y+dy)
     ctx.drawImage(parts.highlight.canvas,-X+dx*.85,-Y+dy*.8)
@@ -331,6 +334,29 @@ export function paintEye(ctx,img,a,s,side) {
     lash(ctx,g,t,false)
   }
   ctx.globalAlpha=alpha
+  if(!g.adult && (blink||dx||dy)){
+    // Preserve the original fringe above the moving lash fan.
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(-X,-Y,W,Y-(g.id===23?.74:.60)*g.d)
+    if(g.id===32 && side===-1){
+      ctx.moveTo(-38,-24)
+      ctx.lineTo(-35,-24)
+      ctx.quadraticCurveTo(-28,0,-14,10)
+      ctx.lineTo(-22,-12)
+      ctx.lineTo(-17,-8)
+      ctx.lineTo(-24,-25)
+      ctx.closePath()
+      ctx.moveTo(36,-26)
+      ctx.lineTo(36,0)
+      ctx.lineTo(23,-8)
+      ctx.lineTo(3,-22)
+      ctx.closePath()
+    }
+    ctx.clip()
+    ctx.drawImage(g.neutral.canvas,-X,-Y)
+    ctx.restore()
+  }
   if(g.id===7||g.id===37||blink||dx||dy)ctx.drawImage(g.rim.canvas,-X,-Y)
   ctx.restore()
 }
