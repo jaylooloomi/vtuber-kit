@@ -80,6 +80,7 @@ STOP_JS = """() => new Promise((r) => { window.__rec.onstop = r; window.__rec.st
 # 不在這裡停掉擷取的軌道：停掉本分頁的擷取軌道會讓 Chrome 關掉分頁（實測）；瀏覽器關閉時軌道一併結束
 
 # 量畫面更新間隔（rAF）：錄影前後各一段，分清是節目畫面卡，還是錄影漏格
+PERF_PROBE_JS = (Path(__file__).resolve().parent / 'perf_probe.js').read_text(encoding='utf-8')
 RAF_JS = "window.__raf=[];(function f(t){window.__raf.push(performance.now());requestAnimationFrame(f);})();"
 LONGTASK_JS = ("window.__lt=[];try{new PerformanceObserver(l=>{for(const e of l.getEntries()){const a=(e.attribution&&e.attribution[0])||{};"
                "window.__lt.push([Math.round(e.startTime),Math.round(e.duration),a.containerName||'',a.containerSrc||'',a.containerType||''])}"
@@ -262,6 +263,8 @@ def run(a):
                                                          '--disable-features=CalculateNativeWinOcclusion'])
             ctx = br.new_context(viewport={'width': 1280, 'height': 720})
             ctx.add_init_script(LONGTASK_JS)
+            if os.environ.get('OFFLINE_SHOW_PERF_PROBE'):
+                ctx.add_init_script(PERF_PROBE_JS)   # 先包裝，再由 RAF_JS 使用
             ctx.add_init_script(RAF_JS)
 
             def route(r):
@@ -327,6 +330,13 @@ def run(a):
                 cdp.send('Tracing.start', {'categories': 'devtools.timeline,disabled-by-default-devtools.timeline,'
                                            'disabled-by-default-v8.cpu_profiler,v8.execute',
                                            'transferMode': 'ReportEvents'})
+            prof_out = os.environ.get('OFFLINE_SHOW_CPU_PROFILE')   # 只給卡頓分析：CDP 取樣式 CPU 分析（按下開始時開始）
+            prof = None
+            if prof_out:
+                prof = page.context.new_cdp_session(page)
+                prof.send('Profiler.enable')
+                prof.send('Profiler.setSamplingInterval', {'interval': 500})
+                prof.send('Profiler.start')
             page.click('#start')
             t0 = time.time()
             result['t0_client_ms'] = int(t0 * 1000)
@@ -389,6 +399,11 @@ def run(a):
             result['counters_server'] = api(port, 'GET', '/api/counters')
             try:
                 result['longtasks_top_ms'] = page.evaluate('window.__lt')[:40]
+                if os.environ.get('OFFLINE_SHOW_PERF_PROBE'):
+                    probe = page.evaluate('window.__probe || null')
+                    result['warm_info'] = page.evaluate('window.__warmInfo || null')
+                    Path(os.environ['OFFLINE_SHOW_PERF_PROBE']).parent.mkdir(parents=True, exist_ok=True)
+                    Path(os.environ['OFFLINE_SHOW_PERF_PROBE']).write_text(json.dumps(probe, ensure_ascii=False), encoding='utf-8')
             except Exception:
                 pass
             result['injections'] = injections
@@ -396,6 +411,11 @@ def run(a):
             try:
                 if not a.no_capture:
                     stop_ms = page.evaluate(STOP_JS)
+                if prof_out:
+                    prof_data = prof.send('Profiler.stop')['profile']
+                    Path(prof_out).parent.mkdir(parents=True, exist_ok=True)
+                    Path(prof_out).write_text(json.dumps(prof_data), encoding='utf-8')
+                    result['cpu_profile'] = {'file': Path(prof_out).name, 'samples': len(prof_data.get('samples', []))}
                 if trace_out:
                     done = {'flag': False}
                     cdp.on('Tracing.tracingComplete', lambda ev: done.__setitem__('flag', True))
