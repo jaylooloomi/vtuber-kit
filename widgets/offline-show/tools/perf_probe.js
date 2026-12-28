@@ -46,3 +46,19 @@
     });
   }
 })();
+// 程式快取紀錄（只讀）：每 20 毫秒看一次遊戲渲染器的程式清單，新出現的程式記下時間與 cacheKey。
+(function(){
+  const P = window.top.__probe;
+  const seen = new Set();
+  setInterval(() => {
+    const A = window.__APEX__;
+    const info = A && A.world && A.world.renderer && A.world.renderer.info;
+    if (!info || !info.programs) return;
+    for (const p of info.programs) {
+      if (seen.has(p)) continue;
+      seen.add(p);
+      const r = A.world.renderer;
+      (P.programKeys ||= []).push({t: Math.round(performance.now()), key: String(p.cacheKey || ''), ocs: r.outputColorSpace, rt: r.getRenderTarget() ? 'rt' : 'screen', toneMap: r.toneMapping});
+    }
+  }, 20);
+})();
