@@ -19,10 +19,8 @@ export async function loadViews(a){
   return img
 }
 
-// Two thresholds keep a noisy tracking sample from alternating key drawings.
-export function chooseView(img,a,x,last=0){
+// Alternate illustrations are for inspecting the exported art only.
+export function chooseView(img,a,x){
   const available=views.get(img)
-  if(!available)return {img,a}
-  const threshold=last && Math.sign(x)===last ? .69 : .83
-  return available[Math.abs(x)<threshold?0:x<0?1:2]
+  return available ? available[x===0?0:x<0?1:2] : {img,a}
 }

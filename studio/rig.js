@@ -28,11 +28,16 @@ export function bind(a,w,h){
     const head=1-smooth(chin-d*(.45+side*.65),neck+d*1.65,v)
     const hair=side*head*smooth(-2.5,1,dy/d)
     const jaw=smooth(y-d*.25,chin,v)*(1-smooth(chin,neck,v))*(1-smooth(.6,1.9,lateral))
-    const depth=Math.max(0,1-(dx/(d*2.75))**2-(dy/(adult?d*4.7:d*3.1))**2)
+    // A rounded face with shallow temples. Keep the forehead and jaw
+    // connected to the cheeks as they approach the hair and collar.
+    const skull=1/(1+(lateral/2.02)**2)
+    const forehead=smooth(.65,3.3,-dy/d)
+    const chinWeight=smooth(e,chin,v)
+    const depth=skull*(1-.63*forehead-.23*chinWeight)
     const nose=Math.exp(-((dx/d)**2*4+((v-e-.6*(y-e))/d)**2*3))
-    const z=d*(depth*(adult?1.88:1.48)+nose*(adult?.31:.16)-.28*side)
+    const z=d*(depth*(adult?2.02:1.72)+nose*(adult?.31:.16)-.42*side)
     const brow=Math.exp(-(((Math.abs(dx)-d)/d)**2*3+((dy+(adult?.45:.82)*d)/d)**2*12))
-    points.push({u,v,dx,dy,z,head,hair,jaw,brow})
+    points.push({u,v,dx,dy,z,head,hair,jaw,brow,chinWeight,side})
     if(i&&j){
       const k=j*(cols+1)+i
       triangles.push(k-cols-2,k-cols-1,k,k-cols-2,k,k-1)
@@ -45,15 +50,15 @@ export function bind(a,w,h){
 // neck follows the body, trailing hair follows a damped spring.
 export function poseMesh(r,s){
   const {neck,head}=r.bones
-  const yaw=s.x*.37,pitch=s.y*.245,roll=s.roll*.14
+  const yaw=s.x*.42,pitch=s.y*.21,roll=s.roll*.13
   const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch)
   const cr=Math.cos(roll),sr=Math.sin(roll)
   let k=0
   for(const p of r.points){
-    const X=p.dx*cy+p.z*sy
+    const X=p.dx*(cy+.55*(1-cy)*p.side)+p.z*sy
     const Z=p.z*cy-p.dx*sy
-    const Y=p.dy*cp+Z*sp+head.localY
-    const tx=X*cr-Y*sr+neck.x+head.localX+s.x*r.d*.13
+    const Y=p.dy*cp+Z*sp*(1-.32*p.chinWeight)+head.localY
+    const tx=X*cr-Y*sr+neck.x+head.localX+s.x*r.d*.16
     const ty=X*sr+Y*cr+neck.y
     const vx=p.u+(tx-p.u)*p.head+p.hair*s.swing*r.d*.19
     const vy=p.v+(ty-p.v)*p.head+p.jaw*r.d*.105*s.mouth-p.brow*s.brow*r.d*.095
