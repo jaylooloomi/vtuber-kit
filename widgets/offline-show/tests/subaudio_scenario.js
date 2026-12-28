@@ -87,6 +87,8 @@ async function run(name, fn) {
     assert.ok(Math.abs((at[0.2] - at[0]) - 0.2) < 0.002, JSON.stringify(at));
     // 字幕跟著的是人聲起點（排程起點 + 0.1 秒 onset）+ 輸出延遲的對應時間：不是叫播放的時刻
     assert.ok(at[0] > 100 + 0.1, 'caption must not be at play-call time');
+    // 字幕比估計出聲時刻提早 PAINT_LEAD_S（實測的繪製延遲）：無延遲時，出聲 = 起點 0.03 + 人聲起點 0.1
+    assert.ok(Math.abs(at[0] - (100 + 0.03 + 0.1 - S.PAINT_LEAD_S)) < 0.002, 'paint lead: ' + at[0]);
   });
 
   await run('no_caption_when_cancelled_while_waiting', async () => {

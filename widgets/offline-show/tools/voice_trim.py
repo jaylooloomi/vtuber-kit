@@ -79,10 +79,15 @@ def trim_dir(src_dir, dst_dir, manifest):
     dst_dir.mkdir(parents=True, exist_ok=True)
     out, info = {}, {}
     for text, v in manifest.items():
-        on, sec, onset_in_file = trim_file(src_dir / v['file'], dst_dir / v['file'])
-        # onset_s：人聲起點在裁後檔內的秒數（瀏覽器排程字幕用；定義與 QA 相同，5% 峰值）
-        out[text] = {'file': v['file'], 'sec': round(sec, 2), 'onset_s': round(onset_in_file, 4)}
-        info[v['file']] = {'onset_raw_s': round(on, 4), 'sec_raw': v.get('sec'), 'sec_trimmed': round(sec, 2)}
+        on, sec, design_in_file = trim_file(src_dir / v['file'], dst_dir / v['file'])
+        # onset_s：人聲起點在「裁後檔」內的秒數，從裁後的檔量（不是設計值）：mp3 重新編碼後，
+        # 輕的前導可能剛好跨過 5% 門檻，量到的值會跟設計值不同；播放端與錄影校正都用這個量測值
+        measured = onset_seconds(decode_mono(dst_dir / v['file']))
+        if measured is None:
+            raise RuntimeError(f'裁後沒有聲音：{v["file"]}')
+        out[text] = {'file': v['file'], 'sec': round(sec, 2), 'onset_s': round(measured, 4)}
+        info[v['file']] = {'onset_raw_s': round(on, 4), 'onset_design_s': round(design_in_file, 4),
+                           'onset_s': round(measured, 4), 'sec_raw': v.get('sec'), 'sec_trimmed': round(sec, 2)}
     (dst_dir / 'manifest.json').write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding='utf-8')
     (dst_dir / 'trim-report.json').write_text(json.dumps({'pre_s': PRE_S, 'files': info}, ensure_ascii=False, indent=1),
                                               encoding='utf-8')

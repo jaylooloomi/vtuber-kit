@@ -25,6 +25,8 @@ import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import av_calib as AC  # noqa: E402  影音校正（閃光與短音）
 
 HERE = Path(__file__).resolve().parents[1]
 RUNS = HERE / 'rehearsal-local' / 'runs'
@@ -36,6 +38,8 @@ END_PHASES = ('end', 'cut', 'error', 'blocked')
 CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間照原樣補進這個格子，約 20 毫秒一格）
 CAPTURE_TOL_S = 1.0     # 成品長度與實際錄影時間相差超過這麼多，就不可信，不產出 mp4
 LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
+CALIB_N = 5             # 影音校正：開演前與結尾各放幾次閃光＋短音（只給彩排錄影）
+CALIB_GAP_MS = 500      # 兩次標記之間的間隔（毫秒）；搜尋範圍是 ±0.2 秒，所以不可低於 400
 CODEC_MIME = {'vp8': 'video/webm;codecs=vp8,opus', 'h264': 'video/mp4;codecs=avc1.42E01E,mp4a.40.2'}
 
 # 只在彩排錄影時注入，不影響正式播出頁
@@ -72,6 +76,26 @@ CAPTURE_JS = """async (o) => {
     const aset = s.getAudioTracks()[0].getSettings();   // 錄影開始後才讀：實際生效的聲音設定
     return {width: surf.width, height: surf.height, fps: surf.frameRate, mime: o.mime, vbps: o.vbps, audio: aset};
   } catch (e) { return {error: e.name + ': ' + e.message}; }
+}"""
+
+# 影音校正標記：同一瞬間畫面閃白（整個畫面，約 6 格）＋1 千赫短音（80 毫秒）。只由彩排工具注入，不在播出頁裡。
+# 短音排在 currentTime 立即送出（不另加延遲，否則量到的偏差會多出那段延遲）。回傳 Date.now()（毫秒）。
+MARK_JS = """() => {
+  const d = document.createElement('div');
+  d.id = 'calib-flash';
+  d.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:2147483647;pointer-events:none';
+  document.body.appendChild(d);
+  window.__calibCtx = window.__calibCtx || new (window.AudioContext || window.webkitAudioContext)();
+  const ac = window.__calibCtx;
+  if (ac.state !== 'running') ac.resume();
+  const o = ac.createOscillator(), g = ac.createGain();
+  g.gain.value = 0.8; o.frequency.value = 1000; o.connect(g); g.connect(ac.destination);
+  o.start(ac.currentTime); o.stop(ac.currentTime + 0.08);
+  const ms = Date.now();
+  let frames = 0;
+  const done = () => { frames += 1; if (frames >= 6) d.remove(); else requestAnimationFrame(done); };
+  requestAnimationFrame(done);
+  return ms;
 }"""
 
 STOP_JS = """() => new Promise((r) => { window.__rec.onstop = r; window.__rec.stop(); })
@@ -211,10 +235,16 @@ def flow_problems(plan, events):
     return missing
 
 
-def make_mp4(webm, mp4, trim_s, length_s):
-    subprocess.run([FFMPEG, '-v', 'error', '-y', '-ss', f'{trim_s:.3f}', '-i', str(webm), '-t', f'{length_s:.3f}',
-                    '-vf', 'scale=1280:720', '-r', str(CAPTURE_FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
-                    '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(mp4)], check=True, timeout=1800)
+def make_mp4(webm, mp4, trim_s, length_s, video_shift_s=0.0):
+    """video_shift_s：畫面相對聲音的校正（秒）。負值＝畫面提早。只平移畫面，聲音的時間不動。"""
+    enc = ['-vf', 'scale=1280:720', '-r', str(CAPTURE_FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+           '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart']
+    if abs(video_shift_s) < 1e-9:
+        cmd = [FFMPEG, '-v', 'error', '-y', '-ss', f'{trim_s:.3f}', '-i', str(webm), '-t', f'{length_s:.3f}']
+    else:
+        cmd = [FFMPEG, '-v', 'error', '-y', '-i', str(webm), '-itsoffset', f'{video_shift_s:.4f}', '-i', str(webm),
+               '-map', '0:a', '-map', '1:v', '-ss', f'{trim_s:.3f}', '-t', f'{length_s:.3f}']
+    subprocess.run(cmd + enc + [str(mp4)], check=True, timeout=1800)
 
 
 def check_mp4(mp4, length_s):
@@ -335,6 +365,13 @@ def run(a):
                 page.wait_for_timeout(1000)
                 result['wall_capture_start'] = wall_capture_start
             page.wait_for_timeout(1000)
+            calib_pre_ms, calib_end_ms = [], []
+            if not a.no_capture:
+                # 影音校正（開演前）：這段在成品裡會被剪掉（裁到開演前 LEAD_S 秒），標記之後留一段空白才點開始
+                for _ in range(CALIB_N):
+                    calib_pre_ms.append(page.evaluate(MARK_JS))
+                    page.wait_for_timeout(CALIB_GAP_MS)
+                page.wait_for_timeout(1200)
             # 節目窗口的量測起點：按下開始前的 rAF 與長任務位置
             raf_click_idx = len(page.evaluate('window.__raf'))
             perf_click = page.evaluate('performance.now()')
@@ -427,6 +464,12 @@ def run(a):
             result['ended'] = end_seen is not None
             try:
                 if not a.no_capture:
+                    # 影音校正（結尾）：用來確認整場沒有漂移；成品在第一次結尾標記之前就結束
+                    page.wait_for_timeout(800)
+                    for _ in range(CALIB_N):
+                        calib_end_ms.append(page.evaluate(MARK_JS))
+                        page.wait_for_timeout(CALIB_GAP_MS)
+                    page.wait_for_timeout(800)
                     stop_ms = page.evaluate(STOP_JS)
                     result['wall_stop'] = time.time()
                 if prof_out:
@@ -506,7 +549,21 @@ def run(a):
             result['frames_captured'] = len(times)
             result['frame_gap_max_s'] = round(max(gaps), 3) if gaps else None
             result['frame_gap_over_0_12_s'] = sum(1 for g in gaps if g > 0.12)
-            make_mp4(webm, mp4, trim, length)
+            shift = 0.0
+            if calib_pre_ms and calib_end_ms:
+                # 影音校正：從錄影檔量閃光與短音；不合格就不產出校正後的 mp4，不套用預設值
+                cal = AC.measure_webm(webm, [(m - rec_start_ms) / 1000 for m in calib_pre_ms],
+                                      [(m - rec_start_ms) / 1000 for m in calib_end_ms], times)
+                # 成品在第一次結尾標記之前結束（標記不進成品）
+                length = min(length, (min(calib_end_ms) - rec_start_ms) / 1000 - 0.3 - trim)
+                result['calib'] = cal
+                # 校正前的成品（同一段，不平移）：留給 QA 對照用
+                make_mp4(webm, out / f'{a.run}-uncal.mp4', trim, length)
+                if not cal['ok']:
+                    raise CaptureError('影音校正不合格：' + '、'.join(cal['reasons']))
+                shift = -cal['applied_shift_s']
+                result['calib']['applied_video_shift_s'] = round(shift, 4)
+            make_mp4(webm, mp4, trim, length, video_shift_s=shift)
             dur = check_mp4(mp4, length)
             result['mp4'] = str(mp4)
             result['mp4_s'] = round(dur, 2)

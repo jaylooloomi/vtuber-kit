@@ -7,6 +7,8 @@
   'use strict';
   const LEAD_S = 0.03;       // 排程時預留的緩衝（秒），讓 start() 來得及
   const MAX_WAIT_S = 0.5;    // 字幕等待出聲的上限（秒）；估計值再晚也最多等這麼久
+  // 字幕比估計的出聲時刻提早這麼多排程：頁面實測「字幕改 DOM → 畫面畫出」中位數 17 毫秒（約一格），讓字幕正好在出聲那一格畫出來
+  const PAINT_LEAD_S = 0.017;
   const ONSET_RATIO = 0.05;  // 人聲起點：第一個達到峰值 5% 的取樣
 
   // 解碼後的 AudioBuffer → 人聲起點（秒）；完全沒有聲音回 null
@@ -82,7 +84,7 @@
       const t = now();
       const audibleS = audibleAt(ctx, startAt + e.onset, now);   // 估計的實際出聲時刻（瀏覽器時鐘，秒）
       log(name, 'audible', Date.now() + Math.round((audibleS - t) * 1000));
-      const wait = Math.min(Math.max(audibleS - t, 0), MAX_WAIT_S);
+      const wait = Math.min(Math.max(audibleS - PAINT_LEAD_S - t, 0), MAX_WAIT_S);
       h.timer = later(() => { h.timer = null; if (h.done) return; log(name, 'sub'); cb.onCaption(); }, wait * 1000);
       return h;
     }
@@ -102,5 +104,5 @@
     return { load, has, play, cancel, _audibleAt: audibleAt, _onsetOf: onsetOf };
   }
 
-  window.OfflineSubAudio = { create, LEAD_S, MAX_WAIT_S, ONSET_RATIO, onsetOf, audibleAt };
+  window.OfflineSubAudio = { create, LEAD_S, MAX_WAIT_S, PAINT_LEAD_S, ONSET_RATIO, onsetOf, audibleAt };
 })();
