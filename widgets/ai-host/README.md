@@ -25,6 +25,7 @@ python server.py
 AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留言會保留，每幾秒再試一次，超過 3 分鐘才放棄；只有 AI 給的台詞不合格，連續 3 次才丟掉那則；AI 依 `persona.md` 回空台詞代表略過，不會重試。回留言最多等 30 秒、閒聊 12 秒；開新的 claude 程序最多等 60 秒，電腦忙的時候剛開台可能要等一下才會回。
 
 - **改個性和詞彙**：編輯 `persona.md`，重開伺服器。
+- **換角色**：網址加 `?host=neko` 換成黑髮紫光貓耳主持人，例如 `live.html?obs=1&host=neko`；不加就是原本的橘髮主持人。個性和聲音目前共用，`persona.md` 裡的外觀描述仍是橘髮。想做新角色看 [tools/character](../../tools/character/README.md)。
 - **換模型**：設定環境變數 `HOST_MODEL`，預設 `claude-haiku-5-5`。
 - **接直播平台**：把留言用 `POST /comment` 送進來，內容 `{"name":"名字","text":"留言"}`，加上標頭 `X-Live: 1`。Twitch 還沒接。
 
@@ -56,6 +57,7 @@ AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留�
 | --- | --- | --- |
 | `web/rig/`（角色動畫程式） | [Anime2.5DRig](https://github.com/852wa/Anime2.5DRig) `d9c80ac`，未附鏡頭追蹤模型與範例角色 | MIT，見 `web/rig/LICENSE` |
 | `web/rig/host.psd`、`host-original.png` | AI 生成的原創角色，以 [See-through](https://github.com/shitagaki-lab/see-through) 拆圖層後手動修整 | 本專案自有 |
+| `web/rig/neko.psd`、`neko-original.png` | 本專案擁有者用 AI 生成的角色，經 Codex 圖片生成重畫成高解析版，以 See-through 拆圖層後用 `tools/character` 修整 | 本專案自有 |
 | `web/snake.html` | [vtuber-playbox](https://github.com/jaylooloomi/vtuber-playbox) 的 3D 貪食蛇，加了音量控制 | 本專案自有 |
 | 語音 | [edge-tts](https://github.com/rany2/edge-tts)，非官方的微軟語音介面 | 正式營利直播前建議換成 Azure 官方語音 |
 
