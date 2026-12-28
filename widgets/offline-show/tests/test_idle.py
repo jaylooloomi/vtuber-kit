@@ -178,7 +178,7 @@ class LeaseExpiryIdleTests(unittest.TestCase):
         self.assertEqual(h.show.command(cmd('take', by='director'))['status'], 'done')
         h.step(3.5)
         st = h.show.state()
-        self.assertEqual((st['controller'], st['scene'], st['phase']), ('program', 'safe', 'waiting_director'))
+        self.assertEqual((st['controller'], st['scene'], st['phase']), ('program', 'fallback', 'waiting_director'))
         self.assertTrue(h.show.idle_on)
         seq = max([d['seq'] for d in h.directives()] or [0])
         h.step(20)

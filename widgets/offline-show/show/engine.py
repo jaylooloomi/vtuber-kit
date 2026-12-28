@@ -630,9 +630,9 @@ class Show:
             self.controller = 'program'
             self._handover(old['holder'], 'program', 'lease 過期未續', now)
             self.held = None
-            self._scene('safe', now)
+            self._scene('fallback', now)   # 備援畫面：遊戲藏起來、主持人與字幕看得到（安全畫面會蓋住字幕）
             self.phase = 'waiting_director'
-            self._idle_start(now)          # 等導播期間輪播已核准的待機台詞（安全畫面會蓋住字幕，台詞目前只聽得到）；接手、交還、stop 會立刻切掉
+            self._idle_start(now)          # 等導播期間輪播已核准的待機台詞；接手、交還、stop 會立刻切掉
             self._wake_deadline = now + self.wake_timeout
             if wake:   # 接手的指令會自己處理，這時不必再外部喚醒
                 self._wake(f'lease-{old["id"][:6]}', now)

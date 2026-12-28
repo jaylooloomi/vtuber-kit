@@ -206,14 +206,14 @@ class ControlTests(unittest.TestCase):
         hos = h.show.handovers_view()
         self.assertEqual([(x['from'], x['to']) for x in hos], [('program', 'director'), ('director', 'program')])
 
-    def test_lease_expiry_reclaims_and_keeps_safe_screen(self):
+    def test_lease_expiry_reclaims_and_shows_fallback_with_subtitles(self):
         h = Harness(lease_ttl=3.0, wake_timeout=50)
         h.show.start()
         t = h.show.command(cmd('take', by='director'))
         h.step(3.5)
         st = h.show.state()
         self.assertEqual(st['controller'], 'program')
-        self.assertEqual(st['scene'], 'safe')
+        self.assertEqual(st['scene'], 'fallback')
         self.assertEqual(st['phase'], 'waiting_director')
         self.assertEqual(len(h.wakes), 1)
 
@@ -759,7 +759,7 @@ class QaFixTests(unittest.TestCase):
         self.assertNotEqual(h.show.phase, 'waiting_director')
         self.assertEqual(h.wakes, [])
 
-    def test_take_after_expiry_records_expiry_first_and_switches_safe(self):
+    def test_take_after_expiry_records_expiry_first_and_switches_fallback(self):
         h = Harness(lease_ttl=30.0)
         h.show.start()
         h.show.command(cmd('take', by='director', ttl=5))
@@ -770,7 +770,7 @@ class QaFixTests(unittest.TestCase):
         self.assertIn('lease 過期未續', reasons)
         self.assertLess(reasons.index('lease 過期未續'), len(reasons) - 1)   # 過期紀錄排在新接手之前
         scenes = [d['scene'] for d in h.directives() if d['kind'] == 'scene']
-        self.assertIn('safe', scenes)
+        self.assertIn('fallback', scenes)
         self.assertEqual(h.wakes, [])                   # 導播接手後不再外部喚醒
 
     def test_game_start_logged_once_per_match(self):
