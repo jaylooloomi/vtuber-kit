@@ -191,7 +191,81 @@ def locate_voice(audio, ref, guess_idx):
     return int(np.median(starts)), info
 
 
-def measure(video, rows, method='onset'):
+ONSET_MAX_DIFF_S = 0.020   # 兩種方法都成立時，位置相差不超過這個值才可信（與多段法的 SPREAD_MAX_S 同一標準）
+
+
+def locate_onset(audio, ref, guess_idx):
+    """開頭法：語音檔開頭 0.5 秒（第一個有聲取樣起算）的 NCC 定位。回傳 (語音起點取樣或 None, ncc)。"""
+    on = onset_index(ref)
+    seg = ref[on: on + SR // 2]
+    idx, ncc = locate_audio(audio, seg, guess_idx)
+    if idx is None or ncc < NCC_MIN:
+        return None, ncc
+    return idx - on, ncc
+
+
+VOICE_LEVEL_MIN = 0.5    # 缺段：有聲段在錄影中的均方根低於「依該句音量推算」的一半（遊戲聲只會增加能量，所以只看能量）
+
+
+def voice_integrity(audio, ref, start):
+    """語音完整性（開始位置已選定之後才檢查）。回傳 (通過 bool, 原因 或 None, 詳細 dict)。
+    錯位（voice_conflict）：任何有聲段的 NCC ≥ NCC_MIN，但它推得的起點與 start 相差超過 SPREAD_MAX_S。
+    缺段（voice_missing）：任何有聲段在錄影中的均方根 < VOICE_LEVEL_MIN × 依該句音量推算的均方根。
+      該句音量 g = 用 start 對齊後的最小平方增益（只用這一句自己的對齊段）。
+    NCC 低只代表被其他聲音蓋到，不判缺段。"""
+    L = int(SEG_S * SR)
+    step = int(STEP_S * SR)
+    n = ref.size
+    if n < L or start is None or start < 0 or start + n > audio.size:
+        return True, None, {'skipped': 'window_outside_capture'}
+    win = audio[start:start + n].astype(np.float64)
+    r = ref.astype(np.float64)
+    denom = float(np.dot(r, r))
+    g = float(np.dot(win, r) / denom) if denom > 0 else 0.0
+    detail = {'gain': round(g, 4), 'checked': 0, 'conflicts': 0, 'missing': 0}
+    for off in range(0, n - L + 1, step):
+        seg = ref[off:off + L]
+        ref_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
+        if ref_rms < VOICED_RMS:
+            continue
+        detail['checked'] += 1
+        idx, ncc = locate_audio(audio, seg, start + off)
+        if idx is not None and ncc >= NCC_MIN and abs((idx - off) - start) / SR > SPREAD_MAX_S:
+            detail['conflicts'] += 1
+        cap_rms = float(np.sqrt(np.mean(audio[start + off:start + off + L].astype(np.float64) ** 2)))
+        if cap_rms < VOICE_LEVEL_MIN * abs(g) * ref_rms:
+            detail['missing'] += 1
+    if detail['conflicts']:
+        return False, 'voice_conflict', detail
+    if detail['missing']:
+        return False, 'voice_missing', detail
+    return True, None, detail
+
+
+def locate_sentence(audio, ref, guess_idx):
+    """定案（退路）：只用開頭法（QA 已審過的原規則）：語音檔開頭 0.5 秒 NCC ≥ NCC_MIN 才可信。
+    多段法與語音完整性檢查只當作附加數字（info['voice_check']），不改變可信與否，由 QA 判斷。
+    回傳 (語音起點取樣 或 None, 情況名稱, 資訊 dict)。情況：onset_ok（可信）、onset_failed（未過）。"""
+    on_pos, on_ncc = locate_onset(audio, ref, guess_idx)
+    info = {'onset_ncc': round(float(on_ncc), 4)}
+    v_pos, vinfo = locate_voice(audio, ref, guess_idx)
+    check = {'multi_seg_passed': v_pos is not None, 'reason': vinfo.get('reason'), 'voiced': vinfo.get('voiced'),
+             'passed': vinfo.get('passed')}
+    if on_pos is not None:
+        check['integrity'] = voice_integrity(audio, ref, on_pos)[2]
+        check['integrity_ok'] = voice_integrity(audio, ref, on_pos)[0]
+        if v_pos is not None:
+            check['methods_diff_s'] = round(abs(on_pos - v_pos) / SR, 4)
+    info['voice_check'] = check
+    if on_pos is None:
+        return None, 'onset_failed', info
+    return on_pos, 'onset_ok', info
+
+
+CASES = ('onset_ok', 'onset_failed')
+
+
+def measure(video, rows):
     audio = decode_audio(video)
     times = frame_times(video)
     F = box_frames(video)
@@ -201,44 +275,37 @@ def measure(video, rows, method='onset'):
     for r in rows:
         ref = decode_audio(VOICE_DIR / r['name'])
         guess = int(round(r['start_s'] * SR))
-        if method == 'voice':
-            pos, vinfo = locate_voice(audio, ref, guess)
-            if pos is None:
-                out.append({'name': r['name'], 'status': 'low_audio_confidence', 'reason': vinfo['reason'], 'voice': vinfo})
-                continue
-            A = pos / SR                       # 語音檔第 0 個取樣在影片裡的時間
-            ncc = vinfo['ncc']
-        else:
-            on = onset_index(ref)
-            seg = ref[on: on + SR // 2]       # 舊做法：只看開頭 0.5 秒（留作比較）
-            idx, ncc = locate_audio(audio, seg, guess)
-            if idx is None:
-                out.append({'name': r['name'], 'status': 'no_audio_match'}); continue
-            A = (idx - on) / SR
-            if ncc < NCC_MIN:
-                out.append({'name': r['name'], 'A': round(A, 3), 'ncc': round(ncc, 3), 'status': 'low_audio_confidence'})
-                continue
+        pos, case, info = locate_sentence(audio, ref, guess)
+        if pos is None:
+            out.append({'name': r['name'], 'status': 'low_audio_confidence', 'case': case, 'info': info})
+            continue
+        A = pos / SR                           # 語音檔第 0 個取樣在影片裡的時間
         S, nmatch = subtitle_frame(F, times, A)
         if S is None or S == 'clipped':
-            out.append({'name': r['name'], 'A': round(A, 3), 'ncc': round(ncc, 3),
+            out.append({'name': r['name'], 'A': round(A, 3), 'case': case,
+                        'voice_check': info.get('voice_check'),
                         'status': 'no_subtitle_frame' if S is None else 'clipped_at_video_start'})
             continue
         out.append({'name': r['name'], 'start_s': r['start_s'], 'A': round(A, 3), 'S': round(S, 3),
-                    'err': round(S - A, 3), 'ncc': round(ncc, 3), 'match_frames_in_window': nmatch,
-                    'status': 'ok'})
+                    'err': round(S - A, 3), 'case': case, 'match_frames_in_window': nmatch,
+                    'voice_check': info.get('voice_check'), 'status': 'ok'})
     return out
 
 
 def summarize(items, excluded_cut=0):
     """通過條件：應量的句子（items，含未配對）全部可信配對、全部在 PASS_S 秒內，而且至少 8 句。
-    任何未配對都列出原因（unmatched_reasons）並判未過；被切掉的句子不在應量之列，只列數量。"""
+    任何未配對都列出原因（unmatched_reasons）並判未過；被切掉的句子不在應量之列，只列數量。
+    case_counts 列出各判定情況的句數（含未配對）。"""
     ok = [x for x in items if x.get('status') == 'ok']
     bad = [x for x in items if x.get('status') != 'ok']
     reasons = {}
     for x in bad:
         reasons[x.get('status', '?')] = reasons.get(x.get('status', '?'), 0) + 1
+    case_counts = {c: sum(1 for x in items if x.get('case') == c) for c in CASES}
+    qa_flags = [x['name'] for x in ok if (x.get('voice_check') or {}).get('multi_seg_passed') is False
+                or not (x.get('voice_check') or {}).get('integrity_ok', True)]
     base = {'expected': len(items), 'excluded_cut': excluded_cut, 'matched_ok': len(ok), 'unmatched': len(bad),
-            'unmatched_reasons': reasons, 'ncc_min': NCC_MIN, 'pass_limit_s': PASS_S}
+            'unmatched_reasons': reasons, 'case_counts': case_counts, 'qa_flags_multiseg': qa_flags, 'ncc_min': NCC_MIN, 'pass_limit_s': PASS_S}
     if not ok:
         base.update({'n': 0, 'pass': False})
         return base
@@ -250,7 +317,7 @@ def summarize(items, excluded_cut=0):
     base.update({
         'n': len(ok),
         'mean_err_s': round(float(e.mean()), 3), 'mean_abs_err_s': round(float(np.abs(e).mean()), 3),
-        'max_abs_err_s': round(float(np.abs(e).max()), 3), 'min_ncc': round(min(x['ncc'] for x in ok), 3),
+        'max_abs_err_s': round(float(np.abs(e).max()), 3),
         'within_0_12s': int(np.sum(np.abs(e) <= PASS_S)), 'over_0_12s': len(over),
         'mean_by_third': per,
         'pass': bool(not bad and len(ok) >= 8 and not over),
@@ -263,13 +330,12 @@ def main(argv):
     ap.add_argument('video')
     ap.add_argument('timeline')
     ap.add_argument('--out', default=None)
-    ap.add_argument('--method', choices=['voice', 'onset'], default='onset', help='voice：多段一致（預設）；onset：舊的開頭 0.5 秒（只供比較）')
     a = ap.parse_args(argv)
     data = json.loads(Path(a.timeline).read_text(encoding='utf-8'))
     rows = [r for r in data.get('rows', []) if not r.get('cut')]
     excluded_cut = len(data.get('rows', [])) - len(rows)
     rows.sort(key=lambda r: r['start_s'])
-    items = measure(a.video, rows, method=a.method)
+    items = measure(a.video, rows)
     # 語音紀錄裡沒有正常播完的句子（沒有 end、error、blocked）也算應量而未量到
     items += [{'name': f.get('name'), 'status': 'voice_failed', 'phase': f.get('phase')} for f in data.get('failed', [])]
     summary = summarize(items, excluded_cut)

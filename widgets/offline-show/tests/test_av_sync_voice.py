@@ -113,5 +113,81 @@ class VoiceLocatorTests(unittest.TestCase):
         self.assertIsNone(pos)
 
 
+class SentenceRuleTests(unittest.TestCase):
+    """定案規則（退路）：可信與否只看開頭法；多段法與完整性檢查只是附加數字。用替身定位結果檢查。"""
+
+    def _run(self, onset, voice, integrity=(True, None, {})):
+        saved = (AS.locate_onset, AS.locate_voice, AS.voice_integrity)
+        AS.locate_onset = lambda a, r, g: (onset, 0.95 if onset is not None else 0.2)
+        AS.locate_voice = lambda a, r, g: (voice, {'voiced': 5, 'passed': 4, 'reason': None if voice is not None else 'too_few_passed_segments'})
+        AS.voice_integrity = lambda a, r, st: integrity
+        try:
+            return AS.locate_sentence(np.zeros(10, np.float32), np.zeros(10, np.float32), 0)
+        finally:
+            AS.locate_onset, AS.locate_voice, AS.voice_integrity = saved
+
+    def test_onset_ok_is_trusted_even_if_multiseg_disagrees(self):
+        pos, case, info = self._run(1000, 1000 + int(0.5 * SR))
+        self.assertEqual((pos, case), (1000, 'onset_ok'))
+        self.assertEqual(info['voice_check']['methods_diff_s'], 0.5)
+
+    def test_onset_failed_is_untrusted_even_if_multiseg_passes(self):
+        pos, case, _ = self._run(None, 777)
+        self.assertIsNone(pos)
+        self.assertEqual(case, 'onset_failed')
+
+    def test_integrity_failure_is_flagged_for_qa_not_decided(self):
+        pos, case, info = self._run(1000, 1000, integrity=(False, 'voice_conflict', {'conflicts': 2}))
+        self.assertEqual((pos, case), (1000, 'onset_ok'))
+        self.assertFalse(info['voice_check']['integrity_ok'])
+
+    def test_no_method_option_or_old_path_left(self):
+        self.assertFalse(hasattr(AS, 'locate_audio_onset_only'))
+        self.assertNotIn('method', AS.measure.__code__.co_varnames)
+
+
+class IntegrityTests(unittest.TestCase):
+    """語音完整性：錯位（有段 NCC≥0.9 但位置差 >20 ms）與缺段（有聲段能量低於該句音量推算的一半）。"""
+
+    def setUp(self):
+        self.voice = synth_voice(1)
+        self.game = synth_game(2)
+        self.D = 6.0
+        self.total = int((self.D + 4.0 + 3.0) * SR)
+        self.s = int(round(self.D * SR))
+
+    def test_clean_passes(self):
+        cap = mix(self.voice, self.game, self.D, self.total)
+        ok, why, _ = AS.voice_integrity(cap, self.voice, self.s)
+        self.assertTrue(ok, why)
+
+    def test_second_half_shifted_is_conflict(self):
+        half = self.voice.size // 2
+        cap = np.zeros(self.total, np.float32)
+        cap[self.s:self.s + half] += self.voice[:half]
+        s2 = self.s + half + int(0.1 * SR)
+        cap[s2:s2 + self.voice.size - half] += self.voice[half:]
+        ok, why, _ = AS.voice_integrity(cap, self.voice, self.s)
+        self.assertFalse(ok)
+        self.assertEqual(why, 'voice_conflict')
+
+    def test_zeroed_segments_are_missing(self):
+        v = self.voice.copy()
+        seg = int(0.25 * SR)
+        for off in range(0, v.size - seg + 1, int(0.5 * SR))[::2]:
+            v[off:off + seg] = 0
+        cap = mix(v, self.game, self.D, self.total)
+        ok, why, _ = AS.voice_integrity(cap, self.voice, self.s)
+        self.assertFalse(ok)
+        self.assertEqual(why, 'voice_missing')
+
+    def test_volume_wobble_is_not_missing(self):
+        t = np.arange(self.voice.size) / SR
+        wobbled = (self.voice * 10 ** ((-0.5 + 3.5 * np.sin(2 * np.pi * t / 3.0)) / 20)).astype(np.float32)
+        cap = mix(wobbled, self.game, self.D, self.total)
+        ok, why, _ = AS.voice_integrity(cap, self.voice, self.s)
+        self.assertTrue(ok, why)
+
+
 if __name__ == '__main__':
     unittest.main()
