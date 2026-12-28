@@ -55,7 +55,8 @@ def standby():
     if hold > 0:
         log(f'值班延後 {hold:g} 秒才接手（備援畫面停留）')
         time.sleep(hold)
-    ctl('sim-fault', '--clear')
+    if os.environ.get('OFFLINE_SHOW_KEEP_FAULT') != '1':   # 只給「重開兩次都失敗」的對照：保留故障，不清除
+        ctl('sim-fault', '--clear')
     p = subprocess.run([sys.executable, str(CTL), 'recover', '--by', 'fake-director'],
                        capture_output=True, text=True, encoding='utf-8', timeout=300)
     log(f'recover 結束碼 {p.returncode}')

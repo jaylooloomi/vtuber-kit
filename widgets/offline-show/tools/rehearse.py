@@ -319,6 +319,14 @@ def run(a):
             raf_click_idx = len(page.evaluate('window.__raf'))
             perf_click = page.evaluate('performance.now()')
             result['wall_click'] = time.time()
+            trace_out = os.environ.get('OFFLINE_SHOW_TRACE_OUT')   # 只給效能分析：Chrome 追蹤（CDP Tracing），按下開始時開始、結束時存檔
+            trace_events = []
+            if trace_out:
+                cdp = page.context.new_cdp_session(page)
+                cdp.on('Tracing.dataCollected', lambda ev: trace_events.extend(ev.get('value', [])))
+                cdp.send('Tracing.start', {'categories': 'devtools.timeline,disabled-by-default-devtools.timeline,'
+                                           'disabled-by-default-v8.cpu_profiler,v8.execute',
+                                           'transferMode': 'ReportEvents'})
             page.click('#start')
             t0 = time.time()
             result['t0_client_ms'] = int(t0 * 1000)
@@ -340,6 +348,7 @@ def run(a):
                 plan = [(40.0, 'fault', {'game_freeze': True, 'reload_fail': True}, 'c-stall')]
             end_seen = None
             try:
+                shots_taken = set()
                 while time.time() - t0 < a.max_s:
                     el = time.time() - t0
                     while plan and el >= plan[0][0]:
@@ -368,6 +377,11 @@ def run(a):
                         break
                     if st['phase'] == 'stopped':
                         break
+                    shot_dir = os.environ.get('OFFLINE_SHOW_SHOT_DIR')   # 只留截圖用：播出頁的畫面，依場景變化與每 15 秒各存一張
+                    if shot_dir and (st.get('scene'), int(el) // 15) not in shots_taken:
+                        shots_taken.add((st.get('scene'), int(el) // 15))
+                        Path(shot_dir).mkdir(parents=True, exist_ok=True)
+                        page.screenshot(path=str(Path(shot_dir) / f'{int(el):04d}s-{st.get("scene")}.png'))
                     page.wait_for_timeout(500)
             except Exception as e:   # 錄影中斷也要留下結果（page 崩潰、逾時等）
                 result['run_error'] = f'{type(e).__name__}: {str(e)[:200]}'
@@ -382,6 +396,17 @@ def run(a):
             try:
                 if not a.no_capture:
                     stop_ms = page.evaluate(STOP_JS)
+                if trace_out:
+                    done = {'flag': False}
+                    cdp.on('Tracing.tracingComplete', lambda ev: done.__setitem__('flag', True))
+                    cdp.send('Tracing.end')
+                    for _ in range(200):
+                        if done['flag']:
+                            break
+                        page.wait_for_timeout(100)
+                    Path(trace_out).parent.mkdir(parents=True, exist_ok=True)
+                    Path(trace_out).write_text(json.dumps({'traceEvents': trace_events}), encoding='utf-8')
+                    result['trace'] = {'file': Path(trace_out).name, 'events': len(trace_events), 'perf_click_ms': perf_click}
                     result['wall_stop'] = time.time()
                 raf_all = page.evaluate('window.__raf')
                 # 節目窗口（按開始 → 停止）的畫面更新間隔與長任務；兩種模式都量，才能對照
