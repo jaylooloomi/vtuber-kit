@@ -19,10 +19,26 @@
 | `web/` | 播出頁（貓耳主持人、3D 貪食蛇、字幕、安全畫面、結束畫面） |
 | `examples/synthetic-script.json` | 合成範例腳本（不是節目台詞），供 schema 與測試使用 |
 | `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁，由瀏覽器錄下本分頁的畫面與聲音（getDisplayMedia＋MediaRecorder），轉成 1280×720 mp4 |
-| `tools/av_sync.py` | 從成品 mp4 量音字同步：字幕第一次出現的格，對上該句語音的聲音起點（不用播放紀錄量結果）。通過條件：應量的句子全部可信配對（聲音定位 NCC ≥ 0.9）、全部在 0.12 秒內、至少 8 句；任何未配對都列出原因並判未過 |
+| `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
+| `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 5 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄（十二個檔，共 144 項） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則（十八個檔，共 212 項） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
+
+## 安裝（工具用）
+
+播出程式（`server.py`、`show/`、`web/`）只用 Python 標準函式庫。彩排與量測工具另外需要：
+
+```bash
+pip install numpy psutil playwright edge-tts
+python -m playwright install chromium
+```
+
+- `numpy`：音字量測（`tools/av_sync.py`）與語音裁切（`tools/voice_trim.py`）。
+- `psutil`：連線與行程監看（`tools/tree_monitor.py`）。
+- `playwright`：彩排錄影與瀏覽器測試（`tools/rehearse.py`，需要 Chromium）。
+- `edge-tts`：開演前產語音（`tools/make_voice.py`，會連網，只送出台詞文字）。
+- `ffmpeg` 與 `ffprobe` 需在 PATH 上，錄影轉檔與音字量測都用到。
 
 ## 開始
 

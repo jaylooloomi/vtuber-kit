@@ -49,3 +49,22 @@ class TakeTtlTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TakeClearsQueuedSpeechTests(unittest.TestCase):
+    """接手時，程式已送給播出頁、還在排隊或未播完的台詞要立刻切掉（與緊急停止相同）；否則接手後還會播出程式台詞。"""
+
+    def test_take_clears_program_subtitles_already_sent(self):
+        h = Harness()
+        h.show.start()
+        before = h.show.seq
+        h.show._subtitle({'line': '程式台詞', 'mood': 'calm'}, h.clock())   # 程式已送出的字幕（頁面可能還在排隊）
+        res = h.show.command(cmd('take', by='director', ttl=30))
+        self.assertEqual(res['status'], 'done')
+        kinds = [d['kind'] for d in h.show.next_directives(before)]
+        self.assertIn('clear_subtitle', kinds)
+        self.assertGreater(kinds.index('clear_subtitle'), kinds.index('subtitle'))
+
+
+if __name__ == '__main__':
+    unittest.main()

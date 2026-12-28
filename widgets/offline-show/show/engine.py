@@ -715,6 +715,7 @@ class Show:
             self.controller = 'director'
             self.phase = 'director'
             self._idle_stop(now, 'take')
+            self._send('clear_subtitle', now)   # 程式台詞已送到頁面（可能還在排隊）：接手時一併切掉，與緊急停止相同
             self._handover(prev, 'director', str(payload.get('reason') or '導播接手')[:80], now, by=self.lease['holder'])
             rec.update(status='done', reason='已接手', lease=self.lease['id'], expires_in=ttl, ttl=ttl)
         self._log('cmd', cmd_id=rec['cmd_id'], cmd='take', status=rec['status'], reason=rec['reason'])

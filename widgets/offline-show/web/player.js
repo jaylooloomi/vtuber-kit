@@ -132,10 +132,13 @@
   }
 
   // ---- 著色器暖機：實作在 warmup.js（只在遊戲被備援畫面蓋著時執行；開賽時取消） ----
-  let warmedFor = null, warmCtl = null;
+  let warmedFor = null, warmCtl = null, warmStarts = 0;
+  // 只讀的觀察點（測試用）：暖機啟動次數與目前狀態；不影響暖機本身
+  window.__warmState = () => (warmCtl ? { starts: warmStarts, ...(warmCtl.state || {}) } : null);
   function warmShaders() {
     if (!G || warmedFor === G || !window.OfflineWarmup) return;
     warmedFor = G;
+    warmStarts += 1;
     warmCtl = window.OfflineWarmup.warm(G, {
       now, raf: (f) => requestAnimationFrame(f), later: (f, ms) => setTimeout(f, ms),
       speaking: () => now() < talkUntil,
