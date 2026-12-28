@@ -62,3 +62,40 @@
     }
   }, 20);
 })();
+// 個別顏色（InstancedMesh.instanceColor）從 null 變成有值的時間（只讀，每 100 毫秒檢查一次）。
+(function(){
+  const P = window.top.__probe;
+  const done = new WeakSet();
+  setInterval(() => {
+    const A = window.__APEX__;
+    const sc = A && A.world && A.world.scene;
+    if (!sc) return;
+    sc.traverse((o) => {
+      if (!o.isInstancedMesh || done.has(o)) return;
+      if (o.instanceColor) {
+        done.add(o);
+        (P.instanceColor ||= []).push({t: Math.round(performance.now()), uuid: o.uuid.slice(0, 8), count: o.count, name: o.name || ''});
+      }
+    });
+  }, 100);
+})();
+// 材質的 clearcoat 從 0 變成大於 0 的時間（只讀，每 100 毫秒檢查一次；用來對照 PHYSICAL＋CLEARCOAT 的程式）。
+(function(){
+  const P = window.top.__probe;
+  const last = new WeakMap();
+  setInterval(() => {
+    const A = window.__APEX__;
+    const sc = A && A.world && A.world.scene;
+    if (!sc) return;
+    sc.traverse((o) => {
+      const ms = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of ms) {
+        if (!m || !m.isMeshPhysicalMaterial) continue;
+        const prev = last.has(m) ? last.get(m) : 0;
+        const cur = m.clearcoat || 0;
+        if (prev === 0 && cur > 0) (P.clearcoatOn ||= []).push({t: Math.round(performance.now()), obj: o.name || o.type, uuid: m.uuid.slice(0, 8), value: cur});
+        last.set(m, cur);
+      }
+    });
+  }, 100);
+})();

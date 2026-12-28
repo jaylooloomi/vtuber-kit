@@ -118,6 +118,7 @@
     g.onEvent = (t, d) => { ev(t, d || {}); try { forward(t, d || {}); } catch (e) { console.error(e); } };
     A.lite = (on) => { const w = A.world; w._r ??= w.render.bind(w); w.render = on ? () => w.renderer.render(w.scene, A.cameraRig.camera) : w._r; };
     A.lite(true);
+    warmShaders();                    // 重開遊戲＝新文件：備援畫面蓋著時也要暖機
     A.ui.showPause = () => {};
     for (let i = 0; i < 4 && A.cameraRig.mode !== 'tactical'; i++) A.ui.h.onCameraToggle();
     if (pendingReload) {
@@ -128,6 +129,80 @@
       // 重開成功只代表遊戲載入好了，不開始比賽：畫面留在備援，由 B4 的 start_match 開始唯一一次比賽
       ack(s, 'done');
     }
+  }
+
+  // ---- 著色器預先編譯（只在遊戲蓋著的等待時段做，不畫出來、不發事件、不改狀態） ----
+  // 比賽中會第一次出現的三種程式變體（已用快取鍵量到）：
+  //  (1) InstancedMesh 第一次有個別顏色（instanceColor）：開賽前是 null；
+  //  (2) 物理材質第一次有清漆（clearcoat > 0）：開賽前是 0；
+  //  (3) 物件第一次可見、或其材質第一次被畫到。
+  // 做法：暫時把 (1)(2)(3) 的狀態設成比賽中的樣子，呼叫 renderer.compile 建立程式，
+  // 再逐格呼叫 program.getUniforms() 讓連結等待發生在蓋著的期間，最後全部還原。
+  // 有時間上限 WARM_MAX_S，超時或出錯就停下，照常開賽。
+  const WARM_MAX_S = 15;
+  let warmedFor = null;
+  let warmDummy = null;     // 保留參照，避免被回收（不 dispose）
+  function warmShaders() {
+    if (!G || warmedFor === G) return;
+    warmedFor = G;
+    const w = G.world, cam = G.cameraRig && G.cameraRig.camera;
+    if (!w || !w.renderer || !w.scene || !cam) return;
+    const r = w.renderer, undo = [], deadline = now() + WARM_MAX_S;
+    try {
+      w.scene.traverse((o) => {
+        if (o.isInstancedMesh && !o.instanceColor && o.material && o.material.color) {
+          const C = o.material.color.constructor;
+          o.setColorAt(0, new C(1, 1, 1));              // 只為了建立 instanceColor，預設值本來就是白色
+          undo.push(() => { o.instanceColor = null; });
+        }
+        const ms = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of ms) {
+          if (m && m.isMeshPhysicalMaterial && !m.clearcoat) {
+            m.clearcoat = 1e-6;                          // 讓程式取得清漆變體；值極小，不會改變畫面，還原為 0
+            undo.push(() => { m.clearcoat = 0; });
+          }
+        }
+        if (!o.visible) { o.visible = true; undo.push(() => { o.visible = false; }); }
+      });
+      // 比賽中才第一次出現的清漆材質：用同一種材質類別做一個暫時物件（形狀取場景裡任一個網格），只為了編譯，編完就移除。
+      // 材質不 dispose（dispose 會把剛編好的程式丟掉）。
+      let phys = null, geo = null;
+      w.scene.traverse((o) => {
+        if (!phys && o.material && !Array.isArray(o.material) && o.material.isMeshPhysicalMaterial) phys = o.material.constructor;
+        if (!geo && o.isMesh && o.geometry && !o.isInstancedMesh) geo = { g: o.geometry, M: o.constructor };
+      });
+      const dums = [];
+      if (phys && geo) {
+        for (const flat of [false, true]) {          // 平面著色（flatShading）是另一個變體，兩種都編
+          const dm = new phys({ clearcoat: 1e-6, flatShading: flat });
+          const dd = new geo.M(geo.g, dm);
+          w.scene.add(dd);
+          dums.push(dd);
+          warmDummy = dm;
+        }
+      }
+      const prevT = r.getRenderTarget();
+      r.setRenderTarget(null);
+      try { r.compile(w.scene, cam); }
+      finally {
+        r.setRenderTarget(prevT);
+        for (const dd of dums) w.scene.remove(dd);
+        for (const f of undo.reverse()) f();
+      }
+    } catch (e) {
+      for (const f of undo.reverse()) { try { f(); } catch (_) { /* 還原失敗也不能卡住節目 */ } }
+      console.warn('shader warm-up stopped', e);
+      return;
+    }
+    // 逐格做連結等待：每格一個程式，超時就停（剩下的開賽時照常編譯）
+    const list = (r.info.programs || []).slice();
+    const step = () => {
+      if (now() > deadline || !list.length) return;
+      const pr = list.shift();
+      try { if (pr && pr.getUniforms) pr.getUniforms(); } catch (e) { list.length = 0; return; }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
   }
 
   function begin() {
@@ -256,6 +331,7 @@
       Object.assign(FAULT, s.fault || {});
       // 只有主持人與遊戲都載入完成，且還沒開演，才露出「開始演出」
       $('start').hidden = !(s.phase === 'ready' && G && hostReady() && voicesReady);
+      if (!$('start').hidden) warmShaders();   // 開始按鈕露出時（等待畫面蓋著）先預編
     } catch (e) { /* 忽略 */ }
     setTimeout(pollState, 500);
   }
