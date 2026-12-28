@@ -4,12 +4,18 @@
 import json, sys
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from need import need
+need("numpy", "PIL", "psd_tools", "cv2")
 import cv2
 cv2.setNumThreads(2)
 import numpy as np
 from PIL import Image
 from psd_tools import PSDImage
-N=1024; B=Path(sys.argv[1]); psd=PSDImage.open(B/"host.psd")
+if len(sys.argv)!=2: sys.exit("用法：python pinkhood.py <工作資料夾>")
+N=1024; B=Path(sys.argv[1])
+for f in("host.psd","host.png"):
+    if not (B/f).is_file(): sys.exit(f"工作資料夾少了 {f}：{B/f}")
+psd=PSDImage.open(B/"host.psd")
 orig=np.array(Image.open(B/"host.png").convert("RGB")).astype(np.float32)
 def full(n):
     c=Image.new("RGBA",(N,N)); l=next(l for l in psd.descendants() if l.name==n)

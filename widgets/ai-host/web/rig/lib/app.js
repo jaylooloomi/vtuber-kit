@@ -1170,7 +1170,8 @@ if(OBS_MODE){
     await sync.ready;
     if(sync.status.relay&&sync.status.serverModel){await loadFromRelay(sync.status.serverModel.id);if(layers.length||relayLoadingId)return;}
     if(layers.length||relayLoadingId)return;   // a model arrived from the editor meanwhile
-    const path=RT.safeRelativePath(QUERY.get('model')||'','.psd');
+    // vtuber-kit：角色放在 rig 外面的 characters/，只多放行這一種路徑
+    const model=QUERY.get('model')||'',path=/^\.\.\/characters\/[\w-]+\/[\w-]+\.psd$/.test(model)?model:RT.safeRelativePath(model,'.psd');
     if(path)await loadModel(fetchSource(path),path.split('/').pop(),{relay:false});
     else await loadSample('B');
   })();

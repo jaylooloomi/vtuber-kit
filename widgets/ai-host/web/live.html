@@ -8,8 +8,10 @@
 #bub{position:absolute;left:14px;right:14px;top:14px;background:#30355c;border-radius:14px;padding:9px 13px;font-size:clamp(14px,1.25vw,21px);line-height:1.4;visibility:hidden;overflow-wrap:anywhere}#bub b{color:#ffc07a;margin-right:8px}
 #talk{position:absolute;left:14px;right:14px;bottom:70px;display:flex;gap:6px}#talk input{font:16px "Microsoft JhengHei";border:2px solid #2b2d4a;border-radius:10px;padding:9px;min-width:0;background:#fffdf7;color:#2b2d4a}#nm{flex:0 0 27%}#tx{flex:1}#talk button{flex:0 0 58px}
 dialog{border:4px solid #2b2d4a;border-radius:16px;background:#fffdf7;color:#2b2d4a;width:min(460px,90vw);font-size:17px;font-weight:700}dialog input{display:block;width:100%;margin:10px 0;font:16px sans-serif;padding:10px;border:2px solid #2b2d4a;border-radius:10px}dialog button{min-width:90px;margin-right:8px}#bar button{white-space:nowrap;font-size:14px;padding:10px 2px}dialog::backdrop{background:#10131fb0}
-/* 粉髮連帽的帽子比較寬：縮到側欄放得下，身體下緣貼著留言列（OBS 貼著畫面底），字幕才不會蓋到嘴 */
-#host.pinkhood{left:-14%;top:auto;bottom:106px;width:128%;height:34.56vw;transform:none}body.obs #host.pinkhood{bottom:-.4vw}
+/* 清單裡 fit 是 wide 的角色（例如帽子比較寬）：縮到側欄放得下，身體下緣貼著留言列（OBS 貼著畫面底），字幕才不會蓋到嘴 */
+#host.wide{left:-14%;top:auto;bottom:106px;width:128%;height:34.56vw;transform:none}body.obs #host.wide{bottom:-.4vw}
+/* xwide：頭髮或耳機更寬，wide 還是會切到兩側的角色 */
+#host.xwide{left:-9%;top:auto;bottom:106px;width:118%;height:31.86vw;transform:none}body.obs #host.xwide{bottom:-.4vw}
 body.obs #bar,body.obs #talk{display:none}body.obs #cap{bottom:24px}
 #bar{position:absolute;left:14px;right:14px;bottom:16px;display:flex;gap:8px}
 button{font:700 15px "Microsoft JhengHei";border:2px solid #2b2d4a;border-radius:10px;background:#fffdf7;color:#2b2d4a;padding:10px 6px;cursor:pointer;flex:1}
@@ -18,7 +20,7 @@ button[aria-pressed=true]{background:#ff7a1a;color:#2b1600;border-color:#ff7a1a}
 #warn{position:absolute;top:84px;left:14px;right:14px;color:#7a1500;font-weight:700;font-size:14px}
 </style>
 <iframe id="game" title="貪食蛇對戰" src="snake.html" allow="autoplay"></iframe>
-<div id="side"><iframe id="host" title="主持人" src="rig/index.html?obs=1&model=host.psd"></iframe><script>{const h=new URLSearchParams(location.search).get('host');if(h==='neko')document.getElementById('host').src='rig/index.html?obs=1&model=neko.psd';if(h==='pinkhood'){const e=document.getElementById('host');e.className=h;e.src='rig/index.html?obs=1&model=pinkhood.psd'}}</script><div id="warn" role="status"></div><div id="cap" aria-live="polite"></div>
+<div id="side"><iframe id="host" title="主持人"></iframe><script src="hosts.js"></script><script>pickHost(new URLSearchParams(location.search).get('host')).then(c=>{const e=document.getElementById('host');e.className=c.fit;e.src='rig/index.html?obs=1&model='+encodeURIComponent(c.model)})</script><div id="warn" role="status"></div><div id="cap" aria-live="polite"></div>
 <dialog id="yd"><form method="dialog"><label for="yu">貼上 YouTube 直播網址</label><input id="yu" autocomplete="off"><p id="ys" role="status"></p><button value="ok">接上</button><button value="off">中斷</button><button value="">關閉</button></form></dialog><div id="bub"></div><form id="talk"><input id="nm" aria-label="觀眾名字" maxlength="16" value="阿明"><input id="tx" aria-label="留言" maxlength="100" placeholder="假裝你是觀眾，留個言" autocomplete="off"><button>送出</button></form>
 <div id="bar"><button data-v="xiaoyi" aria-pressed="true">曉伊</button><button data-v="xiaoxiao" aria-pressed="false">曉曉</button><button id="yt" aria-pressed="false">YouTube</button><button id="me" aria-pressed="false">我來玩</button></div></div>
 <button id="go" disabled>載入中…</button>
