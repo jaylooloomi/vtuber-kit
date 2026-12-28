@@ -25,7 +25,7 @@ N_EXPECT = 5          # 每段（開頭、結尾）各幾次
 FLASH_THR = 150.0     # 整格平均亮度超過這個值才算閃光（平常畫面較暗）
 BEEP_REL = 0.3        # 短音起點：包絡線超過它最大值的這個比例
 BEEP_MIN_GAP_S = 0.3  # 兩次短音的最小間隔（同一次不會重複計）
-TOL_S = 0.2           # 每次標記的搜尋範圍（秒，以預期時間為中心；標記間隔 0.5 秒，範圍不可超過一半）
+TOL_S = 0.2           # 每次標記的搜尋範圍（秒，以預期時間為中心；標記間隔 1.3 秒）
 SPREAD_MAX_S = 0.04
 DRIFT_MAX_S = 0.04
 
@@ -65,14 +65,50 @@ def envelope(x, sr=SR, smooth_s=0.005):
     return np.convolve(np.abs(x), np.ones(k) / k, mode='same')
 
 
-def marker_offsets(expected_s, flash_on, beep_on, tol=TOL_S):
-    """每個預期時間附近的閃光與短音各剛好一個，回傳 閃光−短音（秒）；缺一個或多個就是 None。"""
-    out = []
-    for e in expected_s:
-        f = [t for t in flash_on if abs(t - e) <= tol]
-        b = [t for t in beep_on if abs(t - e) <= tol]
-        out.append(f[0] - b[0] if len(f) == 1 and len(b) == 1 else None)
-    return out
+PAIRS_PER_MARKER = 3   # 每次標記是連續幾組閃光＋短音（取中位數，降低畫面格的抖動）
+PAIR_GAP_S = 0.4       # 同一次標記裡，兩組之間的間隔（秒）；閃光 0.2 秒，組與組之間要有暗的格（掉格時仍量得到）
+MARKER_GAP_S = 1.3     # 兩次標記之間的間隔（秒）；量測視窗 [第一組−0.1, 最後一組+0.25) 不會跨到下一次
+
+
+def beep_in_window(env, env_t, lo, hi):
+    """視窗 [lo, hi) 裡的短音起點：用這個視窗自己的最大值當門檻（全檔的最大值可能被別的聲音拉高）。"""
+    m = (env_t >= lo) & (env_t < hi)
+    if not m.any():
+        return []
+    seg, t = env[m], env_t[m]
+    mx = float(seg.max())
+    if mx <= 0:
+        return []
+    above = seg >= BEEP_REL * mx
+    rising = np.flatnonzero(above[1:] & ~above[:-1]) + 1
+    if above[0]:
+        rising = np.concatenate([[0], rising])
+    return [float(t[i]) for i in rising]
+
+
+BEEP_NEAR_S = 0.15     # 每一次閃光配對的短音：取它附近 ±0.15 秒內、離得最近的一個（環境聲音不影響）
+
+
+def marker_value(e_first, flash_on, env, env_t, n=PAIRS_PER_MARKER):
+    """一次標記（連續 n 組）的量測值：視窗內的閃光必須正好 n 個；每個閃光取附近最近的短音（視窗自己的門檻），
+    依順序配對，取 閃光−短音 的中位數。閃光數不對、或某個閃光附近沒有短音，就是 None（量不到）。"""
+    lo, hi = e_first - 0.1, e_first + (n - 1) * PAIR_GAP_S + 0.25
+    f = [t for t in flash_on if lo <= t < hi]
+    if len(f) != n:
+        return None
+    offs = []
+    for fi in f:
+        cands = beep_in_window(env, env_t, fi - BEEP_NEAR_S, fi + BEEP_NEAR_S)
+        if not cands:
+            return None
+        bi = min(cands, key=lambda b: abs(b - fi))
+        offs.append(fi - bi)
+    return float(np.median(offs))
+
+
+def marker_offsets(expected_first_s, flash_on, env, env_t, n=PAIRS_PER_MARKER):
+    """每次標記（以它第一組的預期時間為準）的量測值列表；量不到的是 None。"""
+    return [marker_value(e, flash_on, env, env_t, n) for e in expected_first_s]
 
 
 def judge(pre, end, n=N_EXPECT):
@@ -129,19 +165,18 @@ def decode_audio_env(webm):
     return envelope(x), t0 + np.arange(x.size) / SR
 
 
-def measure_webm(webm, pre_expected_s, end_expected_s, frame_times_s):
-    """從錄影檔量：pre_expected_s、end_expected_s 是錄影時間軸上預期的標記時間（秒）。回傳 judge 的結果。
+def measure_webm(webm, pre_expected_s, end_expected_s, frame_times_s, n=PAIRS_PER_MARKER):
+    """從錄影檔量：pre_expected_s、end_expected_s 是錄影時間軸上每次標記第一組的預期時間（秒）。回傳 judge 的結果。
     frame_times_s：每一格的時間（與 decode_luma 的格子一一對應）。"""
     luma = decode_luma(webm)
-    n = min(luma.size, len(frame_times_s))
-    fl = flash_onsets(luma[:n], np.asarray(frame_times_s[:n], float))
+    n_f = min(luma.size, len(frame_times_s))
+    fl = flash_onsets(luma[:n_f], np.asarray(frame_times_s[:n_f], float))
     env, env_t = decode_audio_env(webm)
-    bp = beep_onsets(env, env_t)
-    pre = marker_offsets(pre_expected_s, fl, bp)
-    end = marker_offsets(end_expected_s, fl, bp)
+    pre = marker_offsets(pre_expected_s, fl, env, env_t, n)
+    end = marker_offsets(end_expected_s, fl, env, env_t, n)
     res = judge(pre, end)
     res['flash_count'] = len(fl)
-    res['beep_count'] = len(bp)
+    res['pairs_per_marker'] = n
     return res
 
 

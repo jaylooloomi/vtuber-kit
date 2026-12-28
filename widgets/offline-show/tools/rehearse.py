@@ -39,7 +39,7 @@ CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間�
 CAPTURE_TOL_S = 1.0     # 成品長度與實際錄影時間相差超過這麼多，就不可信，不產出 mp4
 LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
 CALIB_N = 5             # 影音校正：開演前與結尾各放幾次閃光＋短音（只給彩排錄影）
-CALIB_GAP_MS = 500      # 兩次標記之間的間隔（毫秒）；搜尋範圍是 ±0.2 秒，所以不可低於 400
+CALIB_GAP_MS = 1300     # 兩次標記之間的間隔（毫秒）；與 av_calib.MARKER_GAP_S 一致
 CODEC_MIME = {'vp8': 'video/webm;codecs=vp8,opus', 'h264': 'video/mp4;codecs=avc1.42E01E,mp4a.40.2'}
 
 # 只在彩排錄影時注入，不影響正式播出頁
@@ -78,23 +78,32 @@ CAPTURE_JS = """async (o) => {
   } catch (e) { return {error: e.name + ': ' + e.message}; }
 }"""
 
-# 影音校正標記：同一瞬間畫面閃白（整個畫面，約 6 格）＋1 千赫短音（80 毫秒）。只由彩排工具注入，不在播出頁裡。
-# 短音排在 currentTime 立即送出（不另加延遲，否則量到的偏差會多出那段延遲）。回傳 Date.now()（毫秒）。
-MARK_JS = """() => {
-  const d = document.createElement('div');
-  d.id = 'calib-flash';
-  d.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:2147483647;pointer-events:none';
-  document.body.appendChild(d);
-  window.__calibCtx = window.__calibCtx || new (window.AudioContext || window.webkitAudioContext)();
-  const ac = window.__calibCtx;
+# 影音校正標記（一次＝連續 n 組）：每組＝整個畫面閃白約 0.2 秒＋1 千赫短音（80 毫秒），組與組相隔 400 毫秒。
+# 短音用 AudioContext 依 currentTime 排程（不另加延遲，否則量到的偏差會多出那段延遲）；閃光用計時器，在同一瞬間排好。
+# 只由彩排工具注入，不在播出頁裡。回傳第一組的 Date.now()（毫秒）。
+MARK_JS = """(n) => {
+  const ac = window.__calibCtx || (window.__calibCtx = new (window.AudioContext || window.webkitAudioContext)());
   if (ac.state !== 'running') ac.resume();
-  const o = ac.createOscillator(), g = ac.createGain();
-  g.gain.value = 0.8; o.frequency.value = 1000; o.connect(g); g.connect(ac.destination);
-  o.start(ac.currentTime); o.stop(ac.currentTime + 0.08);
+  const base = ac.currentTime;
   const ms = Date.now();
-  let frames = 0;
-  const done = () => { frames += 1; if (frames >= 6) d.remove(); else requestAnimationFrame(done); };
-  requestAnimationFrame(done);
+  const d = document.createElement('div');
+  d.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:2147483647;pointer-events:none;display:none';
+  document.body.appendChild(d);
+  for (let k = 0; k < n; k++) {
+    const o = ac.createOscillator(), g = ac.createGain();
+    g.gain.value = 0.8; o.frequency.value = 1000; o.connect(g); g.connect(ac.destination);
+    o.start(base + k * 0.4); o.stop(base + k * 0.4 + 0.08);
+  }
+  // 閃光跟著音訊時鐘走：每一格依 currentTime 決定亮或暗，所以不會因為計時器延遲而合併或漏掉
+  const endAt = base + (n - 1) * 0.4 + 0.2;
+  const tick = () => {
+    const t = ac.currentTime - base;
+    let on = false;
+    for (let k = 0; k < n; k++) { if (t >= k * 0.4 && t < k * 0.4 + 0.2) { on = true; break; } }
+    d.style.display = on ? 'block' : 'none';
+    if (ac.currentTime < endAt) requestAnimationFrame(tick); else d.remove();
+  };
+  requestAnimationFrame(tick);
   return ms;
 }"""
 
@@ -369,7 +378,7 @@ def run(a):
             if not a.no_capture:
                 # 影音校正（開演前）：這段在成品裡會被剪掉（裁到開演前 LEAD_S 秒），標記之後留一段空白才點開始
                 for _ in range(CALIB_N):
-                    calib_pre_ms.append(page.evaluate(MARK_JS))
+                    calib_pre_ms.append(page.evaluate(MARK_JS, AC.PAIRS_PER_MARKER))
                     page.wait_for_timeout(CALIB_GAP_MS)
                 page.wait_for_timeout(1200)
             # 節目窗口的量測起點：按下開始前的 rAF 與長任務位置
@@ -467,7 +476,7 @@ def run(a):
                     # 影音校正（結尾）：用來確認整場沒有漂移；成品在第一次結尾標記之前就結束
                     page.wait_for_timeout(800)
                     for _ in range(CALIB_N):
-                        calib_end_ms.append(page.evaluate(MARK_JS))
+                        calib_end_ms.append(page.evaluate(MARK_JS, AC.PAIRS_PER_MARKER))
                         page.wait_for_timeout(CALIB_GAP_MS)
                     page.wait_for_timeout(800)
                     stop_ms = page.evaluate(STOP_JS)
