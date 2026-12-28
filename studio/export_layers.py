@@ -17,13 +17,17 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from playwright.async_api import async_playwright
 
 ROOT = Path(__file__).resolve().parent
+FRONT = """underpaint hairBackL hairBackR costume shoulderL shoulderR neck
+earL earR hairRoots face forehead nose browL browR hairCrown hairSideL hairSideR
+bangL bangCenter bangR""".split()
 BODY = """underpaint hairBackL hairBackR costume shoulderL shoulderR neck
 earL earR face nose hairCrown browL hairSideL bangL browR hairSideR bangR bangCenter""".split()
 EYES = [f"eye{side}_{part}" for side in "LR"
-        for part in ("skin", "sclera", "iris", "highlight", "lashes", "closed")]
+        for part in ("skin", "sclera", "iris", "highlight", "lowerLashes", "lashes", "crease", "closed")]
 LIPS = ["cavity", "teeth", "tongue", "upperLip", "lowerLip"]
-MOUTH = LIPS + ["mouth" + key for key in "AIUEO"]
-GROUPS = {"body": BODY, "eyes": EYES, "mouth": MOUTH}
+MOUTH = LIPS + ["mouthNeutral"] + ["mouth" + key for key in "AIUEO"]
+GROUPS = {"body": FRONT, "eyes": EYES, "mouth": MOUTH}
+PROFILE_GROUPS = {**GROUPS, "body": BODY}
 
 EXPORT = """async ([index,side])=>{
   const {avatars}=await import('./avatars.js')
@@ -32,10 +36,12 @@ EXPORT = """async ([index,side])=>{
   const {bodyLayers}=await import('./body.js')
   const {mouthLayers,vowels}=await import('./mouth.js')
   const {profile}=await import('./views.js')
+  const {loadPlates}=await import('./plates.js')
   const a=side==='front'?avatars[index]:profile(avatars[index],side)
   const img=new Image()
   img.src=a.src
   await img.decode()
+  const plates=side==='front'?await loadPlates(img,a):undefined
   const {width,height}=img
   const {bones}=bind(a,width,height)
   const canvas=document.createElement('canvas')
@@ -59,7 +65,7 @@ EXPORT = """async ([index,side])=>{
   const source=measure(img)
   if(!source.alphaPixels || source.alphaPixels===width*height)throw Error(a.src+' alpha')
   const layers=[]
-  for(const [group,make] of [['body',bodyLayers],['eyes',eyeLayers],['mouth',mouthLayers]]){
+  for(const [group,make] of [['body',()=>bodyLayers(img,a,plates)],['eyes',eyeLayers],['mouth',mouthLayers]]){
     const batch=await Promise.all(Object.entries(make(img,a)).map(async ([name,layer])=>{
       const encoded=layer.toDataURL('image/png')
       layer.width=0
@@ -82,7 +88,8 @@ class Handler(SimpleHTTPRequestHandler):
 
 async def view(page, index, side):
     result = await page.evaluate(EXPORT, [index, side])
-    expected = {f"{group}/{name}.png" for group, names in GROUPS.items() for name in names}
+    groups = GROUPS if side == "front" else PROFILE_GROUPS
+    expected = {f"{group}/{name}.png" for group, names in groups.items() for name in names}
     clipped = {}
     occluded = []
     if side != "front":
@@ -100,15 +107,29 @@ async def view(page, index, side):
     opaque = [item["name"] for item in layers
               if item["alphaPixels"] == result["width"] * result["height"]]
     valid = not (missing or extra or empty or opaque) and len(layers) == len(expected)
+    base = [name for name in groups["body"] if name not in occluded]
+    eyes = {facing: {"open": [n for n in EYES if n.startswith("eye"+facing) and not n.endswith("closed")],
+                     "closed": ["eye"+facing+"_skin", "eye"+facing+"_closed"]} for facing in "LR"}
+    order = base.copy()
+    if side == "front":
+        insertion = order.index("hairCrown")
+        order[insertion:insertion] = eyes["L"]["open"] + eyes["R"]["open"] + ["mouthNeutral"]
+        instructions = ("Stack defaultStack back to front. The blank face requires both eye sets and a mouth. "
+                        "Swap the open set for the closed set of either eye, or replace mouthNeutral "
+                        "with one vowel or the five A components. Keep features between browR and hairCrown.")
+    else:
+        instructions = ("Stack defaultStack back to front or use original.png. This angle retains the "
+                        "source facial features. Eye and mouth layers are optional registered alternatives.")
+    for layer in layers:
+        name = layer["name"]
+        layer["defaultIndex"] = order.index(name) if name in order else None
     result.update({
         "id": index+1,
         "coordinates": "Full canvas pixels, origin top left. Bounds are [left,top,rightExclusive,bottomExclusive]. L/R from viewer.",
         "placement": {"x": 0, "y": 0, "scale": 1},
-        "instructions": "Stack base back to front. For each eye optionally overlay one open or closed set. For speech overlay one vowel or the A components. Hide overlays to restore the original artwork.",
+        "instructions": instructions, "defaultStack": order,
         "view": side, "occluded": occluded, "occludedPixels": clipped,
-        "base": [name for name in BODY if name not in occluded],
-        "eyes": {side: {"open": [n for n in EYES if n.startswith("eye"+side) and not n.endswith("closed")],
-                        "closed": ["eye"+side+"_skin", "eye"+side+"_closed"]} for side in "LR"},
+        "base": base, "eyes": eyes,
         "mouthComponentsA": LIPS,
         "mouthAlternatives": MOUTH[len(LIPS):],
     })
@@ -156,7 +177,8 @@ async def pack(page, index, directory):
 
 async def generate(directory):
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(executable_path=which("chromium"))
+        browser = await pw.chromium.launch(executable_path=which("chromium"),
+                                           args=["--disable-accelerated-2d-canvas"])
         pages = await asyncio.gather(*(browser.new_page() for _ in range(2)))
         await asyncio.gather(*(page.goto("http://127.0.0.1:8836/NOTICE.md") for page in pages))
         count = await pages[0].evaluate("async ()=>(await import('./avatars.js')).avatars.length")
@@ -193,6 +215,7 @@ def export(directory):
     summary["occluded"] = sum(len(view["occluded"]) for row in entries for view in row.get("views", {}).values())
     report = {**summary, "layerValues": "Decoded PNG pixels with alpha > 0",
               "occlusionRule": "Omit profile body regions with zero visible pixels", "expected": GROUPS,
+              "profileExpected": PROFILE_GROUPS,
               "packs": entries}
     (directory / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(summary)

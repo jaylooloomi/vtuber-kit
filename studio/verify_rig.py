@@ -7,7 +7,7 @@ with sync_playwright() as pw:
     page=browser.new_page()
     page.goto('http://127.0.0.1:8833/NOTICE.md')
     result=page.evaluate("""async()=>{
-      const {avatars}=await import('./avatars.js'),{draw}=await import('./render.js')
+      const {avatars}=await import('./avatars.js'),{draw,prepare}=await import('./render.js')
       const sheet=document.createElement('canvas'),canvas=document.createElement('canvas')
       canvas.width=640;canvas.height=800;sheet.width=1000;sheet.height=960
       const c=canvas.getContext('2d',{willReadFrequently:true}),sc=sheet.getContext('2d')
@@ -16,6 +16,7 @@ with sync_playwright() as pw:
       let count=0
       for(const [i,a] of avatars.entries()){
         const img=await (await import('./views.js')).loadViews(a)
+        await prepare(img,a)
         const hashes=new Set()
         for(const [j,s] of [{x:-1,y:-.25,roll:-.3},{},{x:1,y:.25,roll:.3},{left:1,right:1},{mouth:1,round:.5},{left:1},{right:1},{mouth:.7,smile:1},{y:-1},{y:1},{x:-1,left:1,right:1,mouth:1},{x:1,left:1,right:1,mouth:1}].entries()){
           draw(c,img,a,-1,0,0,s)

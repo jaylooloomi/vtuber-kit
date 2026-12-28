@@ -81,7 +81,7 @@ export function spring(){
   }
 }
 
-export function createSurface(){
+export function createSurface(meshRenderer){
   const canvas=document.createElement('canvas')
   const gl=canvas.getContext('webgl2',{alpha:true,premultipliedAlpha:true,antialias:true})
   if(!gl)return null
@@ -96,10 +96,15 @@ export function createSurface(){
   shader(gl.VERTEX_SHADER,`#version 300 es
     layout(location=0) in vec4 point;
     uniform vec2 size;
+    uniform vec4 bounds, warp;
     out vec2 uv;
     void main(){
-      uv=point.zw;
-      gl_Position=vec4((point.xy+64.)/size*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
+      vec2 local=point.zw*(size-128.)-bounds.xy;
+      uv=local/bounds.zw;
+      float drop=max(0.,local.y);
+      float bend=drop*smoothstep(0.,bounds.w,drop)*warp.w;
+      vec2 offset=warp.xy+vec2((local.x-bounds.z*.5)*warp.z+bend,0.);
+      gl_Position=vec4((point.xy+offset+64.)/size*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
     }`)
   shader(gl.FRAGMENT_SHADER,`#version 300 es
     precision highp float;
@@ -114,24 +119,19 @@ export function createSurface(){
   gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer())
   gl.enableVertexAttribArray(0)
   gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0)
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer())
-  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture())
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true)
-  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR)
-  for(const key of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,key,gl.CLAMP_TO_EDGE)
-  return (ctx,art,rig,s)=>{
+  const render=meshRenderer(gl,program)
+  return (ctx,model,s)=>{
     if(gl.isContextLost())return false
-    if(canvas.width!==art.width+128||canvas.height!==art.height+128){
-      canvas.width=art.width+128
-      canvas.height=art.height+128
+    const {w,h}=model.rig
+    if(canvas.width!==w+128||canvas.height!==h+128){
+      canvas.width=w+128
+      canvas.height=h+128
       gl.viewport(0,0,canvas.width,canvas.height)
       gl.uniform2f(size,canvas.width,canvas.height)
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,rig.indices,gl.STATIC_DRAW)
     }
     gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,art)
-    gl.bufferData(gl.ARRAY_BUFFER,poseMesh(rig,s),gl.DYNAMIC_DRAW)
-    gl.drawElements(gl.TRIANGLES,rig.indices.length,gl.UNSIGNED_SHORT,0)
+    render(model,s)
     ctx.drawImage(canvas,-64,-64)
     return true
   }

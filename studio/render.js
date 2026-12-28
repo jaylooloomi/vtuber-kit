@@ -1,23 +1,21 @@
-import {paintBody} from './body.js'
-import {paintEyes} from './eyes.js'
-import {paintMouth} from './mouth.js'
+import {animate,drawMeshes,flat,prepare,puppet} from './puppets.js'
+export {prepare}
 import {pose,effects} from './motions.js'
 import {avatars} from './avatars.js'
 import {live} from './tracking.js'
-import {bind,createSurface,spring} from './rig.js'
+import {createSurface,spring} from './rig.js'
 
 const idle={x:0,y:0,tilt:0,scale:1,mouth:0,blink:0}
-const layer=document.createElement('canvas')
-const paint=layer.getContext('2d')
 let surface
-const meshes=new WeakMap()
 export function draw(c,img,a,index,t,time,signal=live,swing=0){
   const p=index<0?idle:pose(index,t)
   const {width:w,height:h}=img
-  if(!meshes.has(img))meshes.set(img,bind(a,w,h))
-  const rig=meshes.get(img)
+  const model=puppet(img)
   const scale=Math.min(430/w,570/h)*p.scale
-  const auto=signal.tracking?0:Math.max(0,1-Math.abs(time%4.7-3)*8)
+  // Closing is faster than reopening. A short hold makes contact
+  // visible even if the source is captured at 24 fps.
+  const phase=time%4.7-3
+  const auto=signal.tracking?0:Math.max(0,Math.min(1,1+phase/.085,1-(phase-.034)/.145))
   const blink=Math.max(auto,signal.blink||0,p.blink)
   const s={
     left:Math.max(blink,signal.left||0),right:Math.max(blink,signal.right||0),
@@ -26,19 +24,15 @@ export function draw(c,img,a,index,t,time,signal=live,swing=0){
     brow:signal.brow||0,smile:signal.smile||0,round:signal.round||0,
     mouth:Math.max(signal.mouth||0,p.mouth)
   }
-  if(layer.width!==w||layer.height!==h){layer.width=w;layer.height=h}
-  paint.clearRect(0,0,w,h)
-  paintBody(paint,img,a,s)
-  paintEyes(paint,img,a,s)
-  paintMouth(paint,img,a,s)
+  animate(model,s)
   c.clearRect(0,0,640,800)
   c.save()
   c.translate(320+p.x,419+p.y+5*Math.sin(time*2))
   c.rotate(p.tilt+.012*Math.sin(time*1.5))
   c.scale(scale,scale)
   c.translate(-w/2,-h/2)
-  if(surface===undefined)surface=createSurface()
-  if(!surface?.(c,layer,rig,s))c.drawImage(layer,0,0)
+  if(surface===undefined)surface=createSurface(drawMeshes)
+  if(!surface?.(c,model,s))flat(c,model,s)
   c.restore()
   if(index>=0)effects(c,index,t)
 }
@@ -48,7 +42,7 @@ function preview(t){
   const blink=Math.max(0,1-Math.abs(t%3.1-1.65)*8)
   return {tracking:true,gazeX:.44*Math.sin(t),gazeY:.2*Math.cos(t),x:.98*Math.sin(t*1.45),y:.52*Math.sin(t*2.9),
     roll:.35*Math.sin(t*1.1),left:blink,right:blink,mouth:speech,
-    smile:.55,round:.5+.5*Math.cos(t*7),brow:Math.sin(t*2)}
+    smile:.5+.4*Math.cos(t*1.8),round:.5+.5*Math.cos(t*7),brow:Math.sin(t*2)}
 }
 export function start(canvas){
   const c=canvas.getContext('2d')
@@ -68,6 +62,8 @@ export function start(canvas){
       const id=++request,a=avatars[i],img=new Image()
       img.src=a.src
       await img.decode()
+      if(id!==request)return
+      await prepare(img,a)
       if(id===request){current={img,a};follow=spring()}
     },
     demo(enabled){demo=enabled},

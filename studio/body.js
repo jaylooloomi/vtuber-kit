@@ -59,11 +59,187 @@ function traceBrow(pixels,w,a,side){
   return {path,band,gain}
 }
 
-function separate(img,a){
+// Composite order for the front-facing rig. Facial expressions are inserted
+// just before the crown. The two source plates contain no eyes or lips.
+const frontOrder=[
+  'underpaint','hairBackL','hairBackR','costume','shoulderL','shoulderR',
+  'neck','earL','earR','hairRoots','face','forehead','nose','browL','browR',
+  'hairCrown','hairSideL','hairSideR','bangL','bangCenter','bangR'
+]
+
+// Fit the chin from the edge under the cheeks, not the outer silhouette
+// (often a scarf or a ponytail). Follow a separate path on each side.
+function jawLine(rgba,w,a){
+  const {x,y,e,d}=a, adult=!!a.style
+  const radius=(a.style==='帥氣'?2.02:adult?1.8:1.88)*d
+  const line=new Int16Array(w)
+  const luminance=(u,v)=>{
+    const j=(v*w+u)*4
+    return (rgba[j]+2*rgba[j+1]+rgba[j+2])*rgba[j+3]/1020
+  }
+  for(const side of [-1,1]){
+    let last=0,previous=0
+    for(let i=0;i<radius;i++){
+      const t=i/radius, u=x+side*i
+      const target=e+(y-e)*(adult?1.61:1.70)*Math.sqrt(1-t**(adult?1.7:2.4))
+      const predicted=i?last+target-previous:target
+      let best=-Infinity,chin=target
+      for(let v=Math.round(target-.23*d);v<=target+.23*d;v++){
+        const edge=luminance(u,v-2)-luminance(u,v)
+        const score=edge-1.5*square(v-target)-(i?7:0)*square(v-predicted)
+        if(score>best){best=score;chin=v}
+      }
+      line[u]=chin
+      last=chin
+      previous=target
+    }
+  }
+  return line
+}
+
+// Find the brow ridge by local contrast, excluding the upper lashes. Unlike
+// the legacy overlay, the isolated brow must not lift the fringe with it.
+function frontBrow(rgba,w,a,side){
+  const {x,e,d,slope=0}=a,adult=!!a.style
+  const path=new Int16Array(w),visible=new Uint8Array(w)
+  const band=Math.round(adult?d*.14:d*.09)
+  const value=(u,v)=>rgba[(w*v+u)*4+1]
+  let previous=0,lastTarget=0
+  for(let i=Math.round(d*.32);i<d*1.68;i++){
+    const u=x+side*i,t=i/d
+    const arch=1-square((t-1.08)/.79)
+    const target=e+side*slope-d*(adult?.31+.17*arch:1+.15*arch)
+    const expected=previous?previous+target-lastTarget:target
+    let best=-Infinity,row=Math.round(target)
+    for(let v=Math.round(target-.22*d);v<=target+.22*d;v++){
+      if(v>e+side*slope-d*(adult?.29:.89))break
+      const centre=value(u,v)*.5+(value(u,v-1)+value(u,v+1))*.25
+      const above=value(u,v-band-1),below=value(u,v+band+1)
+      const score=(above+below)*.5-centre-2*square(v-expected)-.38*square(v-target)
+      if(score>best){best=score;row=v}
+    }
+    path[u]=row
+    previous=row
+    lastTarget=target
+    // A brow against skin has warm, relatively bright pixels on both sides.
+    visible[u]=[row-band-1,row+band+1].every(v=>{
+      const k=4*(v*w+u)
+      return rgba[k]>(adult?94:194) && rgba[k]>rgba[k+2]+(adult?8:12) && rgba[k+1]>=rgba[k+2]-(adult?9:5)
+    }) ? 1 : 0
+  }
+  return {path,visible,band}
+}
+
+function frontMasks(plates,w,h,a,rgba,brows,put){
+  const {x,e,y,d}=a, adult=!!a.style
+  const sample=c=>c.getContext('2d').getImageData(0,0,w,h).data
+  const skin=sample(plates.skin),roots=new Uint32Array(sample(plates.roots).buffer)
+  const base=new Uint32Array(rgba.buffer)
+  const jaw=jawLine(rgba,w,a)
+  const width=a.style==='帥氣'?2.02:adult?1.80:1.88
+  const height=adult?2.58:2.08
+  const forehead=adult?-.43:-.93
+  const near=(u,v)=>4*(Math.round(v)*w+Math.round(u))
+  const shade=[]
+  // Match the freshly painted base to cheek skin on this individual.
+  for(let c=0;c<3;c++){
+    const deltas=[]
+    for(const side of [-1,1])for(let n=0;n<8;n++){
+      const k=near(x+side*(.57+n*.04)*d,e+(adult?.83:.88)*d)
+      deltas.push(rgba[k+c]-skin[k+c])
+    }
+    shade.push(clamp(deltas.sort((a,b)=>a-b)[8],-35,35))
+  }
+  function tone(k){
+    const colour=c=>clamp(skin[k+c]+shade[c],0,255)
+    return colour(0) | colour(1)<<8 | colour(2)<<16 | 0xff000000
+  }
+  const opaque=i=>rgba[i*4+3]>=210
+
+  // The chin is often much darker than the forehead (including beards).
+  // Continue the painted skin between the actual upper/lower lip margins,
+  // carrying local colour and lighting over the unseen skin texture.
+  const id=parseInt(a.src.split('/').pop(),10)
+  const half=adult?(id<=62?32:id<=68?23:id<=74?28:22):Math.max(14,.42*d)
+  function lipSkin(u,v,k){
+    const f=(u-x)/half
+    const radius=Math.sqrt(1-f*f)
+    const seam=y+Math.round((a.slope||0)*f-(adult?3:0)*f*f)
+    const top=seam-(adult?Math.ceil(3+(id===53?5:7)*radius):6)
+    const bottom=seam+(adult?Math.ceil(4+10*radius):6)
+    if(v<=top || v>=bottom)return 0
+    const lo=near(u,top),hi=near(u,bottom),t=(v-top)/(bottom-top)
+    const color=c=>{
+      const skinEdge=skin[lo+c]*(1-t)+skin[hi+c]*t
+      const edge=rgba[lo+c]*(1-t)+rgba[hi+c]*t
+      return clamp(Math.round(edge+(skin[k+c]-skinEdge)*.75),0,255)
+    }
+    return color(0) | color(1)<<8 | color(2)<<16 | 0xff000000
+  }
+
+  // Separate texture ownership from the visible footprint. No pixels from
+  // inside the orbital or lip masks may be used for hair, bleed, or skin.
+  return (u,v,i,original)=>{
+    const right=+(u>=x),side=right?1:-1
+    const dx=Math.abs(u-x)/d,dy=(v-e)/d
+    if(dx>2.65 || dy< -3.32 || v>y+(y-e)*.98)return original
+    if((roots[i]>>>24) && opaque(i))put(19,i,u,v,roots[i])
+    // The high, brushed-back blond wave on 71 sits above the forehead.
+    // Include the centre part from the crest down to the curved hairline.
+    if(id===71 && dx<.64 && dy>=-2.82 && dy< -2.18+.11*dx)return 17
+    const vertical=dy-side*(a.slope||0)/d
+    const orbit=square((dx-1.04)/(adult?.62:.78))+square((vertical+(adult?.02:.07))/(adult?.25:.61))
+    const lip=Math.abs(u-x)<half && Math.abs(v-y)<16 ? lipSkin(u,v,4*i):0
+    const lash=adult?2:Math.max(Math.abs((dx-1.26)/.65),Math.abs((vertical+.23)/.36))
+    const eye=orbit<1 || lash<1
+    const mouth=!!lip
+    const erased=eye||mouth
+    const dome=dy<0 && square(dx/width)+square(dy/height)<=1
+    const inside=dome || (dy>=0 && v<=jaw[u])
+    if(!inside && !erased){
+      if(original===9 || original===11 || original===12 || original===10){
+        if(v>y && dx<1.2)return 6
+        return dy<0?(dx<.65?17:16+2*right):14+right
+      }
+      return original
+    }
+    if(!opaque(i) && !erased)return original
+    const k=4*i,fill=lip||tone(k)
+    const {path,visible:exposed,band}=brows[right]
+    const ridge=path[u] && Math.abs(v-path[u])<=band
+    const isBrow=!erased && ridge && (exposed[u] || adult)
+    const nose=!erased && square(dx/(adult?.56:.17))+square(((v-e)/(y-e)-.57)/(adult?.245:.15))<1
+    const r=rgba[k],g=rgba[k+1],b=rgba[k+2]
+    const warm=r>g+5 && r>b+(adult?7:13) && g>b-(adult?9:1)
+    const visible=warm && r>(adult?100:229) && g>(adult?60:181) && (adult || r-g<56)
+    // Below the brows, keep the cheek contour and its drawn outline.
+    // Above them, distinguish fringe and forehead by local complexion.
+    const fringe=!erased && !isBrow && !nose &&
+      (dy<(adult?-.27:-.56) || (dx<(adult?.3:.45) && dy<.06) ||
+       (dx>1.67 && dy<.42)) && !visible
+    const plate=erased||nose||isBrow||fringe ? fill : base[i]
+    // The underlying face/forehead overlap so vertical brow movement
+    // never exposes scalp through their horizontal junction.
+    if(dy>=forehead-.26)put(9,i,u,v,plate)
+    if(dy<forehead+.12)put(20,i,u,v,plate)
+    if(fringe){
+      // Continue a slim arc under an occluding hair lock. Keep the original
+      // lock intact above this line; it can swing away independently.
+      if(ridge && !exposed[u] && dx<1.57 && dx>.43 &&
+         Math.abs(v-path[u])<=(adult?2:1))put(11+right,i,u,v,adult?0xff2b2434:0xff594158)
+      return dx<.65?17:16+2*right
+    }
+    if(isBrow)return 11+right
+    if(nose)return 10
+    return 0
+  }
+}
+
+function separate(img,a,plates){
   const w=img.width,h=img.height,{x,e,y,d}=a
   const adult=!!a.style, male=a.style==='帥氣'
   const layers={},bounds={},planes=[]
-  for(const name of names){
+  for(const name of plates?[...names,'hairRoots','forehead']:names){
     const layer=layers[name]=canvas(w,h)
     const ctx=layer.getContext('2d')
     const data=ctx.createImageData(w,h)
@@ -75,7 +251,7 @@ function separate(img,a){
   const rgba=base.getImageData(0,0,w,h).data
   const source=new Uint32Array(rgba.buffer)
   const labels=new Uint8Array(w*h)
-  const brows=[traceBrow(rgba,w,a,-1),traceBrow(rgba,w,a,1)]
+  const brows=[-1,1].map(side=>(plates?frontBrow:traceBrow)(rgba,w,a,side))
   const jaw=y+(y-e)*(adult?.61:.72)
   const cheek=male?2.10:adult?1.84:1.89
   const neckWidth=male?1.92:adult?1.18:.48
@@ -124,10 +300,12 @@ function separate(img,a){
     return 3
   }
 
+  const front=plates && frontMasks(plates,w,h,a,rgba,brows,put)
   for(let v=0,i=0;v<h;v++)for(let u=0;u<w;u++,i++){
     if(!rgba[4*i+3])continue
-    const part=labels[i]=region(u,v,i)
-    put(part,i,u,v,source[i])
+    const id=region(u,v,i)
+    const part=labels[i]=front?front(u,v,i,id):id
+    if(part)put(part,i,u,v,source[i])
   }
 
   // Keep a narrow bleed behind moving seams. Extend the forehead over the
@@ -135,7 +313,7 @@ function separate(img,a){
   const margin=Math.ceil(.19*d)
   for(let v=0,i=0;v<h;v++)for(let u=0;u<w;u++,i++){
     const id=labels[i]
-    if(!id)continue
+    if(!id || (front && [9,10,11,12,16,17,18].includes(id)))continue
     if(id===11||id===12){
       const {path,band}=brows[id-11]
       const top=path[u]-band-1, bottom=path[u]+band+1
@@ -165,7 +343,11 @@ function getBody(img,a){
   return active
 }
 
-export function bodyLayers(img,a){
+export function bodyLayers(img,a,plates){
+  if(plates){
+    const {layers}=separate(img,a,plates)
+    return Object.fromEntries(frontOrder.map(name=>[name,layers[name]]))
+  }
   return getBody(img,a).layers
 }
 

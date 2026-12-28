@@ -9,7 +9,7 @@ with sync_playwright() as p:
     page.wait_for_timeout(500)
     assert page.locator('canvas').evaluate("c=>c.toDataURL().length>20000")
     print(page.evaluate("""async()=>{
-      const {avatars}=await import('./avatars.js'),{motions}=await import('./motions.js'),{draw}=await import('./render.js')
+      const {avatars}=await import('./avatars.js'),{motions}=await import('./motions.js'),{draw,prepare}=await import('./render.js')
       if(avatars.length!==80||new Set(motions).size!==50)throw Error('count')
       const canvas=document.createElement('canvas')
       canvas.width=640;canvas.height=800
@@ -22,6 +22,7 @@ with sync_playwright() as p:
       let total=0
       for(const [i,a] of avatars.entries()){
         const img=await (await import('./views.js')).loadViews(a)
+        await prepare(img,a)
         if(img.width<200||img.height<300)throw Error(a.name)
         ctx.clearRect(0,0,640,800);ctx.drawImage(img,0,0)
         const pixels=ctx.getImageData(0,0,img.width,img.height).data

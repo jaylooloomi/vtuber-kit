@@ -8,7 +8,7 @@ with sync_playwright() as pw:
     page.goto('http://127.0.0.1:8833/NOTICE.md')
     page.on('console',lambda msg: print(msg.text,flush=True) if msg.text.startswith('OK') else None)
     result=page.evaluate("""async()=>{
-      const {avatars}=await import('./avatars.js'),{draw}=await import('./render.js')
+      const {avatars}=await import('./avatars.js'),{draw,prepare}=await import('./render.js')
       const {loadViews,chooseView}=await import('./views.js')
       const {motions}=await import('./motions.js')
       const canvas=document.createElement('canvas')
@@ -23,6 +23,7 @@ with sync_playwright() as pw:
         const img=await loadViews(a)
         for(const x of [-1,0,1]){
           const {img:art,a:view}=chooseView(img,a,x)
+          await prepare(art,view)
           c.clearRect(0,0,640,800)
           c.drawImage(art,0,0)
           const {width:w,height:h}=art
