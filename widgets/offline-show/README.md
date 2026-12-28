@@ -21,7 +21,7 @@
 | `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁，由瀏覽器錄下本分頁的畫面與聲音（getDisplayMedia＋MediaRecorder），轉成 1280×720 mp4 |
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：字幕第一次出現的格，對上該句語音的聲音起點（不用播放紀錄量結果）。通過條件：應量的句子全部可信配對（聲音定位 NCC ≥ 0.9）、全部在 0.12 秒內、至少 8 句；任何未配對都列出原因並判未過 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄（十一個檔，共 137 項） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄（十二個檔，共 144 項） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 開始
@@ -178,9 +178,10 @@ python tests/test_take.py            # take 的 ttl：無效請求不改任何�
 python tests/test_av_sync.py         # 音字量測：未配對、超出 0.12 秒、句數不足都判未過；零能量與低 NCC 不採用；空片段與 ffmpeg 逾時也有測試，11 項
 python tests/test_tree_monitor.py    # 連線監看：伺服器早退後仍保留外部端點與行程名稱；UDP 沒有遠端位址時寫明限制；查詢失敗不當成根行程結束，11 項
 python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，12 項
+python tests/test_rehearse_audio.py  # 錄影聲音設定：回音消除、降噪、自動增益必須明確為 false，實際值不符就不通過（不開瀏覽器），7 項
 ```
 
-前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。十一個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
+前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。十二個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
 
 ## 彩排錄影
 

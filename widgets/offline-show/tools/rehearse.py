@@ -39,9 +39,22 @@ LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
 CODEC_MIME = {'vp8': 'video/webm;codecs=vp8,opus', 'h264': 'video/mp4;codecs=avc1.42E01E,mp4a.40.2'}
 
 # 只在彩排錄影時注入，不影響正式播出頁
+# 關掉瀏覽器的聲音處理（回音消除、降噪、自動增益）：這三項若開著，會改動錄進來的聲音；實際值由 track.getSettings() 讀回並檢查
+AUDIO_CONSTRAINTS = {'echoCancellation': False, 'noiseSuppression': False, 'autoGainControl': False}
+AUDIO_OFF_KEYS = ('echoCancellation', 'noiseSuppression', 'autoGainControl')
+
+def audio_settings_problem(settings):
+    """三項必須都是 False；缺少或不是 False 都算失敗，回傳說明（None 表示通過）。"""
+    if not isinstance(settings, dict):
+        return '沒有讀到聲音軌的設定（track.getSettings()）'
+    bad = [k for k in AUDIO_OFF_KEYS if settings.get(k) is not False]
+    if bad:
+        return '聲音處理未關閉：' + '、'.join(f'{k}={settings.get(k)!r}' for k in bad)
+    return None
+
 CAPTURE_JS = """async (o) => {
   try {
-    const s = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: o.fps, width: {ideal: 1280}, height: {ideal: 720}}, audio: true, preferCurrentTab: true,
+    const s = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: o.fps, width: {ideal: 1280}, height: {ideal: 720}}, audio: o.audio, preferCurrentTab: true,
       selfBrowserSurface: 'include', systemAudio: 'exclude', suppressLocalAudioPlayback: true});
     if (!s.getAudioTracks().length || !s.getVideoTracks().length) return {error: '擷取到的不是畫面加聲音'};
     const surf = s.getVideoTracks()[0].getSettings();
@@ -56,7 +69,8 @@ CAPTURE_JS = """async (o) => {
     window.__rec = rec;
     window.__recStart = Date.now();   // 開始錄的時刻（onstart 在負載高時可能延遲，不用它）
     rec.start(1000);
-    return {width: surf.width, height: surf.height, fps: surf.frameRate, mime: o.mime, vbps: o.vbps};
+    const aset = s.getAudioTracks()[0].getSettings();   // 錄影開始後才讀：實際生效的聲音設定
+    return {width: surf.width, height: surf.height, fps: surf.frameRate, mime: o.mime, vbps: o.vbps, audio: aset};
   } catch (e) { return {error: e.name + ': ' + e.message}; }
 }"""
 
@@ -249,10 +263,15 @@ def run(a):
             result['settings'] = {'fps': a.fps, 'vbps': a.vbps, 'codec': a.codec}
             if not a.no_capture:
                 wall_capture_start = time.time()
-                cap = page.evaluate(CAPTURE_JS, {'fps': a.fps, 'vbps': a.vbps, 'mime': CODEC_MIME[a.codec]})
+                cap = page.evaluate(CAPTURE_JS, {'fps': a.fps, 'vbps': a.vbps, 'mime': CODEC_MIME[a.codec], 'audio': AUDIO_CONSTRAINTS})
                 result['capture_start'] = cap
                 if cap.get('error'):
                     raise CaptureError('錄影無法開始：' + cap['error'])
+                result['audio_settings'] = cap.get('audio')
+                problem = audio_settings_problem(cap.get('audio'))
+                result['audio_settings_ok'] = problem is None
+                if problem:
+                    raise CaptureError(problem)
                 rec_start_ms = page.evaluate('window.__recStart')
                 page.wait_for_timeout(1000)
                 result['wall_capture_start'] = wall_capture_start
