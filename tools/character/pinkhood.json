@@ -1,0 +1,6 @@
+{
+  "mouth_close": [480, 588, 556, 612],
+  "mouth_open": [476, 574, 560, 628],
+  "mouth_open_inner": [10, 12, 74, 40],
+  "layers": "order.json"
+}
