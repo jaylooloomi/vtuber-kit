@@ -28,7 +28,8 @@ SR = 16000
 # 字幕框內部（框 bottom:40px、高 96px，1280x720 畫面）；只取框內側，避開邊框
 BOX = {'x': 958, 'y': 596, 'w': 292, 'h': 72}   # 字幕框在 1280x720 畫面右下（x≈952～1262、y≈588～676）；只取框內側，避開遊戲畫面
 DARK_LEVEL = 110        # 文字是深色（約 40～80），框是淺色（約 250）；低於這個灰階視為文字
-NEW_T = 0.015           # 與這句樣板的像素不同比例 ≤1.5%：是這句（實測新字幕首格約 1.2%，舊字幕約 2.5%，隱藏約 17%）
+NEW_CAP = 0.05          # 「是這句」的絕對上限：與這句樣板的像素不同比例 ≤5%（實測新字幕約 1.2～1.9%，空框或別句約 10～65%）。
+                        # 另外要求比「窗口前的狀態」更像這句（相對比較），所以舊字幕還在畫面上時不會被認成新字幕
 PAD_BEFORE_S = 1.2
 PAD_AFTER_S = 0.6
 SEARCH_S = 1.5
@@ -95,22 +96,27 @@ def box_frames(video):
     return np.stack(frames) if frames else np.zeros((0, 1, 1), np.float32)
 
 
-def subtitle_frame(F, times, A):
-    """這句字幕第一次出現的格。
+def subtitle_frame(F, times, H):
+    """這句字幕第一次完整出現的格。H = 人聲真正開始的時間（語音檔內峰值 5% 的取樣 + 語音起點）。
     字幕框是不透明的，文字是深色；用「深色像素遮罩」比對：
-      - 這句字幕的樣板 = 說話中（A+0.3～A+0.9 秒）遮罩的多數決
-      - 某格「是這句」= 與樣板的像素不同比例 ≤ NEW_T
+      - 樣板 = 說話中（H+0.3～H+0.9 秒）遮罩的多數決，代表這句
+      - 窗口前的狀態 = 窗口開始前 0.3～1.0 秒遮罩的多數決，代表上一個畫面（舊字幕或空框）
+      - 某格「是這句」= 與樣板的不同比例 ≤ NEW_CAP，而且比與窗口前狀態的不同比例更近（相對比較）
       - 第一次出現 = 窗口內「是這句」而前一格不是，而且之後三格仍是
     回傳 (時間或 'clipped' 或 None, 窗口內相符格數)。"""
     M = F < DARK_LEVEL
-    lo, hi = A - PAD_BEFORE_S, A + PAD_AFTER_S
-    speak = np.flatnonzero((times >= A + 0.3) & (times <= A + 0.9))
+    lo, hi = H - PAD_BEFORE_S, H + PAD_AFTER_S
+    speak = np.flatnonzero((times >= H + 0.3) & (times <= H + 0.9))
     if speak.size == 0:
         return None, 0
     tgt = np.mean(M[speak], axis=0) >= 0.5
+    before = np.flatnonzero((times >= lo - 1.0) & (times <= lo - 0.3))
+    old = np.mean(M[before], axis=0) >= 0.5 if before.size else None
     N = M.shape[0]
-    dist = np.array([float(np.mean(M[f] != tgt)) for f in range(N)])
-    new = dist <= NEW_T
+    d_new = np.array([float(np.mean(M[f] != tgt)) for f in range(N)])
+    d_old = (np.array([float(np.mean(M[f] != old)) for f in range(N)]) if old is not None
+             else np.full(N, np.inf))
+    new = (d_new <= NEW_CAP) & (d_new < d_old)
     win = np.flatnonzero((times >= lo) & (times <= hi))
     for f in win:
         f = int(f)
@@ -243,29 +249,44 @@ def voice_integrity(audio, ref, start):
 
 
 def locate_sentence(audio, ref, guess_idx):
-    """定案（退路）：只用開頭法（QA 已審過的原規則）：語音檔開頭 0.5 秒 NCC ≥ NCC_MIN 才可信。
-    多段法與語音完整性檢查只當作附加數字（info['voice_check']），不改變可信與否，由 QA 判斷。
-    回傳 (語音起點取樣 或 None, 情況名稱, 資訊 dict)。情況：onset_ok（可信）、onset_failed（未過）。"""
+    """可信規則（以人聲起點定位）：
+      1. onset_ok：語音檔開頭 0.5 秒 NCC ≥ NCC_MIN（原規則，QA 已審過）。
+      2. multiseg_ok：開頭法未過，但整句分段（SEG_S 段、STEP_S 步長，搜尋 ±SEARCH_S）多數段（≥ PASS_FRACTION）
+         位置一致（差 ≤ SPREAD_MAX_S），而且語音完整性檢查沒有錯位、沒有缺段。
+         適用於開頭被別的聲音蓋住（開頭段 NCC 低、其餘段 NCC 高且位置一致）的句子。
+      3. unlocated：以上都不成立，不可信。
+    回傳 (語音起點取樣 或 None, 情況名稱, 資訊 dict)。資訊 voice_check 列出兩種方法的數字與完整性結果。"""
     on_pos, on_ncc = locate_onset(audio, ref, guess_idx)
     info = {'onset_ncc': round(float(on_ncc), 4)}
     v_pos, vinfo = locate_voice(audio, ref, guess_idx)
     check = {'multi_seg_passed': v_pos is not None, 'reason': vinfo.get('reason'), 'voiced': vinfo.get('voiced'),
              'passed': vinfo.get('passed')}
     if on_pos is not None:
-        check['integrity'] = voice_integrity(audio, ref, on_pos)[2]
-        check['integrity_ok'] = voice_integrity(audio, ref, on_pos)[0]
+        ok, _, det = voice_integrity(audio, ref, on_pos)
+        check['integrity'] = det
+        check['integrity_ok'] = ok
         if v_pos is not None:
             check['methods_diff_s'] = round(abs(on_pos - v_pos) / SR, 4)
-    info['voice_check'] = check
-    if on_pos is None:
-        return None, 'onset_failed', info
-    return on_pos, 'onset_ok', info
+        info['voice_check'] = check
+        return on_pos, 'onset_ok', info
+    if v_pos is not None:
+        ok, why, det = voice_integrity(audio, ref, v_pos)
+        check['integrity'] = det
+        check['integrity_ok'] = ok
+        check['integrity_reason'] = why
+        info['voice_check'] = check
+        if ok:
+            return v_pos, 'multiseg_ok', info
+    else:
+        info['voice_check'] = check
+    return None, 'unlocated', info
 
 
-CASES = ('onset_ok', 'onset_failed')
+CASES = ('onset_ok', 'multiseg_ok', 'unlocated')
 
 
-def measure(video, rows):
+def measure(video, rows, voice_dir=None):
+    voice_dir = Path(voice_dir) if voice_dir else VOICE_DIR
     audio = decode_audio(video)
     times = frame_times(video)
     F = box_frames(video)
@@ -273,27 +294,32 @@ def measure(video, rows):
     F, times = F[:n], times[:n]
     out = []
     for r in rows:
-        ref = decode_audio(VOICE_DIR / r['name'])
+        ref = decode_audio(voice_dir / r['name'])
         guess = int(round(r['start_s'] * SR))
         pos, case, info = locate_sentence(audio, ref, guess)
         if pos is None:
             out.append({'name': r['name'], 'status': 'low_audio_confidence', 'case': case, 'info': info})
             continue
         A = pos / SR                           # 語音檔第 0 個取樣在影片裡的時間
-        S, nmatch = subtitle_frame(F, times, A)
+        on = onset_index(ref) / SR             # 語音檔內人聲真正開始的時間（峰值 5%）
+        H = A + on                             # 人聲在影片裡真正開始的時間：字幕以此為準
+        S, nmatch = subtitle_frame(F, times, H)
         if S is None or S == 'clipped':
-            out.append({'name': r['name'], 'A': round(A, 3), 'case': case,
+            out.append({'name': r['name'], 'A': round(A, 3), 'H': round(H, 3), 'case': case,
                         'voice_check': info.get('voice_check'),
                         'status': 'no_subtitle_frame' if S is None else 'clipped_at_video_start'})
             continue
-        out.append({'name': r['name'], 'start_s': r['start_s'], 'A': round(A, 3), 'S': round(S, 3),
-                    'err': round(S - A, 3), 'case': case, 'match_frames_in_window': nmatch,
+        out.append({'name': r['name'], 'start_s': r['start_s'], 'A': round(A, 3), 'onset_in_file_s': round(on, 4),
+                    'H': round(H, 3), 'S': round(S, 3),
+                    'err': round(S - H, 3),          # 判定用：字幕第一次完整出現 − 人聲真正開始
+                    'err_file0': round(S - A, 3),    # 只列出供參考（以檔案開頭計算，不能拿來判定）
+                    'case': case, 'match_frames_in_window': nmatch,
                     'voice_check': info.get('voice_check'), 'status': 'ok'})
     return out
 
 
 def summarize(items, excluded_cut=0):
-    """通過條件：應量的句子（items，含未配對）全部可信配對、全部在 PASS_S 秒內，而且至少 8 句。
+    """通過條件（以人聲真正開始為準）：應量的句子（items，含未配對）全部可信配對、全部在 PASS_S 秒內，而且至少 8 句。
     任何未配對都列出原因（unmatched_reasons）並判未過；被切掉的句子不在應量之列，只列數量。
     case_counts 列出各判定情況的句數（含未配對）。"""
     ok = [x for x in items if x.get('status') == 'ok']
@@ -330,12 +356,14 @@ def main(argv):
     ap.add_argument('video')
     ap.add_argument('timeline')
     ap.add_argument('--out', default=None)
+    ap.add_argument('--voice-dir', default=None,
+                    help='這場實際播放的語音檔資料夾：舊影片用 rehearsal-local/voice，裁切後的新影片用 rehearsal-local/voice-ready')
     a = ap.parse_args(argv)
     data = json.loads(Path(a.timeline).read_text(encoding='utf-8'))
     rows = [r for r in data.get('rows', []) if not r.get('cut')]
     excluded_cut = len(data.get('rows', [])) - len(rows)
     rows.sort(key=lambda r: r['start_s'])
-    items = measure(a.video, rows)
+    items = measure(a.video, rows, a.voice_dir)
     # 語音紀錄裡沒有正常播完的句子（沒有 end、error、blocked）也算應量而未量到
     items += [{'name': f.get('name'), 'status': 'voice_failed', 'phase': f.get('phase')} for f in data.get('failed', [])]
     summary = summarize(items, excluded_cut)

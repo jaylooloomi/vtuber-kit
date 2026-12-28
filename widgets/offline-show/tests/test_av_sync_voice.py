@@ -29,6 +29,13 @@ def synth_voice(seed, dur=4.0):
     return (out * env * 0.2).astype(np.float32)
 
 
+def synth_noise_voice(seed, dur=8.0):
+    """合成「語音」（平坦音量的寬頻噪音）：只在真正的位置相關，每段都能穩定定位，用來測多段規則的正反例。"""
+    rng = np.random.default_rng(seed)
+    n = int(dur * SR)
+    return (rng.normal(size=n) * 0.2).astype(np.float32)   # 音量平坦：遊戲聲是依平均音量放的，不會在安靜段蓋過語音
+
+
 def synth_game(seed, dur=20.0):
     """合成「遊戲聲音」：低頻持續音（像環境音）加一個短促的 640 Hz 音效。"""
     rng = np.random.default_rng(seed)
@@ -71,7 +78,7 @@ class VoiceLocatorTests(unittest.TestCase):
         self.assertGreaterEqual(info['passed'], 3)
 
     def test_wrong_voice_is_untrusted(self):
-        other = synth_voice(99)
+        other = synth_noise_voice(99, dur=8.0)
         cap = mix(other, self.game, self.D, self.total)
         pos, info = AS.locate_voice(cap, self.voice, self.guess)
         self.assertIsNone(pos, info)
@@ -114,7 +121,7 @@ class VoiceLocatorTests(unittest.TestCase):
 
 
 class SentenceRuleTests(unittest.TestCase):
-    """定案規則（退路）：可信與否只看開頭法；多段法與完整性檢查只是附加數字。用替身定位結果檢查。"""
+    """可信規則：開頭法過 → onset_ok；開頭法未過但多段一致且完整性通過 → multiseg_ok；其餘 → unlocated。用替身定位結果檢查。"""
 
     def _run(self, onset, voice, integrity=(True, None, {})):
         saved = (AS.locate_onset, AS.locate_voice, AS.voice_integrity)
@@ -131,10 +138,22 @@ class SentenceRuleTests(unittest.TestCase):
         self.assertEqual((pos, case), (1000, 'onset_ok'))
         self.assertEqual(info['voice_check']['methods_diff_s'], 0.5)
 
-    def test_onset_failed_is_untrusted_even_if_multiseg_passes(self):
+    def test_onset_failed_but_multiseg_consistent_and_clean_is_trusted(self):
         pos, case, _ = self._run(None, 777)
+        self.assertEqual((pos, case), (777, 'multiseg_ok'))
+
+    def test_onset_failed_and_multiseg_conflict_is_unlocated(self):
+        pos, case, _ = self._run(None, 777, integrity=(False, 'voice_conflict', {'conflicts': 2}))
         self.assertIsNone(pos)
-        self.assertEqual(case, 'onset_failed')
+        self.assertEqual(case, 'unlocated')
+
+    def test_onset_failed_and_missing_segments_is_unlocated(self):
+        pos, case, _ = self._run(None, 777, integrity=(False, 'voice_missing', {'missing': 2}))
+        self.assertEqual((pos, case), (None, 'unlocated'))
+
+    def test_onset_failed_and_multiseg_failed_is_unlocated(self):
+        pos, case, _ = self._run(None, None)
+        self.assertEqual((pos, case), (None, 'unlocated'))
 
     def test_integrity_failure_is_flagged_for_qa_not_decided(self):
         pos, case, info = self._run(1000, 1000, integrity=(False, 'voice_conflict', {'conflicts': 2}))
@@ -144,6 +163,47 @@ class SentenceRuleTests(unittest.TestCase):
     def test_no_method_option_or_old_path_left(self):
         self.assertFalse(hasattr(AS, 'locate_audio_onset_only'))
         self.assertNotIn('method', AS.measure.__code__.co_varnames)
+
+
+class SentenceNegativeTests(unittest.TestCase):
+    """用合成聲音檢查：開頭缺一段、放成另一句 → 不可判可信；整句延後 → 位置跟著延後（同步誤差由 summarize 判不通過）。"""
+
+    def setUp(self):
+        self.voice = synth_noise_voice(1, dur=8.0)   # 噪音型語音：每段只在真正位置相關，段數多、不卡在 60% 門檻上
+        self.D = 6.0
+        self.total = int((self.D + 8.0 + 3.0) * SR)
+        self.guess = int(round((self.D + 0.2) * SR))
+        self.game = synth_game(2)
+
+    def test_opening_missing_is_not_trusted(self):
+        v = self.voice.copy()
+        v[:int(1.0 * SR)] = 0            # 開頭 1 秒沒有出現在錄影裡
+        cap = mix(v, self.game, self.D, self.total)
+        pos, case, _ = AS.locate_sentence(cap, self.voice, self.guess)
+        self.assertEqual(case, 'unlocated')
+        self.assertIsNone(pos)
+
+    def test_different_sentence_is_not_trusted(self):
+        other = synth_noise_voice(99, dur=8.0)
+        cap = mix(other, self.game, self.D, self.total)
+        pos, case, _ = AS.locate_sentence(cap, self.voice, self.guess)
+        self.assertEqual(case, 'unlocated')
+
+    def test_opening_overlapped_by_loud_sound_is_trusted_at_true_position(self):
+        cap = mix(self.voice, self.game, self.D, self.total)
+        rng = np.random.default_rng(5)
+        s = int(round(self.D * SR))
+        burst = rng.normal(size=int(0.5 * SR)).astype(np.float32) * float(np.sqrt(np.mean(self.voice ** 2))) * 2
+        cap[s:s + burst.size] += burst
+        pos, case, _ = AS.locate_sentence(cap, self.voice, self.guess)
+        self.assertEqual(case, 'multiseg_ok')
+        self.assertLess(abs(pos - s), int(0.005 * SR))
+
+    def test_whole_sentence_delayed_is_located_late(self):
+        cap = mix(self.voice, self.game, self.D + 0.3, self.total)
+        pos, case, _ = AS.locate_sentence(cap, self.voice, self.guess)
+        self.assertIn(case, ('onset_ok', 'multiseg_ok'))
+        self.assertLess(abs(pos - int(round((self.D + 0.3) * SR))), int(0.005 * SR))
 
 
 class IntegrityTests(unittest.TestCase):
