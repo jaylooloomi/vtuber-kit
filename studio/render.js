@@ -1,3 +1,4 @@
+import {broadcast} from './broadcast.js'
 import {animate,drawMeshes,flat,prepare,puppet} from './puppets.js'
 export {prepare}
 import {pose,effects} from './motions.js'
@@ -20,15 +21,15 @@ export function draw(c,img,a,index,t,time,signal=live,swing=0){
   const s={
     left:Math.max(blink,signal.left||0),right:Math.max(blink,signal.right||0),
     gazeX:signal.gazeX||0,gazeY:signal.gazeY||0,
-    x:signal.x||0,y:signal.y||0,roll:signal.roll||0,swing,
+    x:signal.x||0,y:signal.y||0,roll:signal.roll||0,swing,body:signal.body||0,breath:signal.breath||0,
     brow:signal.brow||0,smile:signal.smile||0,round:signal.round||0,
     mouth:Math.max(signal.mouth||0,p.mouth)
   }
   animate(model,s)
   c.clearRect(0,0,640,800)
   c.save()
-  c.translate(320+p.x,419+p.y+5*Math.sin(time*2))
-  c.rotate(p.tilt+.012*Math.sin(time*1.5))
+  c.translate(320+p.x,419+p.y)
+  c.rotate(p.tilt)
   c.scale(scale,scale)
   c.translate(-w/2,-h/2)
   if(surface===undefined)surface=createSurface(drawMeshes)
@@ -36,23 +37,20 @@ export function draw(c,img,a,index,t,time,signal=live,swing=0){
   c.restore()
   if(index>=0)effects(c,index,t)
 }
-// Repeatable preview without requesting media permissions.
-function preview(t){
-  const speech=Math.max(0,Math.sin(t*2.1))*(.55+.45*Math.sin(t*18))
-  const blink=Math.max(0,1-Math.abs(t%3.1-1.65)*8)
-  return {tracking:true,gazeX:.44*Math.sin(t),gazeY:.2*Math.cos(t),x:.98*Math.sin(t*1.45),y:.52*Math.sin(t*2.9),
-    roll:.35*Math.sin(t*1.1),left:blink,right:blink,mouth:speech,
-    smile:.5+.4*Math.cos(t*1.8),round:.5+.5*Math.cos(t*7),brow:Math.sin(t*2)}
-}
 export function start(canvas){
   const c=canvas.getContext('2d')
   let follow=spring()
-  let demo=false
+  let demo=false,epoch=0,body=0,last=0,playback=null
   let current,request=0,index=-1,at=0
   function frame(now){
     const t=(now-at)/1000
     if(t>=3)index=-1
-    const signal=demo?preview(now/1000):live
+    const signal=broadcast((now-epoch)/1000,live,demo)
+    if(playback)Object.assign(signal,playback())
+    const dt=Math.max(0,Math.min(.1,(now-last)/1000))
+    body+=(signal.x+.45*signal.roll-body)*(1-Math.exp(-dt/.23))
+    last=now
+    signal.body=body
     if(current)draw(c,current.img,current.a,index,Math.max(0,t),now/1000,signal,follow(now/1000,signal.x+signal.roll*.5))
     requestAnimationFrame(frame)
   }
@@ -66,7 +64,8 @@ export function start(canvas){
       await prepare(img,a)
       if(id===request){current={img,a};follow=spring()}
     },
-    demo(enabled){demo=enabled},
+    demo(enabled){demo=enabled;epoch=performance.now()},
+    voice(read){playback=read},
     play(i){index=i;at=performance.now()},
     stop(){index=-1}
   }

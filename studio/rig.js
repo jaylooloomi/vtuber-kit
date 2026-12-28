@@ -62,8 +62,11 @@ export function poseMesh(r,s){
     const ty=X*sr+Y*cr+neck.y
     const vx=p.u+(tx-p.u)*p.head+p.hair*s.swing*r.d*.19
     const vy=p.v+(ty-p.v)*p.head+p.jaw*r.d*.105*s.mouth-p.brow*s.brow*r.d*.095
-    r.vertices[k++]=vx
-    r.vertices[k++]=vy
+    // Delayed shoulder turn fades toward the waist. Keep each shared seam aligned.
+    const lift=1-smooth(r.neck,r.h,p.v)
+    const chest=lift*(1-.78*p.head)
+    r.vertices[k++]=vx+(s.body||0)*r.d*.19*lift
+    r.vertices[k++]=vy-(s.breath||0)*r.d*.071*chest+(s.body||0)*p.dx*.014*chest
     r.vertices[k++]=p.u/r.w
     r.vertices[k++]=p.v/r.h
   }

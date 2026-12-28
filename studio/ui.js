@@ -182,9 +182,78 @@ if (!obs) showList()
 select(params.has('avatar') ? Number(params.get('avatar')) - 1 : obs ? 0 : state.current)
 
 function demo(on){
+  if(on)stopVoice()
   player.demo(on)
-  $('#demo').textContent=on?'結束試播':'骨架試播'
+  $('#demo').textContent=on?'結束試播':'主播試播'
   $('#demo').setAttribute('aria-pressed',String(on))
 }
 $('#demo').onclick=()=>demo($('#demo').getAttribute('aria-pressed')!=='true')
 for(const id of ['#camera','#mic','#stop'])$(id).addEventListener('click',()=>demo(false))
+
+// Decode through the browser. Only the current local file is held while playing.
+let reading
+function stopVoice(){
+  if(!reading)return
+  const {audio,url,context}=reading
+  reading=null
+  player.voice(null)
+  audio.pause()
+  context.close()
+  URL.revokeObjectURL(url)
+  $('#voice').textContent='播放本機台詞'
+}
+$('#voice').onclick=()=>reading?stopVoice():$('#voiceFile').click()
+$('#voiceFile').onchange=async e=>{
+  const file=e.target.files[0]
+  if(!file)return
+  e.target.value=''
+  demo(false)
+  stopVoice()
+  const context=new AudioContext()
+  const url=URL.createObjectURL(file),audio=new Audio(url)
+  const job=reading={audio,url,context}
+  const meter=context.createAnalyser()
+  meter.fftSize=2048
+  meter.smoothingTimeConstant=.36
+  context.createMediaElementSource(audio).connect(meter).connect(context.destination)
+  const samples=new Float32Array(meter.fftSize)
+  const bins=new Float32Array(meter.frequencyBinCount)
+  let mouth=0,round=0,last=0
+  const finish=()=>{if(reading===job)stopVoice()}
+  audio.onended=finish
+  const fail=()=>{
+    if(reading!==job)return
+    finish()
+    $('#voice').textContent='無法播放，請重選音檔'
+  }
+  audio.onerror=fail
+  $('#voice').textContent='停止台詞'
+  try{
+    await Promise.all([context.resume(),audio.play()])
+    if(reading!==job)return
+    player.voice(()=>{
+      meter.getFloatTimeDomainData(samples)
+      meter.getFloatFrequencyData(bins)
+      let power=0,low=0,high=0
+      for(const v of samples)power+=v*v
+      for(let i=1;i<bins.length;i++){
+        const hz=i*context.sampleRate/meter.fftSize
+        if(hz>3500)break
+        if(hz<250)continue
+        const amplitude=10**(bins[i]/20)
+        if(hz<1050)low+=amplitude
+        else high+=amplitude
+      }
+      // Spectral balance estimates rounding, without claiming phoneme recognition.
+      const level=Math.sqrt(power/samples.length)
+      const target=Math.min(.94,Math.max(0,(level-.006)*7.8))
+      const dt=Math.min(.1,Math.max(0,audio.currentTime-last))
+      last=audio.currentTime
+      mouth+=(target-mouth)*(1-Math.exp(-dt/(target>mouth?.023:.049)))
+      round+=(Math.min(.8,low/(low+high+.001))*target-round)*(1-Math.exp(-dt/.06))
+      return mouth<.018?{mouth:0,round:0}:{mouth,round}
+    })
+  }catch{fail()}
+}
+for(const id of ['#camera','#mic','#stop'])$(id).addEventListener('click',stopVoice)
+document.addEventListener('keydown',e=>{if(e.key==='Escape')stopVoice()})
