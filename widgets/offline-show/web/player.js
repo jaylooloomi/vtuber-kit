@@ -153,6 +153,29 @@
     });
   }
 
+  // 露出遊戲畫面的時機：遊戲的選單已經收掉、遊戲又在等待畫面底下畫過幾格才露出。
+  // 直接露出時，第一個遊戲畫面會卡住約 0.5 秒（a8、b8 的開場停頓），選單也會在露出的瞬間閃現。
+  // 露出前的最長等待有上限（REVEAL_MAX_S），超過就照常露出，不讓開場卡住。
+  const REVEAL_FRAMES = 8, REVEAL_MAX_S = 1.5;
+  function revealWhenPainted() {
+    const W2 = $('game').contentWindow;
+    if (!W2 || !W2.requestAnimationFrame) { document.body.classList.add('game-on'); return; }
+    const t0 = now();
+    let frames = 0;
+    const step = () => {
+      if (!matchOn) return;                    // 開賽後又被重開或停止：不露出
+      frames += 1;
+      const menu = W2.document && W2.document.getElementById('menu');
+      const menuGone = !menu || menu.classList.contains('hidden');
+      if ((menuGone && frames >= REVEAL_FRAMES) || now() - t0 > REVEAL_MAX_S) {
+        document.body.classList.add('game-on');
+        return;
+      }
+      W2.requestAnimationFrame(step);
+    };
+    W2.requestAnimationFrame(step);
+  }
+
   function begin() {
     if (warmCtl) warmCtl.cancel();   // 開賽後不再暖機
     const u = G.ui;
@@ -162,7 +185,7 @@
     G.bot0.reset(u.botDiff);
     matchOn = true;
     everStarted = true; setTitleSub();
-    document.body.classList.add('game-on');   // 比賽開始才露出遊戲畫面，之前是黑底
+    revealWhenPainted();                      // 比賽開始後才露出遊戲畫面（先在等待畫面底下開始）
     leadState = { leader: null };
     post('/api/game', { name: 'start', data: {} });
   }
