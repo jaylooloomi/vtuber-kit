@@ -50,6 +50,12 @@ class IdleRunner:
         return [d['kind'] for d in self.h.show.next_directives(seq)]
 
 
+def idle_count(r):
+    """待機台詞（候選池）已播出的句數；接手後節目自己的字幕不算。"""
+    pool = {p['line'] for p in POOL}
+    return sum(1 for t in r.idle_texts() if t in pool)
+
+
 class IdleRotationTests(unittest.TestCase):
     def test_rotation_plays_every_line_once_per_cycle_and_never_repeats_back_to_back(self):
         r = IdleRunner(with_idle())
@@ -95,19 +101,34 @@ class IdleRotationTests(unittest.TestCase):
         self.assertEqual(len(r.seen), n_at_take)                 # 接手後不再有待機台詞
         self.assertFalse(r.h.show.idle_on)
 
-    def test_release_and_stop_also_stop_idle_lines(self):
-        for end in ('release', 'stop'):
-            r = IdleRunner(with_idle())
-            r.run(8)
-            r.h.show.command(cmd('take', by='director', ttl=60))
-            n_before = len(r.seen)
-            if end == 'release':
-                r.h.show.command(cmd('release'))
-            else:
-                r.h.show.command(cmd('stop', by='director'))
-            r.run(15)
-            self.assertEqual(len(r.seen), n_before, end)
-            self.assertFalse(r.h.show.idle_on, end)
+    def test_stop_during_rotation_clears_subtitle_immediately(self):
+        # 待機輪播進行中（等導播時）直接 stop：stop 不需要 lease，回傳 done、字幕立刻清除、之後不再有待機台詞
+        r = IdleRunner(with_idle())
+        r.run(12)                                            # 每句之間隔 3～5 秒，這時輪播一定在進行
+        self.assertTrue(r.h.show.idle_on, '測試前輪播應該正在進行')
+        seq_before = r.after
+        n_before = idle_count(r)
+        res = r.h.show.command(cmd('stop', by='director'))
+        self.assertEqual(res['status'], 'done', f'stop 回傳：{res}')
+        self.assertIn('clear_subtitle', r.kinds_after(seq_before), 'stop 沒有立刻清除字幕')
+        self.assertFalse(r.h.show.idle_on)
+        r.run(15)
+        self.assertEqual(idle_count(r), n_before)
+
+    def test_release_after_take_never_brings_idle_lines_back(self):
+        # 接手時輪播已停；release（需要 lease）回傳 done，之後也不會再出現待機台詞
+        r = IdleRunner(with_idle())
+        r.run(8)
+        took = r.h.show.command(cmd('take', by='director', ttl=60))
+        self.assertEqual(took['status'], 'done')
+        self.assertFalse(r.h.show.idle_on)
+        seq_before = r.after
+        n_before = idle_count(r)
+        res = r.h.show.command(cmd('release', lease=took['lease']))
+        self.assertEqual(res['status'], 'done', f'release 回傳：{res}')
+        self.assertFalse(r.h.show.idle_on)
+        r.run(15)
+        self.assertEqual(idle_count(r), n_before)
 
     def test_without_idle_field_the_fallback_screen_stays_quiet(self):
         d = json.loads(EXAMPLE.read_text(encoding='utf-8'))      # 原有腳本，沒有 idle

@@ -32,6 +32,12 @@ PAD_BEFORE_S = 1.2
 PAD_AFTER_S = 0.6
 SEARCH_S = 1.5
 PASS_S = 0.12
+# 聲音定位的可信門檻（正規化互相關）。依據：已知正確定位的句子（a3、a4、b3、b4、b5、c-dry3、c-dry4、c2-synced、smoke1，
+# 以及 a5、c-dry5-fix 的診斷版）共 300 多句，最低 0.963、中位數 1.000；瀏覽器擷取的短測試（short1c/e/f、best1–3、set1–3）
+# 中位數約 0.82、最低 0.33，正是定位不可信的情況。0.9 低於已知正確的最低值，又遠高於不可信的範圍。
+NCC_MIN = 0.9
+# 能量下限：低於這個均方根的片段視為靜音，不做定位（避免正規化除以接近 0）
+ENERGY_MIN = 1e-4
 
 
 def decode_audio(path):
@@ -45,6 +51,8 @@ def decode_audio(path):
 def frame_times(video):
     p = subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pts_time',
                         '-of', 'default=nw=1:nk=1', str(video)], capture_output=True, text=True, timeout=900)
+    if p.returncode != 0:
+        raise RuntimeError(f'ffprobe 失敗（返回碼 {p.returncode}）：{Path(video).name}')
     return np.array([float(x) for x in p.stdout.split() if x.strip()])
 
 
@@ -64,7 +72,9 @@ def box_frames(video):
             frames.append(np.frombuffer(buf, np.uint8).reshape(b['h'], b['w'])[::2, ::2].astype(np.float32))
     finally:
         p.stdout.close()
-        p.wait()
+        rc = p.wait()
+    if rc != 0:
+        raise RuntimeError(f'ffmpeg 擷取字幕框失敗（返回碼 {rc}）：{Path(video).name}')
     return np.stack(frames) if frames else np.zeros((0, 1, 1), np.float32)
 
 
@@ -113,12 +123,17 @@ def locate_audio(audio, seg, guess_idx):
     if win.size < seg.size:
         return None, 0.0
     s = seg - seg.mean()
+    seg_energy = float(np.sum(s * s))
+    if np.sqrt(seg_energy / s.size) < ENERGY_MIN:
+        return None, 0.0                       # 語音樣本本身是靜音：無從定位
     corr = np.correlate(win - win.mean(), s, mode='valid')
-    # 視窗的能量（用來正規化）
+    # 視窗的能量（用來正規化）；低於下限的視窗視為靜音，相關值記為 0
     c2 = np.concatenate([[0.0], np.cumsum(win.astype(np.float64) ** 2)])
     m = seg.size
-    local = np.sqrt(np.maximum(c2[m:] - c2[:-m], 1e-12)) * np.sqrt(float(np.sum(s * s)))
-    ncc = corr / local
+    win_energy = np.maximum(c2[m:] - c2[:-m], 0.0)
+    quiet = np.sqrt(win_energy / m) < ENERGY_MIN
+    local = np.sqrt(np.maximum(win_energy, 1e-12)) * np.sqrt(seg_energy)
+    ncc = np.where(quiet, 0.0, corr / local)
     k = int(np.argmax(ncc))
     return lo + k, float(ncc[k])
 
@@ -139,6 +154,9 @@ def measure(video, rows):
         if idx is None:
             out.append({'name': r['name'], 'status': 'no_audio_match'}); continue
         A = (idx - on) / SR                    # 語音檔第 0 個取樣在影片裡的時間
+        if ncc < NCC_MIN:
+            out.append({'name': r['name'], 'A': round(A, 3), 'ncc': round(ncc, 3), 'status': 'low_audio_confidence'})
+            continue
         S, nmatch = subtitle_frame(F, times, A)
         if S is None or S == 'clipped':
             out.append({'name': r['name'], 'A': round(A, 3), 'ncc': round(ncc, 3),
@@ -150,22 +168,33 @@ def measure(video, rows):
     return out
 
 
-def summarize(items):
+def summarize(items, excluded_cut=0):
+    """通過條件：應量的句子（items，含未配對）全部可信配對、全部在 PASS_S 秒內，而且至少 8 句。
+    任何未配對都列出原因（unmatched_reasons）並判未過；被切掉的句子不在應量之列，只列數量。"""
     ok = [x for x in items if x.get('status') == 'ok']
+    bad = [x for x in items if x.get('status') != 'ok']
+    reasons = {}
+    for x in bad:
+        reasons[x.get('status', '?')] = reasons.get(x.get('status', '?'), 0) + 1
+    base = {'expected': len(items), 'excluded_cut': excluded_cut, 'matched_ok': len(ok), 'unmatched': len(bad),
+            'unmatched_reasons': reasons, 'ncc_min': NCC_MIN, 'pass_limit_s': PASS_S}
     if not ok:
-        return {'n': 0}
+        base.update({'n': 0, 'pass': False})
+        return base
     e = np.array([x['err'] for x in ok])
     third = len(ok) // 3
     groups = {'前段': ok[:third], '中段': ok[third:2 * third], '後段': ok[2 * third:]}
     per = {k: (round(float(np.mean([x['err'] for x in v])), 3) if v else None) for k, v in groups.items()}
-    return {
-        'n': len(ok), 'unmatched': len(items) - len(ok),
+    over = [x['name'] for x in ok if abs(x['err']) > PASS_S]
+    base.update({
+        'n': len(ok),
         'mean_err_s': round(float(e.mean()), 3), 'mean_abs_err_s': round(float(np.abs(e).mean()), 3),
         'max_abs_err_s': round(float(np.abs(e).max()), 3), 'min_ncc': round(min(x['ncc'] for x in ok), 3),
-        'within_0_12s': int(np.sum(np.abs(e) <= PASS_S)),
+        'within_0_12s': int(np.sum(np.abs(e) <= PASS_S)), 'over_0_12s': len(over),
         'mean_by_third': per,
-        'pass': bool(np.all(np.abs(e) <= PASS_S) and len(ok) >= 8),
-    }
+        'pass': bool(not bad and len(ok) >= 8 and not over),
+    })
+    return base
 
 
 def main(argv):
@@ -176,9 +205,12 @@ def main(argv):
     a = ap.parse_args(argv)
     data = json.loads(Path(a.timeline).read_text(encoding='utf-8'))
     rows = [r for r in data.get('rows', []) if not r.get('cut')]
+    excluded_cut = len(data.get('rows', [])) - len(rows)
     rows.sort(key=lambda r: r['start_s'])
     items = measure(a.video, rows)
-    summary = summarize(items)
+    # 語音紀錄裡沒有正常播完的句子（沒有 end、error、blocked）也算應量而未量到
+    items += [{'name': f.get('name'), 'status': 'voice_failed', 'phase': f.get('phase')} for f in data.get('failed', [])]
+    summary = summarize(items, excluded_cut)
     result = {'video': Path(a.video).name, 'summary': summary, 'items': items}
     if a.out:
         Path(a.out).write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding='utf-8')

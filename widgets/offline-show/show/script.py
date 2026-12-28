@@ -163,11 +163,16 @@ def validate(data):
                         errors.append(f'sudden.{kind}.idle 須為非空陣列（不要留空，沒有待機台詞就刪掉這個欄位）'); continue
                     for j, ln in enumerate(v):
                         _check_line(ln, f'sudden.{kind}.idle[{j}]', errors)
-                elif k in ('first', 'second', 'after_reload', 'giveup', 'ack', 'fallback'):
-                    items = v if isinstance(v, list) else [v]
-                    if k == 'fallback' and not isinstance(v, list): errors.append(f'sudden.{kind}.fallback 須為陣列'); continue
-                    for j, ln in enumerate(items):
-                        _check_line(ln, f'sudden.{kind}.{k}[{j}]', errors)
+                elif k in ('first', 'second', 'after_reload', 'giveup', 'ack'):
+                    # 單一台詞欄位：引擎直接讀 obj['line']，所以必須是一句台詞物件；陣列、空值都要在載入時擋下
+                    if isinstance(v, list):
+                        errors.append(f'sudden.{kind}.{k} 必須是單一台詞物件，不可以是陣列'); continue
+                    _check_line(v, f'sudden.{kind}.{k}', errors)
+                elif k == 'fallback':
+                    if not isinstance(v, list) or not v:
+                        errors.append(f'sudden.{kind}.fallback 須為非空陣列'); continue
+                    for j, ln in enumerate(v):
+                        _check_line(ln, f'sudden.{kind}.fallback[{j}]', errors)
                 elif k == 'giveup_cue':
                     if v not in ids: errors.append(f'sudden.{kind}.giveup_cue 指向不存在的 cue {v!r}')
                 elif not isinstance(v, (int, float)) or v < 0:

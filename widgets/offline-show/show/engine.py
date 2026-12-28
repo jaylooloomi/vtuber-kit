@@ -695,20 +695,19 @@ class Show:
         return x if TTL_MIN_S <= x <= TTL_MAX_S else None
 
     def _take(self, rec, payload, now):
-        self._expire_lease(now, wake=False)   # 先處理到期（留紀錄、切安全畫面），再判斷能不能接手
+        # 先驗證，再改狀態：無效的 ttl 不可以清掉 held、也不可以讓舊 lease 過期（那會漏喚醒或卡住）
+        ttl = self._ttl_of(payload.get('ttl'))
         if self.phase == 'stopped':
             rec.update(status='failed', reason='已緊急停止')
         elif self.controller == 'director' and self.lease and now < self.lease['expires']:
             rec.update(status='failed', reason='導播已持有控制權')
+        elif ttl is None:
+            rec.update(status='failed', reason=f'ttl 須為 {TTL_MIN_S:g}～{TTL_MAX_S:g} 秒')
         else:
+            self._expire_lease(now, wake=False)   # 先處理到期（留紀錄、切安全畫面），再接手
             prev = self.controller
             if self.held:
                 self.held = None
-            ttl = self._ttl_of(payload.get('ttl'))
-            if ttl is None:
-                rec.update(status='failed', reason=f'ttl 須為 {TTL_MIN_S:g}～{TTL_MAX_S:g} 秒')
-                self._log('cmd', cmd_id=rec['cmd_id'], cmd='take', status='failed', reason=rec['reason'])
-                return self._public(rec)
             self.lease = {'id': secrets.token_hex(16), 'holder': str(payload.get('by') or 'director')[:32],
                           'expires': now + ttl, 'ttl': ttl}
             self.controller = 'director'

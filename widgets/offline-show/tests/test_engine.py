@@ -686,6 +686,18 @@ class QaFixTests(unittest.TestCase):
         errs = S.validate(d)
         self.assertTrue(any('fallback' in e for e in errs), errs)
 
+    def test_single_line_fields_reject_lists_and_empty_values(self):
+        # 引擎直接讀 obj['line']：陣列、空陣列、null 都會在演出中拋 TypeError，必須在載入時擋下並指出欄位
+        for kind, key in [('viewer_question', 'ack'), ('game_stall', 'first'), ('game_stall', 'after_reload'),
+                          ('game_stall', 'giveup'), ('prop_fail', 'first'), ('prop_fail', 'second')]:
+            for bad in ([], [{'line': '沒有用的陣列'}], None):
+                d = self._data()
+                d['sudden'][kind][key] = bad
+                errs = S.validate(d)
+                self.assertTrue(any(f'sudden.{kind}.{key}' in e for e in errs), (kind, key, bad, errs))
+                with self.assertRaises(S.ScriptError):
+                    S.load(d)
+
     def test_tick_failures_halt_to_safe_screen_and_wake_director(self):
         h = Harness()
         h.show.start()
