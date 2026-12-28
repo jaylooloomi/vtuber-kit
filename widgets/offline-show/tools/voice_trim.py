@@ -2,7 +2,7 @@
 
 - 人聲起點的定義：該句第一個達到峰值 5% 的取樣（與 QA scripts/measure.py 相同；av_sync.py 的 onset_index 也是這個定義）。
 - 原檔不動：輸出到 voice-ready/，原本的 voice/ 完整保留（舊影片要靠它重新量測）。
-- 不切到第一個字：只保留 PRE_S（5 毫秒）的前導；裁切後重新編成 mp3（同一碼率、同聲道數），所以秒數與 manifest 都要更新。
+- 不切到第一個字：保留人聲起點前 PRE_S（70 毫秒）的前導，輕的字頭（起點前的氣音）完整留下；裁切後重新編成 mp3（同一碼率、同聲道數），所以秒數與 manifest 都要更新。
 - 只用本機 ffmpeg，不連網，台詞與聲音不變（只是開頭被裁掉）。
 
 用法：python tools/voice_trim.py <來源資料夾 voice> <輸出資料夾 voice-ready>
@@ -18,7 +18,7 @@ import numpy as np
 
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
-PRE_S = 0.005          # 保留的前導（秒）；實測瀏覽器解碼後，這個值加上字幕提前量仍需在 0.12 秒內
+PRE_S = 0.07           # 保留的前導（秒）：人聲起點前 60 到 80 毫秒，輕的字頭不會被切掉
 ONSET_RATIO = 0.05     # 人聲起點：第一個達到峰值 5% 的取樣（與 QA 定義相同）
 DECODE_SR = 16000
 
@@ -55,7 +55,7 @@ def _probe_duration(path):
 
 
 def trim_file(src, dst, pre_s=PRE_S):
-    """回傳 (裁前的起點秒數, 裁後秒數)。裁切點 = 人聲起點 − pre_s（不小於 0）。"""
+    """回傳 (裁前的人聲起點秒數, 裁後秒數, 裁後檔內的人聲起點秒數)。裁切點 = 人聲起點 − pre_s（不小於 0）。"""
     x = decode_mono(src)
     on = onset_seconds(x)
     if on is None:
@@ -70,7 +70,7 @@ def trim_file(src, dst, pre_s=PRE_S):
     p = subprocess.run(args, capture_output=True, timeout=120)
     if p.returncode != 0 or not Path(dst).exists():
         raise RuntimeError(f'裁切失敗：{Path(src).name}')
-    return on, _probe_duration(dst)
+    return on, _probe_duration(dst), on - start
 
 
 def trim_dir(src_dir, dst_dir, manifest):
@@ -79,8 +79,9 @@ def trim_dir(src_dir, dst_dir, manifest):
     dst_dir.mkdir(parents=True, exist_ok=True)
     out, info = {}, {}
     for text, v in manifest.items():
-        on, sec = trim_file(src_dir / v['file'], dst_dir / v['file'])
-        out[text] = {'file': v['file'], 'sec': round(sec, 2)}
+        on, sec, onset_in_file = trim_file(src_dir / v['file'], dst_dir / v['file'])
+        # onset_s：人聲起點在裁後檔內的秒數（瀏覽器排程字幕用；定義與 QA 相同，5% 峰值）
+        out[text] = {'file': v['file'], 'sec': round(sec, 2), 'onset_s': round(onset_in_file, 4)}
         info[v['file']] = {'onset_raw_s': round(on, 4), 'sec_raw': v.get('sec'), 'sec_trimmed': round(sec, 2)}
     (dst_dir / 'manifest.json').write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding='utf-8')
     (dst_dir / 'trim-report.json').write_text(json.dumps({'pre_s': PRE_S, 'files': info}, ensure_ascii=False, indent=1),

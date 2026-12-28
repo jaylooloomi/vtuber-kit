@@ -116,7 +116,8 @@ def voice_timeline(logs, to_video, trim):
     to_video 把瀏覽器時鐘（毫秒）換成錄影時間（相對錄影開始）；trim 是裁掉的開頭秒數。"""
     rows, failed = [], []
     for i, x in enumerate(logs):
-        if x.get('kind') != 'voice' or x.get('phase') != 'start':
+        # audible：排程估計的實際出聲（新版）；start：舊版 HTMLAudio 的 onplay（舊紀錄仍可讀）
+        if x.get('kind') != 'voice' or x.get('phase') not in ('audible', 'start'):
             continue
         name = x['name']
         end = next((y for y in logs[i + 1:] if y.get('kind') == 'voice' and y.get('name') == name

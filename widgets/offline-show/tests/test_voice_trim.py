@@ -46,12 +46,21 @@ class TrimTests(unittest.TestCase):
     def test_trimmed_file_starts_within_pre_seconds_of_onset(self):
         out = VT.trim_dir(self.src, self.dst, self.manifest)
         x = VT.decode_mono(self.dst / 'a.mp3')
-        self.assertLess(VT.onset_seconds(x), VT.PRE_S + 0.01)
+        self.assertLess(abs(VT.onset_seconds(x) - VT.PRE_S), 0.01)
         self.assertLess(abs(out['台詞A']['sec'] - 1.5 - VT.PRE_S), 0.05)
+
+    def test_lead_is_60_to_80_ms(self):
+        self.assertTrue(0.06 <= VT.PRE_S <= 0.08)
+
+    def test_manifest_records_onset_inside_trimmed_file(self):
+        out = VT.trim_dir(self.src, self.dst, self.manifest)
+        x = VT.decode_mono(self.dst / 'a.mp3')
+        self.assertAlmostEqual(out['台詞A']['onset_s'], VT.onset_seconds(x), delta=0.005)
+        self.assertAlmostEqual(out['台詞A']['onset_s'], VT.PRE_S, delta=0.01)
 
     def test_manifest_seconds_are_updated_to_trimmed_length(self):
         out = VT.trim_dir(self.src, self.dst, self.manifest)
-        self.assertLess(out['台詞A']['sec'], 1.7 - 0.15)
+        self.assertLess(out['台詞A']['sec'], 1.7 - 0.1)
         saved = json.loads((self.dst / 'manifest.json').read_text(encoding='utf-8'))
         self.assertEqual(saved['台詞A']['sec'], out['台詞A']['sec'])
 

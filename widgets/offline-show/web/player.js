@@ -42,50 +42,57 @@
     capTimer = setTimeout(() => { if (now() >= talkUntil - 0.05) c.classList.remove('on'); }, (dur || 4) * 1000 + 50);
   }
 
-  // ---- 語音：有本機檔就播，沒有就靜音（只看字幕） ----
-  let voiceEl = null, voiceName = null;
-  const voiceCache = {};   // 檔名 → 預先載入好的 Audio 元素
+  // ---- 語音與字幕：語音用 Web Audio 排程播放（web/subaudio.js），字幕在人聲真正出聲時才出現 ----
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  function getCtx() {
+    if (!audioCtx && AC) { try { audioCtx = new AC(); } catch (e) { audioCtx = null; } }
+    return audioCtx;
+  }
   let voicesReady = false;
-  // 開演前把所有本機語音載入（只讀本機 /voice/，不連網）；全部就緒或逾時才露出「開始演出」
+  const SubAudio = window.OfflineSubAudio ? window.OfflineSubAudio.create({
+    now, later: (f, ms) => setTimeout(f, ms), clear: (id) => clearTimeout(id), getCtx,
+    log: (name, phase, ms) => logVoice(name, phase, ms),
+  }) : null;
+  // 開演前把所有本機語音解碼好（只讀本機 /voice/，不連網）；全部就緒或逾時才露出「開始演出」
   async function preloadVoices() {
     try {
       const list = await getJSON('/api/voices');
-      await Promise.all(list.map((name) => new Promise((resolve) => {
-        const a = new Audio();
-        a.preload = 'auto';
-        const done = () => resolve();
-        a.oncanplaythrough = done; a.onerror = done;
-        setTimeout(done, 15000);
-        voiceCache[name] = a;
-        a.src = '/voice/' + name;
-        a.load();
-      })));
+      await Promise.all(list.map((name) => Promise.race([
+        SubAudio ? SubAudio.load(name, (n) => fetch('/voice/' + n).then((r) => r.arrayBuffer())) : false,
+        new Promise((resolve) => setTimeout(() => resolve(false), 15000)),
+      ])));
     } catch (e) { /* 沒有語音清單就照常（全部靜音加字幕） */ }
     voicesReady = true;
   }
-  // 語音的實際開始、結束、被切掉，用瀏覽器時鐘回報給伺服器（紀錄裡的 client_ms）
-  const logVoice = (name, phase) => post('/api/voice', { name, phase, ms: Date.now() });
-  function playVoice(name) {
-    if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
-    if (!name) return;
-    // 開演前已預先載入（preloadVoices），直接用同一個元素從頭播，避免第一次播放時才解碼而晚到
-    let a = voiceCache[name];
-    if (a && a.readyState >= 2) { a.currentTime = 0; } else { a = new Audio('/voice/' + name); voiceCache[name] = a; }
-    voiceName = name;
-    logVoice(name, 'sub');   // 字幕送出的時間（JS 改 DOM 的時刻）
-    requestAnimationFrame(() => logVoice(name, 'paint'));   // 字幕真的畫到螢幕的那一格（診斷用）
-    a.onplay = () => logVoice(name, 'start');
-    a.onended = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'end'); drainSubs(); };
-    a.onerror = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'error'); drainSubs(); };
-    a.play().catch(() => { if (voiceEl === a) voiceEl = null; logVoice(name, 'blocked'); drainSubs(); });
-    voiceEl = a;
+  // 語音的紀錄（瀏覽器時鐘，毫秒）：play＝叫播放；audible＝估計的實際出聲；sub＝字幕出現；end／cut／error／blocked
+  function logVoice(name, phase, ms) {
+    if (!name) return Promise.resolve({});
+    return post('/api/voice', { name, phase, ms: ms || Date.now() });
   }
 
-  // 字幕排隊：上一句的語音還在播時，新字幕等它播完才顯示並開始播放（不切掉語音、不重疊）
+  // 字幕排隊：上一句的語音還在播時，新字幕等它播完才開始（不切掉語音、不重疊）
   let subQueue = [];
-  function showSub(d) { caption(d.text, d.mood, d.duration); playVoice(d.voice); }
-  function drainSubs() { while (subQueue.length && !voiceEl) showSub(subQueue.shift()); }
+  let curVoice = null;      // 目前這句的 handle（SubAudio.play 回傳）
+  function showCaption(d) {
+    caption(d.text, d.mood, d.duration);
+    requestAnimationFrame(() => logVoice(d.voice, 'paint'));
+  }
+  function showSub(d) {
+    const h = SubAudio ? SubAudio.play(d.voice || null, {
+      onCaption: () => showCaption(d),
+      onEnd: () => { if (curVoice === h) curVoice = null; drainSubs(); },
+    }) : null;
+    if (!h) { showCaption(d); return; }
+    curVoice = h;
+  }
+  function drainSubs() { while (subQueue.length && !curVoice) showSub(subQueue.shift()); }
   function queueSub(d) { subQueue.push(d); if (subQueue.length > 3) subQueue.shift(); drainSubs(); }
+  // 立刻停：清掉排隊、取消等待中的字幕、停掉正在播的語音
+  function cutSpeech() {
+    subQueue = [];
+    if (curVoice) { const h = curVoice; curVoice = null; if (SubAudio) SubAudio.cancel(h); }
+  }
 
   // ---- 遊戲（沿用 ai-host 的做法：電腦對電腦，小青由 bot0 控制） ----
   function slowHost() {
@@ -221,15 +228,19 @@
 
   // ---- 主持人表情與嘴型 ----
   const CH = new BroadcastChannel('anime25d-camera');
+  // 眨眼：照 ai-host（live.html）的節奏，每 2 到 5.5 秒閉眼 0.13 秒；說話、待機、備援都一樣
+  let blinkAt = -9, nextBlink = 0;
   setInterval(() => {
     const t = now(), talk = t < talkUntil ? 1 : 0;
+    if (t > nextBlink) { blinkAt = t; nextBlink = t + 2 + Math.random() * 3.5; }
+    const bl = t - blinkAt < 0.13 ? 0 : 1;
     const e = Math.max(0, 1 - (t - moodAt) / 3.5);
     const wow = mood === 'wow' ? e : 0, oops = mood === 'oops' ? e : 0, joy = mood === 'joy' ? e : 0;
     const mic = talk ? Math.abs(Math.sin(t * 11) * 0.8 + Math.sin(t * 7) * 0.2) : 0;
     const look = talk && Math.sin(t * 0.7) > -0.2 ? 0 : -0.55;
     CH.postMessage({ type: 'face', at: Date.now(), cam: { live: true, ax: look * 0.75 + Math.sin(t * 0.9) * 0.08,
       ay: Math.sin(t * 1.3) * 0.07 + mic * 0.16 - oops * 0.25, az: Math.sin(t * 0.6) * 0.12 + wow * 0.22 * Math.sin(t * 5) + oops * 0.22,
-      eL: 1 - joy * 0.25, eR: 1 - joy * 0.25, mo: 0, ex: look * 0.9, ey: 0, br: wow * 0.9 + joy * 0.4 - oops * 0.35,
+      eL: bl * (1 - joy * 0.25), eR: bl * (1 - joy * 0.25), mo: 0, ex: look * 0.9, ey: 0, br: wow * 0.9 + joy * 0.4 - oops * 0.35,
       mf: joy * 0.7 + 0.15 - oops * 0.4, mic, micw: Math.sin(t * 9) * 0.3 * mic } });
   }, 40);
 
@@ -239,9 +250,9 @@
       case 'scene': setScene(d.scene); break;
       case 'subtitle': queueSub(d); break;
       case 'clear_subtitle': {
-        subQueue = [];
+        cutSpeech();
+        clearTimeout(capTimer);
         $('cap').classList.remove('on'); talkUntil = 0;
-        if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
         break;
       }
       // 延後 0.7 秒才開始比賽：讓 B4 的台詞先開口，避免遊戲開場的重負載拖慢語音起播
@@ -308,6 +319,8 @@
 
   $('start').onclick = async () => {
     $('start').hidden = true;
+    const c = getCtx();
+    if (c && c.state !== 'running') { try { await c.resume(); } catch (e) { /* 沒有音訊就走退路（字幕照常） */ } }
     await post('/api/start', {});
   };
   $('game').addEventListener('load', setupGame);
