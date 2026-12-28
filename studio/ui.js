@@ -159,7 +159,7 @@ document.addEventListener('keydown', e => {
   if (e.isComposing || e.repeat || e.altKey || e.ctrlKey || e.metaKey || $('dialog').open || e.target.matches('input')) return
   const key = e.key.toLowerCase()
   if (/^[0-9]$/.test(key)) play(bank * 10 + ((Number(key) + 9) % 10))
-  else if (key === 'escape') stop()
+  else if (key === 'escape') {demo(false);stop()}
   else if (key === 'arrowleft' || key === 'arrowright') select(current + (key === 'arrowleft' ? -1 : 1))
   else if (key === '[' || key === ']') {
     setBank(bank + (key === '[' ? -1 : 1))
@@ -175,3 +175,11 @@ $('#count').textContent = motions.length
 setBank(params.has('bank') ? Number(params.get('bank')) - 1 : obs ? 0 : state.bank)
 if (!obs) showList()
 select(params.has('avatar') ? Number(params.get('avatar')) - 1 : obs ? 0 : state.current)
+
+function demo(on){
+  player.demo(on)
+  $('#demo').textContent=on?'結束試播':'骨架試播'
+  $('#demo').setAttribute('aria-pressed',String(on))
+}
+$('#demo').onclick=()=>demo($('#demo').getAttribute('aria-pressed')!=='true')
+for(const id of ['#camera','#mic','#stop'])$(id).addEventListener('click',()=>demo(false))

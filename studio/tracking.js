@@ -1,5 +1,6 @@
 // Local capture only. Keep sensor channels independent when one input stops.
-export const live = {x: 0, y: 0, blink: 0, mouth: 0}
+const neutral = {x:0, y:0, roll:0, left:0, right:0, brow:0, smile:0, round:0, tracking:false}
+export const live = {...neutral, mouth:0}
 let jaw = 0, volume = 0
 const updateMouth = () => { live.mouth = Math.max(jaw, volume) }
 const clamp = (v, low = 0) => Math.min(1, Math.max(low, v))
@@ -24,7 +25,8 @@ async function camera(stream, cleanup) {
   cleanup.push(() => {
     video.pause()
     video.srcObject = null
-    live.x = live.y = live.blink = jaw = 0
+    Object.assign(live, neutral)
+    jaw = 0
     updateMouth()
   })
   await video.play()
@@ -37,7 +39,9 @@ async function camera(stream, cleanup) {
     outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true
   })
   cleanup.push(() => tracker.close())
-  const x = channel(2, 2), y = channel(2, 2), blink = channel(9, 3), mouth = channel(5, 3)
+  const x = channel(2, 2), y = channel(2, 2), mouth = channel(5, 3)
+  const left=channel(10,4), right=channel(10,4), roll=channel(3,2)
+  const brow=channel(4,2), smile=channel(5,3), round=channel(5,3)
   let previous = -100, frame = -1
   return time => {
     if (time - previous < 33 || video.readyState < 2 || frame === video.currentTime) return
@@ -50,7 +54,13 @@ async function camera(stream, cleanup) {
       .map(c => [c.categoryName, c.score]))
     live.x = x(m ? clamp(-m[8] * 1.8, -1) : 0, dt)
     live.y = y(m ? clamp(-m[9] * 2, -1) : 0, dt)
-    live.blink = blink(clamp(((scores.eyeBlinkLeft || 0) + (scores.eyeBlinkRight || 0)) * .72), dt)
+    live.tracking = !!m
+    live.roll = roll(m ? clamp(m[1]*2.5,-1) : 0,dt)
+    live.left = left(clamp(((scores.eyeBlinkLeft || 0)-.07)*1.65),dt)
+    live.right = right(clamp(((scores.eyeBlinkRight || 0)-.07)*1.65),dt)
+    live.brow = brow(clamp((scores.browInnerUp||0)-.5*((scores.browDownLeft||0)+(scores.browDownRight||0)),-1),dt)
+    live.smile = smile(clamp(((scores.mouthSmileLeft||0)+(scores.mouthSmileRight||0))*.7),dt)
+    live.round = round(clamp((scores.mouthPucker||0)+(scores.mouthFunnel||0)),dt)
     jaw = mouth(clamp((scores.jawOpen || 0) * 2.2), dt)
     updateMouth()
   }

@@ -1,6 +1,6 @@
 # 面捕與嘴型技術來源
 
-本工作室參考 [LangCore Live2D Studio 的公開技術說明](https://github.com/Misakago/langcore-live2d-studio/blob/ed9bac7d9dfe6778d2f4704fc6e0cacab9eafb78/README.md)，獨立實作 MediaPipe 人臉追蹤、[One Euro Filter](https://gery.casiez.net/1euro/) 逐通道平滑與麥克風音量嘴型。LangCore 程式採 AGPL-3.0，本目錄未複製其程式或角色。這裡將姿態矩陣與表情分數轉成水平、垂直、眨眼及張嘴四個控制值，並取音量與張嘴訊號中較大的值。
+本工作室參考 [LangCore Live2D Studio 的公開技術說明](https://github.com/Misakago/langcore-live2d-studio/blob/ed9bac7d9dfe6778d2f4704fc6e0cacab9eafb78/README.md)，獨立實作 MediaPipe 人臉追蹤、[One Euro Filter](https://gery.casiez.net/1euro/) 逐通道平滑與麥克風音量嘴型。LangCore 程式採 AGPL-3.0，本目錄未複製其程式或角色。這裡將姿態矩陣與表情分數轉成水平、垂直、側傾、左右眼閉合、眉毛、張嘴、微笑及噘嘴控制值，並取音量與張嘴訊號中較大的值。
 
 本機隨附 Google / The MediaPipe Authors 的下列檔案，依 [Apache License 2.0](vendor/mediapipe/LICENSE.txt) 發布。
 
