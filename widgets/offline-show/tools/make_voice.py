@@ -22,7 +22,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
-VOICE_DIR = HERE / 'rehearsal-local' / 'voice'
+VOICE_DIR = HERE / 'rehearsal-local' / 'voice'          # 原檔（edge-tts 產出，不改）
+VOICE_READY_DIR = HERE / 'rehearsal-local' / 'voice-ready'   # 裁掉開頭靜音後的檔（播出與錄影只讀這裡）
 VOICE = 'zh-CN-XiaoyiNeural'
 PITCH = '+0Hz'                       # ai-host 的 calm
 RATES = ['+7%', '+20%', '+35%']      # 第一個是 ai-host 的 calm；放不下才依序加快
@@ -145,6 +146,8 @@ def main(paths):
         (VOICE_DIR / 'produce-log.json').write_text(json.dumps(stats, ensure_ascii=False, indent=1), encoding='utf-8')
     manifest = {t: {'file': v['file'], 'sec': v['sec']} for t, v in info.items()}
     (VOICE_DIR / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding='utf-8')
+    from voice_trim import trim_dir   # 同資料夾的工具；裁掉人聲前的靜音，秒數以裁切後為準
+    trim_dir(VOICE_DIR, VOICE_READY_DIR, manifest)
     report = [{'file': v['file'], 'text': t, 'slot': v['slot'], 'sec': v['sec'], 'rate': v['rate'],
                'sped_up': v['rate'] != RATES[0], 'overflow': v['overflow']} for t, v in info.items()]
     (VOICE_DIR / 'voice-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding='utf-8')
@@ -154,7 +157,7 @@ def main(paths):
     print(f'加快語速後放得下的 {len(sped)} 句；仍放不下的 {len(over)} 句（格子 slot 秒，語音秒）：')
     for r in over:
         print(f'  {r["file"]} slot={r["slot"]} sec={r["sec"]}')
-    return 0
+    return 1 if over else 0   # 仍放不下格子的句子 = 產出不合格，退出碼非 0
 
 
 if __name__ == '__main__':

@@ -68,7 +68,7 @@ def main(run_dir):
                               for r in rows[:8]]
     (run / 'audio-check.json').write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding='utf-8')
     print(json.dumps(res, ensure_ascii=False, indent=1))
-    return 0
+    return 1 if res.get('error') else 0   # 沒有音訊串流等錯誤 = 不合格，退出碼非 0
 
 
 if __name__ == '__main__':

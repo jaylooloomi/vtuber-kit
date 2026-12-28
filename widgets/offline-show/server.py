@@ -24,7 +24,8 @@ from show.engine import Show  # noqa: E402
 from show import model  # noqa: E402
 
 SHARED = (HERE.parent / 'ai-host' / 'web').resolve()   # 只讀引用，不複製、不修改
-VOICE_DIR = (HERE / 'rehearsal-local' / 'voice').resolve()   # 本機語音檔，不進版控
+# 本機語音檔，不進版控。預設是裁掉開頭靜音的 voice-ready/（tools/voice_trim.py）；原檔 voice/ 保留給舊影片量測
+VOICE_DIR = Path(os.environ.get('OFFLINE_SHOW_VOICE_DIR') or (HERE / 'rehearsal-local' / 'voice-ready')).resolve()
 STATIC = {'/': 'index.html', '/index.html': 'index.html', '/player.js': 'player.js', '/player.css': 'player.css',
           '/lead.js': 'lead.js', '/warmup.js': 'warmup.js'}
 SHARED_FILES = {'/shared/snake.html': 'snake.html'}

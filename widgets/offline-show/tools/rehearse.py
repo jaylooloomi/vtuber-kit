@@ -30,7 +30,7 @@ HERE = Path(__file__).resolve().parents[1]
 RUNS = HERE / 'rehearsal-local' / 'runs'
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
-VOICE_DIR = HERE / 'rehearsal-local' / 'voice'   # 開演前產好的語音（edge-tts 曉伊），演出中只讀本機檔
+VOICE_DIR = Path(os.environ.get('OFFLINE_SHOW_VOICE_DIR') or (HERE / 'rehearsal-local' / 'voice-ready'))   # 開演前產好並裁掉開頭靜音的語音，演出中只讀本機檔
 END_HOLD_S = 1.0                                  # 節目結束後再錄這麼久就停
 END_PHASES = ('end', 'cut', 'error', 'blocked')
 CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間照原樣補進這個格子，約 20 毫秒一格）
@@ -153,6 +153,22 @@ def webm_frame_times(webm):
     r = subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time',
                         '-of', 'csv=p=0', str(webm)], capture_output=True, text=True, timeout=300)
     return [float(x) for x in r.stdout.split() if x.strip() and x.strip() != 'N/A']
+
+
+def run_status(result, flow, no_capture):
+    """ok 只有在流程走完、沒有 run_error，且（錄影時）成品已產出；其餘一律 failed。"""
+    if flow or result.get('run_error'):
+        return 'failed'
+    if not no_capture and not result.get('mp4'):
+        return 'failed'
+    return 'ok'
+
+
+def exit_code(status, expect_failure=False):
+    """預設：ok → 0，failed → 1。刻意測失敗（expect_failure）：failed → 2（預期的失敗，已記錄），ok → 1。"""
+    if expect_failure:
+        return 2 if status == 'failed' else 1
+    return 0 if status == 'ok' else 1
 
 
 def flow_problems(plan, events):
@@ -411,6 +427,7 @@ def run(a):
             try:
                 if not a.no_capture:
                     stop_ms = page.evaluate(STOP_JS)
+                    result['wall_stop'] = time.time()
                 if prof_out:
                     prof_data = prof.send('Profiler.stop')['profile']
                     Path(prof_out).parent.mkdir(parents=True, exist_ok=True)
@@ -427,7 +444,6 @@ def run(a):
                     Path(trace_out).parent.mkdir(parents=True, exist_ok=True)
                     Path(trace_out).write_text(json.dumps({'traceEvents': trace_events}), encoding='utf-8')
                     result['trace'] = {'file': Path(trace_out).name, 'events': len(trace_events), 'perf_click_ms': perf_click}
-                    result['wall_stop'] = time.time()
                 raf_all = page.evaluate('window.__raf')
                 # 節目窗口（按開始 → 停止）的畫面更新間隔與長任務；兩種模式都量，才能對照
                 result['wall_show_end'] = time.time()
@@ -465,7 +481,6 @@ def run(a):
     logs = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines() if l.strip()]
     flow = flow_problems(a.plan, logs)
     result['flow_missing'] = flow
-    result['run_status'] = 'failed' if flow else 'ok'
     if flow:
         print('流程檢查未通過，缺：' + '、'.join(flow), file=sys.stderr)
     start = next((x for x in logs if x['kind'] == 'start'), None)
@@ -508,6 +523,7 @@ def run(a):
             result['mp4'] = None
     elif 'run_error' not in result and not a.no_capture:
         result['run_error'] = '錄影不完整：沒有開演時間或停止時間'
+    result['run_status'] = run_status(result, flow, a.no_capture)
     result['wall_result'] = time.time()
     (out / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({k: v for k, v in result.items() if k not in ('model_call_events',)}, ensure_ascii=False, indent=2))
@@ -531,4 +547,8 @@ if __name__ == '__main__':
     ns.add_argument('--fps', type=int, default=30, help='錄影的目標影格率（不低於 20）')
     ns.add_argument('--vbps', type=int, default=4000000, help='錄影的視訊位元率')
     ns.add_argument('--codec', choices=['vp8', 'h264'], default='vp8', help='錄影編碼（h264 需瀏覽器支援）')
-    run(ns.parse_args())
+    ns.add_argument('--expect-failure', action='store_true',
+                    help='刻意測失敗的情境（例如重開兩次都失敗的對照）：失敗時退出碼 2，通過時退出碼 1；預設不加，失敗一律退出碼 1')
+    ns_args = ns.parse_args()
+    res = run(ns_args)
+    sys.exit(exit_code(res['run_status'], ns_args.expect_failure))
