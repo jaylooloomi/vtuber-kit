@@ -10,6 +10,8 @@
 dialog{border:4px solid #2b2d4a;border-radius:16px;background:#fffdf7;color:#2b2d4a;width:min(460px,90vw);font-size:17px;font-weight:700}dialog input{display:block;width:100%;margin:10px 0;font:16px sans-serif;padding:10px;border:2px solid #2b2d4a;border-radius:10px}dialog button{min-width:90px;margin-right:8px}#bar button{white-space:nowrap;font-size:14px;padding:10px 2px}dialog::backdrop{background:#10131fb0}
 /* 清單裡 fit 是 wide 的角色（例如帽子比較寬）：縮到側欄放得下，身體下緣貼著留言列（OBS 貼著畫面底），字幕才不會蓋到嘴 */
 #host.wide{left:-14%;top:auto;bottom:106px;width:128%;height:34.56vw;transform:none}body.obs #host.wide{bottom:-.4vw}
+/* xwide：頭髮或耳機更寬，wide 還是會切到兩側的角色 */
+#host.xwide{left:-9%;top:auto;bottom:106px;width:118%;height:31.86vw;transform:none}body.obs #host.xwide{bottom:-.4vw}
 body.obs #bar,body.obs #talk{display:none}body.obs #cap{bottom:24px}
 #bar{position:absolute;left:14px;right:14px;bottom:16px;display:flex;gap:8px}
 button{font:700 15px "Microsoft JhengHei";border:2px solid #2b2d4a;border-radius:10px;background:#fffdf7;color:#2b2d4a;padding:10px 6px;cursor:pointer;flex:1}

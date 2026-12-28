@@ -1,5 +1,7 @@
 """把 PSD 每一層畫成一張總覽圖，檢查有沒有拆錯。用法：python sheet.py host.psd sheet.png"""
 import sys
+from need import need
+need("PIL", "psd_tools")
 from PIL import Image, ImageDraw
 from psd_tools import PSDImage
 

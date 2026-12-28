@@ -5,7 +5,7 @@
 ## 準備
 
 - 角色圖要是自己的，或確認可以公開使用，並記下來源。這個 repo 是公開的。
-- `pip install gradio_client pillow psd-tools numpy`（`pinkhood.py` 和畫閉眼線另外要 `opencv-python-headless`）、Node.js、`playwright-core` 和 Edge（檢查用）。
+- 在 repo 根目錄執行 `pip install -r tools/character/requirements.txt`。另外要 Node.js，檢查時還要 `playwright-core` 和 Edge。
 - 開一個工作資料夾（下面叫 `work/`），中間檔都放那裡，不要簽入。
 
 ## 步驟
@@ -144,16 +144,18 @@ node tools/character/check.cjs 10 work
 3. 在 `widgets/ai-host/web/characters/list.json` 加一行（前一行結尾記得補逗號）：
 
    ```json
-   {"id":"07","name":"名稱","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"}
+   {"id":"07","name":"名稱","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"}
    ```
 
-   頭飾比較寬、在側欄會被切掉時，加上 `"fit":"wide"`，會縮小並貼齊下緣。`alias` 是舊名稱，新角色不用寫。
+   `fit` 是在直播頁側欄的大小，一定要寫。新角色先用 `wide`；頭髮、耳機或翅膀在兩側被切掉，就改用再小一點的 `xwide`（10 夜喵用這個）。`alias` 是舊名稱，新角色不用寫。
 
 4. 跑 `python widgets/ai-host/tests/test_host.py`。編號寫錯、檔案漏放或多放都會失敗。
-5. 打開 `live.html?host=07`，一般和 `obs=1` 都看：頭頂和兩側有沒有被切掉、長字幕有沒有蓋到嘴。
+5. **放進專案前一定要看構圖**。打開 `live.html?host=07`，一般和 `obs=1`、1280×720 和 1920×1080 都看：
+   - 頭往兩邊轉和歪的時候，頭頂、頭髮、耳機有沒有被切掉。
+   - 三到四行的字幕有沒有蓋到嘴。台詞最長 70 字，在 1280×720 會排到五行。
 6. 在 [ai-host 的角色表](../../widgets/ai-host/README.md#角色)加一列，並在素材來源補上編號。
 
-`live.html` 不用改。改了這裡的工具，跑 `python tools/character/test_tools.py`。
+`live.html` 不用改。改了這裡的工具，先照[準備](#準備)裝好套件，再跑 `python tools/character/test_tools.py`。
 
 ## 還沒試過
 

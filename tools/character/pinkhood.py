@@ -4,6 +4,8 @@
 import json, sys
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from need import need
+need("numpy", "PIL", "psd_tools", "cv2")
 import cv2
 cv2.setNumThreads(2)
 import numpy as np

@@ -1,5 +1,7 @@
 """把角色圖送到 See-through 線上版拆圖層。用法：python split.py host.png host.psd（圖會上傳到 Hugging Face）"""
 import shutil, sys, time
+from need import need
+need("gradio_client")
 from gradio_client import Client, handle_file
 
 src, dst = sys.argv[1:3]

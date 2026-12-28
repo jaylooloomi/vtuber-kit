@@ -1,6 +1,8 @@
-"""角色製作工具的錯誤訊息和打包核對。用法：python tools/character/test_tools.py（需要 Node.js）"""
+"""角色製作工具的錯誤訊息和打包核對。要先有 Node.js，並裝好 tools/character/requirements.txt。
+用法：python tools/character/test_tools.py"""
 import json, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from need import need
 
 HERE = Path(__file__).parent
 PSD = HERE / "../../widgets/ai-host/web/characters/10/character.psd"
@@ -101,4 +103,5 @@ console.log('同一份',diff(a,b));const d=b.rig.layers[5].img.data;let i=0;whil
 
 
 if __name__ == "__main__":
+    need("numpy", "PIL", "psd_tools", "cv2")
     unittest.main()

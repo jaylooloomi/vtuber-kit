@@ -2,6 +2,8 @@
 工作資料夾要有 host.psd（拆好的圖層）和 open.png（張嘴版）。座標都是 1024x1024 畫布。"""
 import json, sys
 from pathlib import Path
+from need import need
+need("numpy", "PIL", "psd_tools", "cv2")
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from psd_tools import PSDImage

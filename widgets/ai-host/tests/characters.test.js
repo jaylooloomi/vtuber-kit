@@ -11,7 +11,7 @@ async function open(query,answer=async()=>({ok:true,json:async()=>JSON.parse(rea
  const u=new URL(e.src,'http://x/');assert.strictEqual(u.pathname,'/rig/index.html');assert.strictEqual(u.searchParams.get('obs'),'1');
  return {model:u.searchParams.get('model'),fit:e.className,asked}}
 const same=async(q,want,a)=>{const {model,fit}=await open(q,a);assert.deepStrictEqual({model,fit},want,q)};
-const C02={model:'../characters/02/character.psd',fit:'wide'},C10={model:'../characters/10/character.psd',fit:''};
+const C02={model:'../characters/02/character.psd',fit:'wide'},C10={model:'../characters/10/character.psd',fit:'xwide'};
 const T={
  async '編號：02、10'(){await same('?host=02',C02);await same('?host=10',C10);await same('?obs=1&host=02',C02)},
  async '舊名稱 pinkhood、neko 指到同一份檔案'(){await same('?host=pinkhood',C02);await same('?host=neko',C10)},
@@ -20,7 +20,7 @@ const T={
  async '清單讀不到或壞掉時用橘髮'(){await same('?host=02',HAIR,async()=>{throw Error('net')});await same('?host=02',HAIR,async()=>({ok:false,status:404}));await same('?host=02',HAIR,async()=>({ok:true,json:async()=>JSON.parse('[壞')}))},
  async '清單多一行就能用，不必改網頁'(){const more=[...list,{id:'77',name:'新角色',psd:'character.psd'}];await same('?host=77',{model:'../characters/77/character.psd',fit:''},async()=>({ok:true,json:async()=>more}))},
  async '清單每一行都寫對，檔案都在，沒有多的檔案'(){const names=[];
-  for(const c of list){assert(/^\d\d$/.test(c.id),'編號要兩位數：'+c.id);assert(c.name,c.id+' 沒有名稱');assert([undefined,'wide'].includes(c.fit),c.id+' 的 fit 只能是 wide 或不寫');names.push(c.id,...(c.alias||[]));
+  for(const c of list){assert(/^\d\d$/.test(c.id),'編號要兩位數：'+c.id);assert(c.name,c.id+' 沒有名稱');assert(['wide','xwide'].includes(c.fit),c.id+' 要寫 fit：wide（預設）或 xwide');assert(read('live.html').includes(`#host.${c.fit}{`),'live.html 沒有這種 fit 的樣式：'+c.fit);names.push(c.id,...(c.alias||[]));
    const want=['psd','art','idle','talk'].map(k=>{assert(/^[\w-]+\.\w+$/.test(c[k]||''),`${c.id} 的 ${k} 沒寫或檔名不對`);return c[k]});
    assert(c.psd.endsWith('.psd'));assert.deepStrictEqual(fs.readdirSync(path.join(DIR,c.id)).sort(),want.sort(),c.id+' 資料夾的檔案和清單不同')}
   assert.strictEqual(new Set(names).size,names.length,'編號或舊名稱重複');
