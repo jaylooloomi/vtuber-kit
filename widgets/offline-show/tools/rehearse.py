@@ -25,8 +25,6 @@ import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright  # noqa: E402
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import av_calib as AC  # noqa: E402  影音校正（閃光與短音）
 
 HERE = Path(__file__).resolve().parents[1]
 RUNS = HERE / 'rehearsal-local' / 'runs'
@@ -38,8 +36,6 @@ END_PHASES = ('end', 'cut', 'error', 'blocked')
 CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間照原樣補進這個格子，約 20 毫秒一格）
 CAPTURE_TOL_S = 1.0     # 成品長度與實際錄影時間相差超過這麼多，就不可信，不產出 mp4
 LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
-CALIB_N = 5             # 影音校正：開演前與結尾各放幾次閃光＋短音（只給彩排錄影）
-CALIB_GAP_MS = 1300     # 兩次標記之間的間隔（毫秒）；與 av_calib.MARKER_GAP_S 一致
 CODEC_MIME = {'vp8': 'video/webm;codecs=vp8,opus', 'h264': 'video/mp4;codecs=avc1.42E01E,mp4a.40.2'}
 
 # 只在彩排錄影時注入，不影響正式播出頁
@@ -78,35 +74,6 @@ CAPTURE_JS = """async (o) => {
   } catch (e) { return {error: e.name + ': ' + e.message}; }
 }"""
 
-# 影音校正標記（一次＝連續 n 組）：每組＝整個畫面閃白約 0.2 秒＋1 千赫短音（80 毫秒），組與組相隔 400 毫秒。
-# 短音用 AudioContext 依 currentTime 排程（不另加延遲，否則量到的偏差會多出那段延遲）；閃光用計時器，在同一瞬間排好。
-# 只由彩排工具注入，不在播出頁裡。回傳第一組的 Date.now()（毫秒）。
-MARK_JS = """(n) => {
-  const ac = window.__calibCtx || (window.__calibCtx = new (window.AudioContext || window.webkitAudioContext)());
-  if (ac.state !== 'running') ac.resume();
-  const base = ac.currentTime;
-  const ms = Date.now();
-  const d = document.createElement('div');
-  d.style.cssText = 'position:fixed;inset:0;background:#fff;z-index:2147483647;pointer-events:none;display:none';
-  document.body.appendChild(d);
-  for (let k = 0; k < n; k++) {
-    const o = ac.createOscillator(), g = ac.createGain();
-    g.gain.value = 0.8; o.frequency.value = 1000; o.connect(g); g.connect(ac.destination);
-    o.start(base + k * 0.4); o.stop(base + k * 0.4 + 0.08);
-  }
-  // 閃光跟著音訊時鐘走：每一格依 currentTime 決定亮或暗，所以不會因為計時器延遲而合併或漏掉
-  const endAt = base + (n - 1) * 0.4 + 0.2;
-  const tick = () => {
-    const t = ac.currentTime - base;
-    let on = false;
-    for (let k = 0; k < n; k++) { if (t >= k * 0.4 && t < k * 0.4 + 0.2) { on = true; break; } }
-    d.style.display = on ? 'block' : 'none';
-    if (ac.currentTime < endAt) requestAnimationFrame(tick); else d.remove();
-  };
-  requestAnimationFrame(tick);
-  return ms;
-}"""
-
 STOP_JS = """() => new Promise((r) => { window.__rec.onstop = r; window.__rec.stop(); })
   .then(() => window.__chain)
   .then(() => Date.now())"""
@@ -120,7 +87,17 @@ LONGTASK_JS = ("window.__lt=[];try{new PerformanceObserver(l=>{for(const e of l.
                "}).observe({entryTypes:['longtask']})}catch(e){}")
 
 
+ENV_CHECK_S = 10      # 開錄前：播出頁待機這麼久，量最近這段的每秒畫面更新次數
+ENV_MIN_HZ = 55       # 每秒畫面更新至少這麼多次才算環境合格（開錄前與節目中都用這個門檻）
+EXIT_ENV = 3          # 環境不合格（未錄影）或錄影中變差：不是節目失敗，也不是合格證據
+
+
 class CaptureError(RuntimeError):
+    pass
+
+
+class EnvError(CaptureError):
+    """開錄前環境不合格：未錄影，不產生影片。"""
     pass
 
 
@@ -189,17 +166,33 @@ def webm_frame_times(webm):
     return [float(x) for x in r.stdout.split() if x.strip() and x.strip() != 'N/A']
 
 
+def hz_last(ts, span_ms):
+    """ts：毫秒時間戳（rAF）；取最後 span_ms 毫秒內的次數，換算成每秒次數。"""
+    if not ts:
+        return None
+    last = ts[-1]
+    n = sum(1 for t in ts if t >= last - span_ms)
+    return round(n / (span_ms / 1000), 1)
+
+
 def run_status(result, flow, no_capture):
-    """ok 只有在流程走完、沒有 run_error，且（錄影時）成品已產出；其餘一律 failed。"""
+    """ok 只有在流程走完、沒有 run_error，且（錄影時）成品已產出、環境全程合格；其餘一律 failed。
+    環境：開錄前不合格 → env_failed（未錄影）；錄影中變差 → env_degraded（那場不能當合格證據）。"""
+    if not no_capture and result.get('env_precheck_ok') is False:
+        return 'env_failed'
     if flow or result.get('run_error'):
         return 'failed'
     if not no_capture and not result.get('mp4'):
         return 'failed'
+    if not no_capture and result.get('env_in_run_ok') is False:
+        return 'env_degraded'
     return 'ok'
 
 
 def exit_code(status, expect_failure=False):
-    """預設：ok → 0，failed → 1。刻意測失敗（expect_failure）：failed → 2（預期的失敗，已記錄），ok → 1。"""
+    """預設：ok → 0，failed → 1，環境不合格或變差 → EXIT_ENV(3)。刻意測失敗（expect_failure）：failed → 2（預期的失敗，已記錄），ok → 1。"""
+    if status in ('env_failed', 'env_degraded'):
+        return EXIT_ENV
     if expect_failure:
         return 2 if status == 'failed' else 1
     return 0 if status == 'ok' else 1
@@ -244,16 +237,10 @@ def flow_problems(plan, events):
     return missing
 
 
-def make_mp4(webm, mp4, trim_s, length_s, video_shift_s=0.0):
-    """video_shift_s：畫面相對聲音的校正（秒）。負值＝畫面提早。只平移畫面，聲音的時間不動。"""
-    enc = ['-vf', 'scale=1280:720', '-r', str(CAPTURE_FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
-           '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart']
-    if abs(video_shift_s) < 1e-9:
-        cmd = [FFMPEG, '-v', 'error', '-y', '-ss', f'{trim_s:.3f}', '-i', str(webm), '-t', f'{length_s:.3f}']
-    else:
-        cmd = [FFMPEG, '-v', 'error', '-y', '-i', str(webm), '-itsoffset', f'{video_shift_s:.4f}', '-i', str(webm),
-               '-map', '0:a', '-map', '1:v', '-ss', f'{trim_s:.3f}', '-t', f'{length_s:.3f}']
-    subprocess.run(cmd + enc + [str(mp4)], check=True, timeout=1800)
+def make_mp4(webm, mp4, trim_s, length_s):
+    subprocess.run([FFMPEG, '-v', 'error', '-y', '-ss', f'{trim_s:.3f}', '-i', str(webm), '-t', f'{length_s:.3f}',
+                    '-vf', 'scale=1280:720', '-r', str(CAPTURE_FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(mp4)], check=True, timeout=1800)
 
 
 def check_mp4(mp4, length_s):
@@ -354,6 +341,13 @@ def run(a):
                 page.wait_for_timeout(200)
             result['ready'] = ready
             page.wait_for_timeout(2000)
+            # 開錄前環境檢查：播出頁待機 ENV_CHECK_S 秒，最近這段的每秒畫面更新次數要 ≥ ENV_MIN_HZ，否則不錄影
+            page.wait_for_timeout(ENV_CHECK_S * 1000)
+            hz_pre = hz_last(page.evaluate('window.__raf'), ENV_CHECK_S * 1000)
+            result['env_precheck_hz'] = hz_pre
+            result['env_precheck_ok'] = hz_pre is not None and hz_pre >= ENV_MIN_HZ
+            if not result['env_precheck_ok'] and not a.no_capture:
+                raise EnvError(f'開錄前每秒畫面更新 {hz_pre} 次，低於 {ENV_MIN_HZ} 次，未錄影')
             raf_before = page.evaluate('window.__raf')
             result['codec_support'] = page.evaluate("() => ({vp8_webm: MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus'), "
                                                     "h264_mp4: MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,mp4a.40.2')})")
@@ -374,13 +368,6 @@ def run(a):
                 page.wait_for_timeout(1000)
                 result['wall_capture_start'] = wall_capture_start
             page.wait_for_timeout(1000)
-            calib_pre_ms, calib_end_ms = [], []
-            if not a.no_capture:
-                # 影音校正（開演前）：這段在成品裡會被剪掉（裁到開演前 LEAD_S 秒），標記之後留一段空白才點開始
-                for _ in range(CALIB_N):
-                    calib_pre_ms.append(page.evaluate(MARK_JS, AC.PAIRS_PER_MARKER))
-                    page.wait_for_timeout(CALIB_GAP_MS)
-                page.wait_for_timeout(1200)
             # 節目窗口的量測起點：按下開始前的 rAF 與長任務位置
             raf_click_idx = len(page.evaluate('window.__raf'))
             perf_click = page.evaluate('performance.now()')
@@ -473,12 +460,6 @@ def run(a):
             result['ended'] = end_seen is not None
             try:
                 if not a.no_capture:
-                    # 影音校正（結尾）：用來確認整場沒有漂移；成品在第一次結尾標記之前就結束
-                    page.wait_for_timeout(800)
-                    for _ in range(CALIB_N):
-                        calib_end_ms.append(page.evaluate(MARK_JS, AC.PAIRS_PER_MARKER))
-                        page.wait_for_timeout(CALIB_GAP_MS)
-                    page.wait_for_timeout(800)
                     stop_ms = page.evaluate(STOP_JS)
                     result['wall_stop'] = time.time()
                 if prof_out:
@@ -501,6 +482,9 @@ def run(a):
                 # 節目窗口（按開始 → 停止）的畫面更新間隔與長任務；兩種模式都量，才能對照
                 result['wall_show_end'] = time.time()
                 result['raf_show'] = gaps_summary(raf_all[raf_click_idx:])
+                hz_run = (result['raf_show'] or {}).get('mean_hz')
+                result['env_in_run_hz'] = hz_run
+                result['env_in_run_ok'] = hz_run is not None and hz_run >= ENV_MIN_HZ
                 lts = [x for x in page.evaluate('window.__lt') if x[0] >= perf_click]
                 result['longtasks_show'] = {'n': len(lts), 'total_ms': sum(x[1] for x in lts),
                                             'max_ms': max((x[1] for x in lts), default=0)}
@@ -523,6 +507,8 @@ def run(a):
         result['run_error'] = str(e)
     finally:
         rec_file.close()
+        if result.get('env_precheck_ok') is False and webm.exists() and webm.stat().st_size == 0:
+            webm.unlink()   # 環境不合格：未錄影，不留空的錄影檔
         if standby_proc is not None and standby_proc.poll() is None:
             standby_proc.terminate()
         srv.terminate()
@@ -558,21 +544,7 @@ def run(a):
             result['frames_captured'] = len(times)
             result['frame_gap_max_s'] = round(max(gaps), 3) if gaps else None
             result['frame_gap_over_0_12_s'] = sum(1 for g in gaps if g > 0.12)
-            shift = 0.0
-            if calib_pre_ms and calib_end_ms:
-                # 影音校正：從錄影檔量閃光與短音；不合格就不產出校正後的 mp4，不套用預設值
-                cal = AC.measure_webm(webm, [(m - rec_start_ms) / 1000 for m in calib_pre_ms],
-                                      [(m - rec_start_ms) / 1000 for m in calib_end_ms], times)
-                # 成品在第一次結尾標記之前結束（標記不進成品）
-                length = min(length, (min(calib_end_ms) - rec_start_ms) / 1000 - 0.3 - trim)
-                result['calib'] = cal
-                # 校正前的成品（同一段，不平移）：留給 QA 對照用
-                make_mp4(webm, out / f'{a.run}-uncal.mp4', trim, length)
-                if not cal['ok']:
-                    raise CaptureError('影音校正不合格：' + '、'.join(cal['reasons']))
-                shift = -cal['applied_shift_s']
-                result['calib']['applied_video_shift_s'] = round(shift, 4)
-            make_mp4(webm, mp4, trim, length, video_shift_s=shift)
+            make_mp4(webm, mp4, trim, length)
             dur = check_mp4(mp4, length)
             result['mp4'] = str(mp4)
             result['mp4_s'] = round(dur, 2)
@@ -584,7 +556,7 @@ def run(a):
             result['voice_lines_played'] = len(rows)
             result['voice_lines_failed'] = failed
         except (CaptureError, subprocess.CalledProcessError) as e:
-            result['run_error'] = f'錄影不可信：{e}'
+            result['run_error'] = (f'環境不合格：{e}' if isinstance(e, EnvError) else f'錄影不可信：{e}')
             if mp4.exists():
                 mp4.unlink()
             result['mp4'] = None
