@@ -1,9 +1,11 @@
 """行程與連線監看（tools/tree_monitor.py）的累積記錄：伺服器早退後仍保留紀錄、UDP 的偵測限制寫明。
 不啟動任何行程，只用合成的行程表與連線快照。"""
 import socket
+import subprocess
 import sys
 import unittest
 from collections import namedtuple
+from unittest import mock
 from pathlib import Path
 
 import psutil
@@ -94,6 +96,38 @@ class TrackerTests(unittest.TestCase):
     def test_root_gone_is_reported(self):
         t = TM.Tracker(ROOT)
         self.assertFalse(t.update_table(table((11, 1, 'other.exe', 'x')), 0.0))
+
+
+class CimQueryTests(unittest.TestCase):
+    """行程表查詢失敗不能被當成「根行程已結束」（QA 第 2 項）。"""
+
+    def _run_returning(self, rc, stdout=''):
+        return mock.patch.object(TM.subprocess, 'run',
+                                 return_value=subprocess.CompletedProcess(['powershell'], rc, stdout, 'boom'))
+
+    def test_nonzero_return_code_raises_instead_of_empty_table(self):
+        with self._run_returning(1):
+            with self.assertRaises(RuntimeError):
+                TM.cim_snapshot()
+
+    def test_empty_output_with_zero_return_code_raises(self):
+        with self._run_returning(0, '   \n'):
+            with self.assertRaises(RuntimeError):
+                TM.cim_snapshot()
+
+    def test_safe_snapshot_returns_none_on_failure_so_tracker_is_not_updated(self):
+        t = TM.Tracker(ROOT)
+        self.assertTrue(t.update_table(table((ROOT, 1, 'python.exe', 'rehearse.py --run a3')), 0.0))
+        with self._run_returning(1):
+            snap = TM.safe_snapshot()
+        self.assertIsNone(snap)
+        self.assertIn(ROOT, t.desc_seen)   # 查詢失敗不會把根行程當成已結束
+
+    def test_successful_query_is_parsed(self):
+        with self._run_returning(0, '10|1|python.exe|rehearse.py --run a3\n11|10|node.exe|x\n'):
+            snap = TM.cim_snapshot()
+        self.assertEqual(snap[10][1], 'python.exe')
+        self.assertEqual(snap[11][0], 10)
 
 
 if __name__ == '__main__':

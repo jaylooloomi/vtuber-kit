@@ -65,6 +65,35 @@ class LocateTests(unittest.TestCase):
         self.assertEqual(ncc, 0.0)
         self.assertFalse(np.isnan(ncc))
 
+    def test_empty_segment_is_not_located_and_gives_no_nan(self):
+        audio = np.random.default_rng(2).normal(0, 0.1, 16000 * 5).astype(np.float32)
+        idx, ncc = AS.locate_audio(audio, np.zeros(0, np.float32), 16000)
+        self.assertIsNone(idx)
+        self.assertEqual(ncc, 0.0)
+
+    def test_ffmpeg_wait_timeout_is_reported_not_hung(self):
+        import io
+        from unittest import mock
+
+        class FakeProc:
+            stdout = io.BytesIO(b'')
+            killed = False
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise AS.subprocess.TimeoutExpired('ffmpeg', timeout)
+                return -9
+
+            def kill(self):
+                self.killed = True
+
+        fake = FakeProc()
+        with mock.patch.object(AS.subprocess, 'Popen', return_value=fake):
+            with self.assertRaises(RuntimeError) as cm:
+                AS.box_frames(Path('x.mp4'))
+        self.assertIn('逾時', str(cm.exception))
+        self.assertTrue(fake.killed)
+
     def test_planted_segment_is_found_with_high_ncc(self):
         rng = np.random.default_rng(1)
         audio = rng.normal(0, 0.05, 16000 * 5).astype(np.float32)

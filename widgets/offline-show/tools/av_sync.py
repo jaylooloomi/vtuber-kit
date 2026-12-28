@@ -38,6 +38,8 @@ PASS_S = 0.12
 NCC_MIN = 0.9
 # 能量下限：低於這個均方根的片段視為靜音，不做定位（避免正規化除以接近 0）
 ENERGY_MIN = 1e-4
+# ffmpeg 讀完字幕框後等待結束的上限（秒）；超過就視為卡住，報錯而不是無限等待
+WAIT_S = 120
 
 
 def decode_audio(path):
@@ -72,7 +74,12 @@ def box_frames(video):
             frames.append(np.frombuffer(buf, np.uint8).reshape(b['h'], b['w'])[::2, ::2].astype(np.float32))
     finally:
         p.stdout.close()
-        rc = p.wait()
+        try:
+            rc = p.wait(timeout=WAIT_S)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise RuntimeError(f'ffmpeg 擷取字幕框逾時（超過 {WAIT_S} 秒）：{Path(video).name}')
     if rc != 0:
         raise RuntimeError(f'ffmpeg 擷取字幕框失敗（返回碼 {rc}）：{Path(video).name}')
     return np.stack(frames) if frames else np.zeros((0, 1, 1), np.float32)
@@ -117,6 +124,8 @@ def onset_index(x):
 
 def locate_audio(audio, seg, guess_idx):
     """在 audio 的 guess_idx ± SEARCH_S 範圍內，找 seg 的正規化互相關最大位置（取樣索引）。"""
+    if seg.size == 0:
+        return None, 0.0                       # 空的語音片段無從定位（避免 0/0 得到 NaN）
     lo = max(0, guess_idx - int(SEARCH_S * SR))
     hi = min(audio.size, guess_idx + int(SEARCH_S * SR) + seg.size)
     win = audio[lo:hi]

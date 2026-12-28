@@ -122,7 +122,6 @@ class IdleRotationTests(unittest.TestCase):
         took = r.h.show.command(cmd('take', by='director', ttl=60))
         self.assertEqual(took['status'], 'done')
         self.assertFalse(r.h.show.idle_on)
-        seq_before = r.after
         n_before = idle_count(r)
         res = r.h.show.command(cmd('release', lease=took['lease']))
         self.assertEqual(res['status'], 'done', f'release 回傳：{res}')

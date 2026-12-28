@@ -38,12 +38,23 @@ def cim_snapshot():
     ps = ("Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.ProcessId, "
           "$_.ParentProcessId, $_.Name, ($_.CommandLine -replace '[\\r\\n|]', ' ') }")
     out = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True, timeout=60)
+    # 查詢失敗（返回碼非 0 或沒有輸出）不能當成「行程表是空的」：空表會讓追蹤器以為根行程已結束
+    if out.returncode != 0 or not out.stdout.strip():
+        raise RuntimeError(f'CIM 行程表查詢失敗（返回碼 {out.returncode}）')
     table = {}
     for line in out.stdout.splitlines():
         parts = line.split('|', 3)
         if len(parts) == 4 and parts[0].isdigit():
             table[int(parts[0])] = (int(parts[1]) if parts[1].isdigit() else 0, parts[2], parts[3])
     return table
+
+
+def safe_snapshot():
+    """cim_snapshot，但查詢失敗回傳 None（呼叫端跳過這一次，不更新追蹤器）。"""
+    try:
+        return cim_snapshot()
+    except (subprocess.SubprocessError, OSError, RuntimeError):
+        return None
 
 
 def descendants(table, root):
@@ -158,7 +169,13 @@ def main(argv):
     t_wait = time.time()
     root = None
     while root is None:
-        table = cim_snapshot()
+        table = safe_snapshot()
+        if table is None:                    # 查詢失敗：等下一輪再找，不當成找不到根行程
+            if time.time() - t_wait > a.wait_s:
+                print('找不到根行程（行程表查詢持續失敗）', file=sys.stderr)
+                return 2
+            time.sleep(0.5)
+            continue
         cands = [pid for pid, (_pp, name, cl) in table.items()
                  if pid != me and name.lower().startswith('python') and match_ok(a.match, cl)]
         if cands:
@@ -176,10 +193,7 @@ def main(argv):
 
     def refresh():
         while not stop.is_set():
-            try:
-                t = cim_snapshot()
-            except (subprocess.SubprocessError, OSError):
-                t = None
+            t = safe_snapshot()
             if t is not None:
                 with lock:
                     if not tracker.update_table(t, round(time.time() - t_start, 2)):

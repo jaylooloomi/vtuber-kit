@@ -21,7 +21,7 @@
 | `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁，由瀏覽器錄下本分頁的畫面與聲音（getDisplayMedia＋MediaRecorder），轉成 1280×720 mp4 |
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：字幕第一次出現的格，對上該句語音的聲音起點（不用播放紀錄量結果）。通過條件：應量的句子全部可信配對（聲音定位 NCC ≥ 0.9）、全部在 0.12 秒內、至少 8 句；任何未配對都列出原因並判未過 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄（十一個檔，共 131 項） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄（十一個檔，共 137 項） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 開始
@@ -118,7 +118,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 
 授權：edge-tts 是非官方介面，曉伊能否用於公開或營利直播尚未確認。這次只用於本機彩排；開播前要由主人決定。
 
-彩排影片的聲音是依播放紀錄後製混入（`tools/rehearse.py` 用 `adelay` 把每句放在實際開始的時間），不是現場側錄。`tools/check_audio.py` 產生驗證數字（音訊串流、volumedetect、silencedetect、音字同步）。
+彩排影片的聲音與畫面由瀏覽器擷取本分頁得到（見下段），不再用 `adelay` 依播放紀錄後製混入。`tools/check_audio.py` 產生驗證數字（音訊串流、volumedetect、silencedetect、音字同步）。
 錄影改用瀏覽器內建擷取（見下段）：畫面與聲音在同一個檔、同一個時鐘，時間軸不再需要同步標記或兩點線性對應。先前的 CDP 逐格錄影與洋紅色同步標記已移除（播出頁的 `window.__mark()` 仍在，但錄影不再呼叫，不會進影片）。
 
 ## 音效與特效
@@ -167,7 +167,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 ## 測試
 
 ```bash
-python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start），55 項
+python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start），56 項
 python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400，17 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤，3 項
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）
@@ -175,9 +175,9 @@ python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
 python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease，8 項
 python tests/test_take.py            # take 的 ttl：無效請求不改任何狀態（不清 held、不讓舊 lease 過期）
-python tests/test_av_sync.py         # 音字量測：未配對、超出 0.12 秒、句數不足都判未過；零能量與低 NCC 不採用
-python tests/test_tree_monitor.py    # 連線監看：伺服器早退後仍保留外部端點與行程名稱；UDP 沒有遠端位址時寫明限制
-python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，11 項
+python tests/test_av_sync.py         # 音字量測：未配對、超出 0.12 秒、句數不足都判未過；零能量與低 NCC 不採用；空片段與 ffmpeg 逾時也有測試，11 項
+python tests/test_tree_monitor.py    # 連線監看：伺服器早退後仍保留外部端點與行程名稱；UDP 沒有遠端位址時寫明限制；查詢失敗不當成根行程結束，11 項
+python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，12 項
 ```
 
 前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。十一個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
@@ -215,7 +215,7 @@ python tools/check_audio.py rehearsal-local/runs/a                              
     - b3（劇本 b，單一標記）：49 句中 47 句在 0.12 秒內，最大 0.14 秒（85.9 秒 −0.137、98.6 秒 −0.140）。**未通過**，當時未記錄 CPU。
     - b4（劇本 b，單一標記，有 CPU 與 paint 紀錄）：49 句中 48 句在 0.12 秒內，最大 0.135 秒（240.0 秒，結尾）。**未通過**。CPU 平均 80.9%、最高 100%。同一段的線性擬合殘差最大只有 0.042 秒，表示主要是時鐘漂移。
     - b5（劇本 b，**開頭與結尾兩個標記、線性對應**）：48 句全部在 0.12 秒內，平均 +0.045 秒，最大 0.092 秒。**通過**。CPU 平均 82.3%、最高 96.9%。
-- **連線監看（修正後的 tree_monitor，conn-check-1，一場完整節目、--no-capture）**：伺服器行程（server.py）的外部 TCP 端點 0 個（伺服器行程有出現過，取樣 385 次、198 秒）；整棵樹的外部 TCP 端點 4 個，全部是 chrome.exe（瀏覽器自己的服務連線，IP：108.177.x、Google 網域的 2404:/2001: 位址與 5228 埠），頁面本身沒有外部請求（browser_requests_nonlocal = 0）。UDP：有遠端位址的 0 個；另有 1017 次看到沒有遠端位址的 UDP 套接字，無法判斷對象，所以不能說沒有 UDP 外連。node.exe 是 Playwright 的驅動程式。限制：TCP 每 0.5 秒取樣一次。舊的「伺服器外部連線 0」證據來自修正前的監看（早退後清空紀錄），不採用。
+    - **連線監看（修正後的 tree_monitor，conn-check-1，一場完整節目、--no-capture）**：伺服器行程（server.py）的外部 TCP 端點 0 個（伺服器行程有出現過，取樣 385 次、198 秒）；整棵樹的外部 TCP 端點 4 個，全部是 chrome.exe（瀏覽器自己的服務連線，IP：108.177.x、Google 網域的 2404:/2001: 位址與 5228 埠），頁面本身沒有外部請求（browser_requests_nonlocal = 0）。UDP：有遠端位址的 0 個；另有 1017 次看到沒有遠端位址的 UDP 套接字，無法判斷對象，所以不能說沒有 UDP 外連。node.exe 是 Playwright 的驅動程式。限制：TCP 每 0.5 秒取樣一次。舊的「伺服器外部連線 0」證據來自修正前的監看（早退後清空紀錄），不採用。
     - **重新量（v2，修正後的 av_sync；舊 sync.json 保留）**：a3 36/36 通過，最大 0.093 秒；b5 48/48 通過，最大 0.092 秒；c-dry3 48 句中 7 句超出 0.12 秒（最大 0.321 秒），未通過，另 1 句被切掉不在應量之列；c2-synced 38 句配對、1 句片頭字幕未配對（clipped_at_video_start），依規則未通過。
     - c-dry3（假導播，備援畫面停 65 秒才接手，單一標記）：48 句中 41 句在 0.12 秒內，最大 0.321 秒。**未通過**。超出的都是字幕比聲音晚（+0.16 到 +0.32 秒），字幕送出到畫出只差約 0.01–0.03 秒，線性殘差也偏大，原因未查明。
     - c2-synced（c2 畫面不動，聲音依量到的偏移 −0.435 秒重混）：38 句量到，平均 0.0 秒，最大絕對誤差 0.095 秒，全部在 0.12 秒內。1 句在片頭就已顯示字幕，無法量到。**此為事後重混（依量到的偏移改聲音，畫面不動），不是現場錄影，不作為驗收依據；產生它的 `tools/remix_synced.py` 已移除（它呼叫的 `mix_voice` 已不存在）。**
