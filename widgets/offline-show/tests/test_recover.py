@@ -42,6 +42,8 @@ class Fake:
         return {'status': 'accepted'}
 
     def wait_cmd(self, cid, timeout=30.0):
+        if isinstance(self.wait_status, list):      # 每次 reload_game 依序給不同結果
+            return {'status': self.wait_status.pop(0)}
         return {'status': self.wait_status}
 
 
@@ -127,6 +129,33 @@ class RecoverTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn('"failed_at": "connect"', out)
         self.assertEqual(f.sent, [])
+
+
+class ReloadRetryTests(unittest.TestCase):
+    """reload_game 失敗時仍持有 lease：最多自動再試一次；仍失敗就停下，lease 保留。"""
+
+    def test_failed_reload_retried_once_while_lease_held(self):
+        f = Fake({**FALLBACK, 'controller': 'director'}, wait_status=['failed', 'done'])
+        rc, out, saved = run_recover(f)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(f.sent.count('reload_game'), 2)
+        self.assertIn('release', f.sent)
+        self.assertEqual(saved[-1], None)
+
+    def test_second_reload_failure_stops_and_keeps_lease(self):
+        f = Fake({**FALLBACK, 'controller': 'director'}, wait_status=['failed', 'failed'])
+        rc, out, saved = run_recover(f)
+        self.assertNotEqual(rc, 0)
+        self.assertIn('"failed_at": "reload_game"', out)
+        self.assertEqual(f.sent.count('reload_game'), 2)
+        self.assertNotIn('release', f.sent)
+        self.assertNotIn(None, saved)
+
+    def test_no_retry_when_director_no_longer_holds_control(self):
+        f = Fake(dict(FALLBACK), wait_status=['failed', 'done'])     # controller 仍是 program
+        rc, out, saved = run_recover(f)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(f.sent.count('reload_game'), 1)
 
 
 if __name__ == '__main__':

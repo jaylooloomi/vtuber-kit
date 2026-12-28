@@ -492,7 +492,8 @@ class Show:
             if self.held is h: h['reload'] = 'done'
         def fail(reason, h=h):
             if self.held is h: h['reload'] = 'failed'
-        self._send('reload_game', now, timeout=timeout, on_done=done, on_fail=fail)
+        flag = bool(self.fault.get('reload_fail'))
+        self._send('reload_game', now, timeout=timeout, on_done=None if flag else done, on_fail=fail, fail=flag)
 
     def _await_director(self, now, h):
         """程式處理不了：喚醒導播一次，安全畫面撐著，等 take。"""
@@ -631,6 +632,7 @@ class Show:
             self.held = None
             self._scene('safe', now)
             self.phase = 'waiting_director'
+            self._idle_start(now)          # 等導播期間輪播已核准的待機台詞（安全畫面會蓋住字幕，台詞目前只聽得到）；接手、交還、stop 會立刻切掉
             self._wake_deadline = now + self.wake_timeout
             if wake:   # 接手的指令會自己處理，這時不必再外部喚醒
                 self._wake(f'lease-{old["id"][:6]}', now)
@@ -772,10 +774,10 @@ class Show:
             def fail(reason, r=rec):
                 r.update(status='failed', reason=f'重開失敗：{reason}')
                 self._log('cmd', cmd_id=r['cmd_id'], cmd='reload_game', status='failed', reason=reason)
-            if self.fault.get('reload_fail'):
-                self._send('reload_game', now, timeout=self.cmd_timeout, on_done=None, on_fail=fail)
-            else:
-                self._send('reload_game', now, timeout=self.cmd_timeout, on_done=done, on_fail=fail)
+            # 成功或失敗在這裡決定，並隨指令送給播出頁（fail）；頁面不再用輪詢到的舊故障狀態判斷
+            flag = bool(self.fault.get('reload_fail'))
+            self._send('reload_game', now, timeout=self.cmd_timeout, on_done=None if flag else done,
+                       on_fail=fail, fail=flag)
             rec['status'] = 'accepted'
             rec['reason'] = '等待播出頁回執'
         elif cmd == 'restart_show':

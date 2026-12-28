@@ -154,6 +154,45 @@ def webm_frame_times(webm):
     return [float(x) for x in r.stdout.split() if x.strip() and x.strip() != 'N/A']
 
 
+def flow_problems(plan, events):
+    """每場都先確認流程走對（再看音字差）。回傳缺少的項目，空表示通過。
+    共同：比賽開始、遊戲開始、比賽結束、節目收尾都要有。
+    b：卡住事件、卡住後重開成功、道具無回執、觀眾提問有回答或備援。
+    c：導播 take 成功 → 重開成功 → release → 從 B4 接回（之後又有比賽開始）→ 比賽結束 → 收尾，依序出現。"""
+    missing = []
+
+    def find(start, pred):
+        for i in range(start, len(events)):
+            if pred(events[i]):
+                return i
+        return None
+
+    def need(label, pred, start=0):
+        i = find(start, pred)
+        if i is None:
+            missing.append(label)
+            return len(events)
+        return i + 1
+
+    need('比賽開始（match_start）', lambda e: e.get('kind') == 'match_start')
+    need('遊戲開始（game_start）', lambda e: e.get('kind') == 'game_start')
+    need('比賽結束（match_end）', lambda e: e.get('kind') == 'match_end')
+    need('節目收尾（ending）', lambda e: e.get('kind') == 'ending')
+    if plan == 'b':
+        need('卡住事件（game_stall）', lambda e: e.get('kind') == 'game_stall')
+        need('卡住後重開成功（reload done）', lambda e: e.get('kind') == 'reload' and e.get('result') == 'done')
+        need('道具無回執（receipt failed）', lambda e: e.get('kind') == 'receipt' and e.get('status') == 'failed')
+        need('觀眾提問有回答或備援（question）', lambda e: e.get('kind') == 'question' and e.get('status') in ('answered', 'fallback'))
+    if plan == 'c':
+        p = need('導播 take 成功', lambda e: e.get('kind') == 'cmd' and e.get('cmd') == 'take' and e.get('status') == 'done')
+        p = need('接手後重開成功（reload_game done）', lambda e: e.get('kind') == 'cmd' and e.get('cmd') == 'reload_game' and e.get('status') == 'done', p)
+        p = need('release 交還', lambda e: e.get('kind') == 'cmd' and e.get('cmd') == 'release' and e.get('status') == 'done', p)
+        p = need('從 B4 接回（交還後比賽再開始）', lambda e: e.get('kind') == 'match_start', p)
+        p = need('接回後比賽結束', lambda e: e.get('kind') == 'match_end', p)
+        need('接回後節目收尾', lambda e: e.get('kind') == 'ending', p)
+    return missing
+
+
 def make_mp4(webm, mp4, trim_s, length_s):
     subprocess.run([FFMPEG, '-v', 'error', '-y', '-ss', f'{trim_s:.3f}', '-i', str(webm), '-t', f'{length_s:.3f}',
                     '-vf', 'scale=1280:720', '-r', str(CAPTURE_FPS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
@@ -379,6 +418,11 @@ def run(a):
             srv.kill()
         time.sleep(0.2)
     logs = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines() if l.strip()]
+    flow = flow_problems(a.plan, logs)
+    result['flow_missing'] = flow
+    result['run_status'] = 'failed' if flow else 'ok'
+    if flow:
+        print('流程檢查未通過，缺：' + '、'.join(flow), file=sys.stderr)
     start = next((x for x in logs if x['kind'] == 'start'), None)
     ending = next((x for x in logs if x['kind'] == 'ending'), None)
     if start and ending:

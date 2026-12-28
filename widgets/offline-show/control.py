@@ -192,18 +192,25 @@ def cmd_recover(by, to, step_timeout=30.0):
             return finish(False, 'take')
         save_lease(out['lease'])
         record('take', 'done', t0)
-    # 2) reload_game：等播出頁回執
-    t0 = time.time()
-    cid = uuid.uuid4().hex
-    out = send('reload_game', cmd_id=cid)
-    if out.get('error'):
-        record('reload_game', 'failed', t0, reason=str(out.get('body', ''))[:120])
-        return finish(False, 'reload_game')
-    res = wait_cmd(cid, step_timeout)
-    if res.get('status') != 'done':
-        record('reload_game', res.get('status', 'failed'), t0, reason=res.get('reason', ''))
-        return finish(False, 'reload_game')
-    record('reload_game', 'done', t0)
+    # 2) reload_game：等播出頁回執。失敗時仍持有 lease，最多自動再試一次；再失敗就停下，lease 保留
+    for attempt in (1, 2):
+        t0 = time.time()
+        cid = uuid.uuid4().hex
+        out = send('reload_game', cmd_id=cid)
+        if out.get('error'):
+            status, reason = 'failed', str(out.get('body', ''))[:120]
+        else:
+            res = wait_cmd(cid, step_timeout)
+            status, reason = res.get('status', 'failed'), res.get('reason', '')
+        if status == 'done':
+            record('reload_game', 'done', t0, attempt=attempt)
+            break
+        record('reload_game', status, t0, reason=reason, attempt=attempt)
+        if attempt == 2:
+            return finish(False, 'reload_game')
+        cur = try_req('GET', '/api/state') or {}
+        if cur.get('controller') != 'director':   # 已不持有控制權就不再試，讓人處理
+            return finish(False, 'reload_game')
     # 3) goto_cue：沒給 --to 就用比賽開始的 cue
     t0 = time.time()
     cue = to or (try_req('GET', '/api/state') or {}).get('start_cue')

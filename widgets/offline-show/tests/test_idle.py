@@ -164,5 +164,42 @@ class IdleValidationTests(unittest.TestCase):
         self.assertTrue(any('idle' in e for e in errs), errs)
 
 
+
+class LeaseExpiryIdleTests(unittest.TestCase):
+    """lease 過期後等導播的那段時間，要和備援畫面一樣輪播已核准的待機台詞；接手或 stop 要立刻切掉。"""
+
+    def _pool_texts(self, h, after_seq):
+        pool = {p['line'] for p in POOL}
+        return [d['text'] for d in h.show.next_directives(after_seq) if d['kind'] == 'subtitle' and d['text'] in pool]
+
+    def test_expiry_wait_plays_idle_on_fallback_and_take_stops_it(self):
+        h = Harness(script=with_idle(), lease_ttl=3.0, wake_timeout=50)
+        h.show.start()
+        self.assertEqual(h.show.command(cmd('take', by='director'))['status'], 'done')
+        h.step(3.5)
+        st = h.show.state()
+        self.assertEqual((st['controller'], st['scene'], st['phase']), ('program', 'safe', 'waiting_director'))
+        self.assertTrue(h.show.idle_on)
+        seq = max([d['seq'] for d in h.directives()] or [0])
+        h.step(20)
+        self.assertGreaterEqual(len(self._pool_texts(h, seq)), 2)
+        self.assertEqual(h.show.command(cmd('take', by='director', ttl=60, cmd_id='tk2'))['status'], 'done')
+        self.assertFalse(h.show.idle_on)
+        seq2 = max(d['seq'] for d in h.directives())
+        h.step(15)
+        self.assertEqual(self._pool_texts(h, seq2), [])
+
+    def test_expiry_wait_then_stop_clears_idle_immediately(self):
+        h = Harness(script=with_idle(), lease_ttl=3.0, wake_timeout=50)
+        h.show.start()
+        h.show.command(cmd('take', by='director'))
+        h.step(3.5)
+        h.step(8)
+        seq = max(d['seq'] for d in h.directives())
+        h.show.command(cmd('stop', by='director'))
+        self.assertFalse(h.show.idle_on)
+        h.step(15)
+        self.assertEqual(self._pool_texts(h, seq), [])
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -257,6 +257,32 @@ class ControlTests(unittest.TestCase):
         self.assertIn('逾時', h.show.commands['rl']['reason'])
 
 
+class ReloadDecisionTests(unittest.TestCase):
+    """c-dry6 重現：故障已清除，重開指令送出時，頁面不可再用舊的故障狀態判斷。"""
+
+    def test_reload_directive_carries_fault_state_at_send_time(self):
+        h = Harness()
+        h.show.start()
+        lease = h.show.command(cmd('take', by='director'))['lease']
+        h.show.set_fault(reload_fail=True)
+        h.show.command(cmd('reload_game', lease=lease, cmd_id='a'))
+        d = [x for x in h.directives() if x['kind'] == 'reload_game'][-1]
+        self.assertIs(d.get('fail'), True)
+        h.show.ack(d['seq'], 'failed', 'sim')
+        self.assertEqual(h.show.commands['a']['status'], 'failed')
+        h.show.set_fault(reload_fail=False)          # 故障已清除；頁面的輪詢狀態可能還是舊的
+        h.show.command(cmd('reload_game', lease=lease, cmd_id='b'))
+        d2 = [x for x in h.directives() if x['kind'] == 'reload_game'][-1]
+        self.assertIs(d2.get('fail'), False)
+        h.show.ack(d2['seq'], 'done')
+        self.assertEqual(h.show.commands['b']['status'], 'done')
+
+    def test_page_uses_directive_flag_not_polled_fault(self):
+        src = (HERE / 'web' / 'player.js').read_text(encoding='utf-8')
+        self.assertIn('reloadGame(d.seq, d.fail)', src)
+        self.assertIn("typeof pr.fail === 'boolean' ? pr.fail : FAULT.reload_fail", src)
+
+
 def step_until(h, pred, limit=12.0):
     """每次前進 0.25 秒，直到條件成立（接話句要等播完＋0.6 秒緩衝，固定秒數會太脆弱）。"""
     t = 0.0

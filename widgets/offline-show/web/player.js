@@ -121,8 +121,10 @@
     A.ui.showPause = () => {};
     for (let i = 0; i < 4 && A.cameraRig.mode !== 'tactical'; i++) A.ui.h.onCameraToggle();
     if (pendingReload) {
-      const s = pendingReload; pendingReload = null;
-      if (FAULT.reload_fail) { ack(s, 'failed', '模擬：重開失敗'); return; }
+      const pr = pendingReload; pendingReload = null;
+      const s = pr.seq;
+      const failNow = typeof pr.fail === 'boolean' ? pr.fail : FAULT.reload_fail;
+      if (failNow) { ack(s, 'failed', '模擬：重開失敗'); return; }
       // 重開成功只代表遊戲載入好了，不開始比賽：畫面留在備援，由 B4 的 start_match 開始唯一一次比賽
       ack(s, 'done');
     }
@@ -155,8 +157,9 @@
     }
   }, 250);
 
-  function reloadGame(s) {
-    pendingReload = s; matchOn = false;
+  function reloadGame(s, failAt) {
+    // failAt 是伺服器送指令當下的故障狀態；頁面的輪詢狀態可能還是舊的，只在沒有這個欄位時才用它
+    pendingReload = { seq: s, fail: failAt }; matchOn = false;
     document.body.classList.remove('game-on');
     $('game').src = '/shared/snake.html?r=' + Date.now();
   }
@@ -226,7 +229,7 @@
       }
       // 延後 0.7 秒才開始比賽：讓 B4 的台詞先開口，避免遊戲開場的重負載拖慢語音起播
       case 'start_match': setTimeout(begin, 700); break;
-      case 'reload_game': reloadGame(d.seq); break;
+      case 'reload_game': reloadGame(d.seq, d.fail); break;
       case 'fx': {
         if (FAULT.prop_no_receipt) break;   // 模擬：道具沒有回執
         $('fx').textContent = '✦'; setTimeout(() => { $('fx').textContent = ''; }, 900);
