@@ -45,10 +45,10 @@ export function broadcast(time,input,demo=false){
     gazeX+=h*focus
     gazeY+=v*focus
   }
-  const blink=Math.max(...blinks.map(at=>pulse(t-at,.079,.038,.155)))
+  const blink=Math.max(...blinks.map(at=>pulse(t-at,.085,.049,.146)))
   const accent=demo?Math.max(...phrases.map(([start])=>pulse(t-start+.12,.16,.04,.47))):0
   const nod=demo?Math.max(...phrases.map(([start,line])=>pulse(t-start-line.length*.193+.12,.16,.015,.31))):0
   return {...voice,tracking:true,x,y:y+.14*nod-.082*accent+.038*breath,
-    roll:-.48*x+.036*Math.sin(time*1.9),gazeX:gazeX-x*.36,gazeY,left:blink,right:blink,
+    roll:-.48*x+.036*Math.sin(time*1.9),gazeX:gazeX-x*.36,gazeY,left:0,right:0,autoBlink:blink,
     smile:demo?.16+.26*accent:0,brow:.32*accent-.1*nod,breath}
 }

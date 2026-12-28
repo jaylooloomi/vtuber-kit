@@ -60,7 +60,7 @@ function lash(c,g,t,lower) {
   trace(p,g,t,lower)
   for(let i=32;i>=0;i--){
     const u=i/16-1
-    const w=strength*Math.sqrt(1-u*u)*(.76+.26*u)*(1-t*(lower?.95:.36))
+    const w=strength*Math.sqrt(1-u*u)*(.76+.26*u)*(1-t*(lower?.95:adult?.15:.36))
     p.lineTo(r*u,margin(g,u,t,lower)+(lower?w:-w))
   }
   c.save()
@@ -143,9 +143,9 @@ function build(img,g) {
     // Keep the surrounding hair, frame edges and skin texture anchored.
     const skinDistance=adult?distance:Math.hypot(dx*.985,(dy+.04)*.98)
     const brow=adult?0:ease(clamp((-v/d-.57)*8))
-    const edge=Math.max(brow,ease(clamp((skinDistance-.92)/.18)))
+    const edge=Math.max(brow,ease(clamp((skinDistance-(adult?.79:.92))/(adult?.31:.18))))
     const depth=clamp((1-dy)*.5)
-    const shade=1-depth*(adult?.175:.034)
+    const shade=1-depth*(adult?.21:.034)-(adult?.093*Math.exp(-dy*dy*4):0)
 
     // A profile foreshortens the glasses. Keep the original metallic
     // rim in front of the eyelids instead of projecting a circular rim.
@@ -155,7 +155,7 @@ function build(img,g) {
       (id===7&&(g.far?onRim(3,5,13,24,1.4):onRim(-3,2,24,27,1.8)))
     const frame=g.profile?profileFrame:(
       (lens&&Math.abs(Math.hypot(u-22,v+3)-27.4)<3.15)||
-      (id===7&&Math.abs(Math.hypot(u-1,v-1)-28.6)<1.9)||
+      (id===7&&v>=0&&Math.abs(Math.hypot(u-1,v-1)-28.6)<1.9)||
       (id===37&&v>0&&Math.abs(Math.hypot(u-1,v-2)-23.5)<1.65)||
       (id===59&&Math.abs(u)>d*.61))
     for(let k=0;k<3;k++) {
@@ -171,6 +171,15 @@ function build(img,g) {
   skin.putImageData(mask,0,0)
   neutral.putImageData(plate,0,0)
   rim.putImageData(frames,0,0)
+  if(id===7&&!g.profile){
+    rim.save()
+    rim.strokeStyle='rgba(65,73,96,.86)'
+    rim.lineWidth=1.6
+    rim.beginPath()
+    rim.arc(1,1,28.6,Math.PI,2*Math.PI)
+    rim.stroke()
+    rim.restore()
+  }
   if(id===37&&!g.profile){
     // The magnifier occludes part of the spectacles. Reconnect only
     // the slender upper rim, just above the visible lower semicircle.
@@ -193,7 +202,7 @@ function build(img,g) {
   sclera.clip(opening)
   // Keep the original shadows near each canthus.
   for(const direction of [-1,1]){
-    const inner=adult ? 8.5 : r*.78
+    const inner=adult ? 8.5 : r*.91
     const edge=direction<0 ? -X : inner
     sclera.drawImage(source.canvas,X+edge,0,X-inner,H,edge,-Y,X-inner,H)
   }
@@ -285,39 +294,44 @@ export function paintEye(ctx,img,a,s,side) {
   // magnifier and spectacles at their original attachment points.
   const cheer=!a.style && ![7,37].includes(base.id) ? ease(clamp((s.smile-.22)/.61)) : 0
   const g=cheer ? {...base,cheer} : base
-  const t=ease(clamp((side<0?s.left:s.right)||0))
-  const dx=side*g.r*(g.adult?.20:.18)*clamp(s.gazeX||0,-1,1)
-  const dy=g.h*.20*clamp(s.gazeY||0,-1,1)
+  const t=clamp((side<0?s.left:s.right)||0)
+  const fixedLens=g.id===37 && side<0
+  const dx=fixedLens?0:side*g.r*(g.adult?.20:.18)*clamp(s.gazeX||0,-1,1)
+  const dy=fixedLens?0:g.h*.20*clamp(s.gazeY||0,-1,1)
   const {parts}=g
   ctx.save()
   local(ctx,g)
   const alpha=ctx.globalAlpha
-  const blink=ease(clamp(t/.24))
-  // Neutral eye is a pixel-accurate cutout, including original lashes.
+  const blink=ease(clamp(t/.065))
   ctx.drawImage(g.neutral.canvas,-X,-Y)
-  if(blink>0){
+  const opening=aperture(g,t)
+  // Only cover the part swept by the lid. Never wash skin over the iris.
+  if(t>0){
+    const outside=new Path2D(opening)
+    outside.rect(-X,-Y,W,H)
+    ctx.save()
+    ctx.clip(outside,'evenodd')
     ctx.globalAlpha=alpha*blink
     ctx.drawImage(parts.skin.canvas,-X,-Y)
-    ctx.globalAlpha=alpha
+    ctx.restore()
   }
-  if(t<.995&&(t>0||dx||dy)){
+  if(t<1&&(dx||dy)){
     ctx.save()
-    ctx.globalAlpha*=clamp(t*6+Math.hypot(dx,dy)*1.3)
-    ctx.clip(aperture(g,t))
+    ctx.globalAlpha*=clamp(Math.hypot(dx,dy)*1.3)
+    ctx.clip(opening)
     ctx.drawImage(parts.sclera.canvas,-X,-Y)
     ctx.drawImage(parts.iris.canvas,-X+dx,-Y+dy)
     ctx.drawImage(parts.highlight.canvas,-X+dx*.85,-Y+dy*.8)
     ctx.restore()
   }
   ctx.globalAlpha=alpha*blink
-  if(t>=.995&&!cheer)ctx.drawImage(parts.closed.canvas,-X,-Y)
-  else if(blink){
+  if(blink){
     fold(ctx,g,t)
     lash(ctx,g,t,true)
     lash(ctx,g,t,false)
   }
   ctx.globalAlpha=alpha
-  if(t<.995&&(blink||dx||dy))ctx.drawImage(g.rim.canvas,-X,-Y)
+  if(g.id===7||g.id===37||blink||dx||dy)ctx.drawImage(g.rim.canvas,-X,-Y)
   ctx.restore()
 }
 

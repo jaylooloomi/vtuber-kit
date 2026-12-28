@@ -57,8 +57,8 @@ async function camera(stream, cleanup) {
     live.y = y(m ? clamp(-m[9] * 2, -1) : 0, dt)
     live.tracking = !!m
     live.roll = roll(m ? clamp(m[1]*2.5,-1) : 0,dt)
-    live.left = left(clamp(((scores.eyeBlinkLeft || 0)-.07)*1.65),dt)
-    live.right = right(clamp(((scores.eyeBlinkRight || 0)-.07)*1.65),dt)
+    live.left = clamp((left(clamp(((scores.eyeBlinkLeft || 0)-.07)*1.65),dt)-.075)/.925)
+    live.right = clamp((right(clamp(((scores.eyeBlinkRight || 0)-.07)*1.65),dt)-.075)/.925)
     // Mirrored preview. Ignore unreliable eye directions while the lids are shut.
     const horizontal = -((scores.eyeLookOutLeft || 0) + (scores.eyeLookInRight || 0)
       - (scores.eyeLookInLeft || 0) - (scores.eyeLookOutRight || 0)) * 1.7

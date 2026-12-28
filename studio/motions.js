@@ -22,7 +22,7 @@ const tracks = [
   ['慌張張望','😰','drop', ({s,p})=>[s(4),-.4*p(6),.75*s(2),-.55,0,p(6)]],
   ['冒冷汗','😓','drop', ({b,s})=>[.85*b+.1*s(10),.6*b,.65*b,-b,.3,.12]],
   ['打個哈欠','🥱','bubble', ({b})=>[0,-b,-.45*b,.6*b,b,b*b]],
-  ['打瞌睡','💤','sleep', ({u})=>[0,u%1,(u%1)*.9,-.45,u%1,.2]],
+  ['打瞌睡','💤','sleep', ({p})=>[0,p(3),p(3)*.9,-.45,1.1*p(3),.2]],
   ['突然驚醒','⏰','ray', ({hit,b})=>[0,hit(.22)-hit(.45),.65*hit(.22),b-hit(.22),hit(.23),hit(.5)]],
   ['左右律動','🎵','note', ({s,c})=>[s(2),.65*c(4),-.7*s(2),.4*c(4),0,.55*abs(s(4))]],
   ['搖滾甩頭','🎸','bolt', ({s,c})=>[.45*s(5),c(5),s(5),.6*c(5),.65,.8]],
@@ -50,9 +50,9 @@ const tracks = [
   ['暈頭轉向','💫','star', ({s,c})=>[c(3),s(3),-c(3),-.45,.7,.32]],
   ['打噴嚏','🤧','drop', ({hit})=>[0,hit(.5)-hit(.29),-.6*hit(.5),hit(.5)-hit(.29),hit(.5),hit(.32)]],
   ['連續打嗝','😳','bubble', ({hit})=>[0,-hit(.25)-hit(.62),.45*hit(.62),.45,.35,hit(.25)+hit(.62)]],
-  ['俏皮眨眼','😉','spark', ({hit})=>[.45,-.3,-.85,.6,hit(.32)+hit(.62),.28]],
+  ['俏皮眨眼','😉','spark', ()=>[.45,-.3,-.85,.6,0,.28]],
   ['滿天星光','✨','spark', ({s,b})=>[s(1),-b,.45*s(1),b,.6*b,.48]],
-  ['晚安入夢','🌙','sleep', ({r})=>[-.75*r,.9*r,-r,-r,r,.16]],
+  ['晚安入夢','🌙','sleep', ({r})=>[-.75*r,.9*r,-r,-r,1.65*r,.16]],
   ['下播道別','👋','confetti', ({s,r})=>[s(3)*(1-r),r,.7*s(3)*(1-r),-r,r,.55*(1-r)]]
 ]
 export const motions = tracks.map(([name]) => name)
@@ -68,7 +68,7 @@ export function pose(index,t) {
   const [x,y,tilt,scale,blink,mouth] = track({s,c,p,hit,r,b:p(1),u:3*r})
   const w = sin(PI/2*min(1,r*6,(1-r)*6))**2
   return {x:24*x*w,y:24*y*w,tilt:.22*tilt*w,scale:1+(scale<0?.14:.059)*scale*w,
-    blink:clamp(blink)*w,mouth:clamp(mouth)*w,fx}
+    wink:index===46&&abs(t-1.24)<.37?clamp(1.25*exp(-(((t-1.24)/.138)**2))):0,blink:clamp(blink)*w,mouth:clamp(mouth)*w,fx}
 }
 
 // Canvas paths keep accents visible even in OBS installations without emoji fonts.

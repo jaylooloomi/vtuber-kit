@@ -25,9 +25,13 @@ export function bind(a,w,h){
     const dx=u-x,dy=v-e
     const lateral=Math.abs(dx)/d
     const side=smooth(1.45,2.55,lateral)
-    const head=1-smooth(chin-d*(.45+side*.65),neck+d*1.65,v)
+    // Fade the shared face projection out before it reaches the collar.
+    // Keep the entire neck row together, including its underpaint.
+    const mantle=a.style==='帥氣' ? smooth(1.35,3.45,lateral)*smooth(-.45,1.75,dy/d) : 0
+    const head=(1-mantle)*(1-smooth(y-.96*d,chin+.17*d,v))
     const hair=side*head*smooth(-2.5,1,dy/d)
-    const jaw=smooth(y-d*.25,chin,v)*(1-smooth(chin,neck,v))*(1-smooth(.6,1.9,lateral))
+    const turn=(1-mantle)*(1-smooth(y-d*(.43+side*.52),chin+.30*d,v))
+    const jaw=smooth(y-d*.32,chin-.2*d,v)*(1-smooth(chin-.2*d,neck,v))*(1-smooth(.6,1.9,lateral))
     // A rounded face with shallow temples. Keep the forehead and jaw
     // connected to the cheeks as they approach the hair and collar.
     const skull=1/(1+(lateral/2.02)**2)
@@ -37,7 +41,7 @@ export function bind(a,w,h){
     const nose=Math.exp(-((dx/d)**2*4+((v-e-.6*(y-e))/d)**2*3))
     const z=d*(depth*(adult?2.02:1.72)+nose*(adult?.31:.16)-.42*side)
     const brow=Math.exp(-(((Math.abs(dx)-d)/d)**2*3+((dy+(adult?.45:.82)*d)/d)**2*12))
-    points.push({u,v,dx,dy,z,head,hair,jaw,brow,chinWeight,side})
+    points.push({u,v,dx,dy,z,head,turn,hair,jaw,brow,chinWeight,side})
     if(i&&j){
       const k=j*(cols+1)+i
       triangles.push(k-cols-2,k-cols-1,k,k-cols-2,k,k-1)
@@ -50,7 +54,7 @@ export function bind(a,w,h){
 // neck follows the body, trailing hair follows a damped spring.
 export function poseMesh(r,s){
   const {neck,head}=r.bones
-  const yaw=s.x*.42,pitch=s.y*.21,roll=s.roll*.13
+  const yaw=s.x*.32,pitch=s.y*.16,roll=s.roll*.10
   const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch)
   const cr=Math.cos(roll),sr=Math.sin(roll)
   let k=0
@@ -60,12 +64,12 @@ export function poseMesh(r,s){
     const Y=p.dy*cp+Z*sp*(1-.32*p.chinWeight)+head.localY
     const tx=X*cr-Y*sr+neck.x+head.localX+s.x*r.d*.16
     const ty=X*sr+Y*cr+neck.y
-    const vx=p.u+(tx-p.u)*p.head+p.hair*s.swing*r.d*.19
-    const vy=p.v+(ty-p.v)*p.head+p.jaw*r.d*.105*s.mouth-p.brow*s.brow*r.d*.095
+    const vx=p.u+(tx-p.u)*p.turn+p.hair*s.swing*r.d*.19
+    const vy=p.v+(ty-p.v)*p.head+p.jaw*r.d*.055*s.mouth-p.head*p.brow*s.brow*r.d*.095
     // Delayed shoulder turn fades toward the waist. Keep each shared seam aligned.
     const lift=1-smooth(r.neck,r.h,p.v)
     const chest=lift*(1-.78*p.head)
-    r.vertices[k++]=vx+(s.body||0)*r.d*.19*lift
+    r.vertices[k++]=vx+(s.body||0)*r.d*.04*lift
     r.vertices[k++]=vy-(s.breath||0)*r.d*.071*chest+(s.body||0)*p.dx*.014*chest
     r.vertices[k++]=p.u/r.w
     r.vertices[k++]=p.v/r.h

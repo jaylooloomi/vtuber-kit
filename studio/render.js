@@ -17,9 +17,9 @@ export function draw(c,img,a,index,t,time,signal=live,swing=0){
   // visible even if the source is captured at 24 fps.
   const phase=time%4.7-3
   const auto=signal.tracking?0:Math.max(0,Math.min(1,1+phase/.085,1-(phase-.034)/.145))
-  const blink=Math.max(auto,signal.blink||0,p.blink)
+  const blink=Math.max(index===46?0:(signal.autoBlink??auto),signal.blink||0,p.blink)
   const s={
-    left:Math.max(blink,signal.left||0),right:Math.max(blink,signal.right||0),
+    left:Math.max(blink,p.wink||0,signal.left||0),right:Math.max(blink,signal.right||0),
     gazeX:signal.gazeX||0,gazeY:signal.gazeY||0,
     x:signal.x||0,y:signal.y||0,roll:signal.roll||0,swing,body:signal.body||0,breath:signal.breath||0,
     brow:signal.brow||0,smile:signal.smile||0,round:signal.round||0,
