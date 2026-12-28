@@ -12,6 +12,7 @@
 """
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -38,6 +39,15 @@ PASS_S = 0.12
 NCC_MIN = 0.9
 # 能量下限：低於這個均方根的片段視為靜音，不做定位（避免正規化除以接近 0）
 ENERGY_MIN = 1e-4
+# 多段一致定位（取代只看開頭 0.5 秒的做法，因為開頭常疊到遊戲音效）：語音切成 0.25 秒一段，每 0.5 秒取一段，
+# 各段各自定位。可信的條件：有聲段中至少 MIN_PASS 段達 NCC_MIN；達標段數 ≥ 有聲段數的 PASS_FRACTION；
+# 達標段推得的起點彼此相差不超過 SPREAD_MAX_S。位置取達標段起點的中位數。
+SEG_S = 0.25
+STEP_S = 0.5
+VOICED_RMS = 0.01       # 段的均方根低於這個值視為沒有聲音（不計入有聲段）
+MIN_PASS = 3
+PASS_FRACTION = 0.6
+SPREAD_MAX_S = 0.020
 # ffmpeg 讀完字幕框後等待結束的上限（秒）；超過就視為卡住，報錯而不是無限等待
 WAIT_S = 120
 
@@ -147,7 +157,41 @@ def locate_audio(audio, seg, guess_idx):
     return lo + k, float(ncc[k])
 
 
-def measure(video, rows):
+def locate_voice(audio, ref, guess_idx):
+    """多段一致定位。回傳 (語音檔第 0 個取樣在影片裡的取樣索引 或 None, 資訊 dict)。
+    資訊：voiced（有聲段數）、passed（達標段數）、spread_s（達標段起點的最大差）、ncc（達標段 NCC 中位數）、reason（不可信的原因）。"""
+    L = int(SEG_S * SR)
+    step = int(STEP_S * SR)
+    segs = [off for off in range(0, max(0, ref.size - L) + 1, step)
+            if ref[off:off + L].size == L and float(np.sqrt(np.mean(ref[off:off + L].astype(np.float64) ** 2))) >= VOICED_RMS]
+    info = {'voiced': len(segs), 'passed': 0, 'spread_s': None, 'ncc': None, 'reason': None}
+    if not segs:
+        info['reason'] = 'no_voiced_segments'
+        return None, info
+    starts, nccs = [], []
+    for off in segs:
+        idx, ncc = locate_audio(audio, ref[off:off + L], guess_idx + off)
+        if idx is None or ncc < NCC_MIN:
+            continue
+        starts.append(idx - off)            # 這一段推得的語音起點
+        nccs.append(ncc)
+    info['passed'] = len(starts)
+    if len(starts) < MIN_PASS:
+        info['reason'] = 'too_few_passed_segments'
+        return None, info
+    if len(starts) < math.ceil(PASS_FRACTION * len(segs)):
+        info['reason'] = 'too_many_segments_missing'
+        return None, info
+    spread = (max(starts) - min(starts)) / SR
+    info['spread_s'] = round(spread, 4)
+    if spread > SPREAD_MAX_S:
+        info['reason'] = 'segment_positions_disagree'
+        return None, info
+    info['ncc'] = round(float(np.median(nccs)), 4)
+    return int(np.median(starts)), info
+
+
+def measure(video, rows, method='onset'):
     audio = decode_audio(video)
     times = frame_times(video)
     F = box_frames(video)
@@ -156,16 +200,24 @@ def measure(video, rows):
     out = []
     for r in rows:
         ref = decode_audio(VOICE_DIR / r['name'])
-        on = onset_index(ref)
-        seg = ref[on: on + SR // 2]           # 開頭 0.5 秒，足以定位
         guess = int(round(r['start_s'] * SR))
-        idx, ncc = locate_audio(audio, seg, guess)
-        if idx is None:
-            out.append({'name': r['name'], 'status': 'no_audio_match'}); continue
-        A = (idx - on) / SR                    # 語音檔第 0 個取樣在影片裡的時間
-        if ncc < NCC_MIN:
-            out.append({'name': r['name'], 'A': round(A, 3), 'ncc': round(ncc, 3), 'status': 'low_audio_confidence'})
-            continue
+        if method == 'voice':
+            pos, vinfo = locate_voice(audio, ref, guess)
+            if pos is None:
+                out.append({'name': r['name'], 'status': 'low_audio_confidence', 'reason': vinfo['reason'], 'voice': vinfo})
+                continue
+            A = pos / SR                       # 語音檔第 0 個取樣在影片裡的時間
+            ncc = vinfo['ncc']
+        else:
+            on = onset_index(ref)
+            seg = ref[on: on + SR // 2]       # 舊做法：只看開頭 0.5 秒（留作比較）
+            idx, ncc = locate_audio(audio, seg, guess)
+            if idx is None:
+                out.append({'name': r['name'], 'status': 'no_audio_match'}); continue
+            A = (idx - on) / SR
+            if ncc < NCC_MIN:
+                out.append({'name': r['name'], 'A': round(A, 3), 'ncc': round(ncc, 3), 'status': 'low_audio_confidence'})
+                continue
         S, nmatch = subtitle_frame(F, times, A)
         if S is None or S == 'clipped':
             out.append({'name': r['name'], 'A': round(A, 3), 'ncc': round(ncc, 3),
@@ -211,12 +263,13 @@ def main(argv):
     ap.add_argument('video')
     ap.add_argument('timeline')
     ap.add_argument('--out', default=None)
+    ap.add_argument('--method', choices=['voice', 'onset'], default='onset', help='voice：多段一致（預設）；onset：舊的開頭 0.5 秒（只供比較）')
     a = ap.parse_args(argv)
     data = json.loads(Path(a.timeline).read_text(encoding='utf-8'))
     rows = [r for r in data.get('rows', []) if not r.get('cut')]
     excluded_cut = len(data.get('rows', [])) - len(rows)
     rows.sort(key=lambda r: r['start_s'])
-    items = measure(a.video, rows)
+    items = measure(a.video, rows, method=a.method)
     # 語音紀錄裡沒有正常播完的句子（沒有 end、error、blocked）也算應量而未量到
     items += [{'name': f.get('name'), 'status': 'voice_failed', 'phase': f.get('phase')} for f in data.get('failed', [])]
     summary = summarize(items, excluded_cut)
