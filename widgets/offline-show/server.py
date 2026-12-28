@@ -26,7 +26,7 @@ from show import model  # noqa: E402
 SHARED = (HERE.parent / 'ai-host' / 'web').resolve()   # 只讀引用，不複製、不修改
 VOICE_DIR = (HERE / 'rehearsal-local' / 'voice').resolve()   # 本機語音檔，不進版控
 STATIC = {'/': 'index.html', '/index.html': 'index.html', '/player.js': 'player.js', '/player.css': 'player.css',
-          '/lead.js': 'lead.js'}
+          '/lead.js': 'lead.js', '/warmup.js': 'warmup.js'}
 SHARED_FILES = {'/shared/snake.html': 'snake.html'}
 MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
         '.json': 'application/json; charset=utf-8', '.psd': 'application/octet-stream', '.png': 'image/png',

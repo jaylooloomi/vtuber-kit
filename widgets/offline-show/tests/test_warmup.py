@@ -1,48 +1,39 @@
-"""著色器暖機（web/player.js）的靜態檢查：暖機只在遊戲蓋著時做、有時間上限、失敗不卡住節目、
-狀態一定會還原、不發出遊戲事件、不碰 snake.html。行為本身由 rehearse 量測驗證。"""
-import re
+"""著色器暖機（web/warmup.js）：用 node 跑假場景的行為測試（還原、失敗路徑、時限、說話中延後、指令穿插、取消），
+並檢查頁面有載入這個模組、開賽時會取消。"""
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
-PLAYER = (HERE / 'web' / 'player.js').read_text(encoding='utf-8')
-BLOCK_START = PLAYER.index('const WARM_MAX_S')
-BLOCK_END = PLAYER.index('  function begin() {')
-WARM = PLAYER[BLOCK_START:BLOCK_END]
+WARM = HERE / 'web' / 'warmup.js'
 
 
-class WarmupTests(unittest.TestCase):
-    def test_time_limit_is_bounded(self):
-        self.assertRegex(WARM, r'const WARM_MAX_S = \d+;')
-        self.assertIn('now() > deadline', WARM)          # 逐格連結等待每格都檢查時限
+class WarmupBehaviourTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), '需要 node')
+    def test_behaviour_scenarios_pass(self):
+        p = subprocess.run(['node', str(HERE / 'tests' / 'warmup_scenario.js'), str(WARM)],
+                           capture_output=True, text=True, encoding='utf-8', timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        import json
+        res = json.loads(p.stdout)
+        failed = {k: v for k, v in res.items() if v != 'ok'}
+        self.assertEqual(failed, {}, failed)
+        self.assertEqual(len(res), 7)
 
-    def test_failure_is_caught_and_still_restores_state(self):
-        self.assertIn('catch (e)', WARM)
-        self.assertIn('for (const f of undo.reverse()) f();', WARM)   # 正常與失敗路徑都還原
-        self.assertIn('finally', WARM)
 
-    def test_restores_instance_color_clearcoat_and_visibility(self):
-        self.assertIn('o.instanceColor = null', WARM)
-        self.assertIn('m.clearcoat = 0', WARM)
-        self.assertIn('o.visible = false', WARM)
+class WarmupWiringTests(unittest.TestCase):
+    def test_page_loads_module_before_player(self):
+        html = (HERE / 'web' / 'index.html').read_text(encoding='utf-8')
+        self.assertLess(html.index('warmup.js'), html.index('player.js'))
 
-    def test_dummy_material_is_removed_and_never_disposed(self):
-        self.assertIn('w.scene.remove(dd)', WARM)
-        self.assertNotIn('.dispose()', WARM)            # dispose 會丟掉剛編好的程式
+    def test_server_serves_module(self):
+        self.assertIn("'/warmup.js': 'warmup.js'", (HERE / 'server.py').read_text(encoding='utf-8'))
 
-    def test_covers_flat_shading_variant(self):
-        self.assertIn('[false, true]', WARM)
-
-    def test_no_game_events_or_state_changes(self):
-        for bad in ('onEvent', 'forward(', 'g.update', 'setMode', 'triggerPulse', 'send(', 'ack('):
-            self.assertNotIn(bad, WARM, bad)
-
-    def test_called_when_hidden_and_on_reload(self):
-        self.assertIn('if (!$(\'start\').hidden) warmShaders();', PLAYER)
-        self.assertRegex(PLAYER, r'A\.lite\(true\);\s*\n\s*warmShaders\(\);')
-
-    def test_snake_html_is_not_part_of_this_repo(self):
-        self.assertFalse((HERE / 'web' / 'snake.html').exists())
+    def test_player_uses_module_and_cancels_on_begin(self):
+        js = (HERE / 'web' / 'player.js').read_text(encoding='utf-8')
+        self.assertIn('window.OfflineWarmup.warm(G,', js)
+        self.assertIn('if (warmCtl) warmCtl.cancel();', js)
 
 
 if __name__ == '__main__':
