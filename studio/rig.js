@@ -11,7 +11,7 @@ export function bind(a,w,h){
   const joints=[
     ['body',null,w/2,h],['neck','body',x,neck],['head','neck',x,e],
     ['jaw','head',x,y],['hair','head',x,e-d],
-    ['eyeL','head',x-d,e-(a.slope||0)],['eyeR','head',x+d,e+(a.slope||0)],
+    ['eyeL','head',a.eyes?.[0]??x-d,e-(a.slope||0)],['eyeR','head',a.eyes?.[1]??x+d,e+(a.slope||0)],
     ['lips','jaw',x,y]
   ]
   const bones={}

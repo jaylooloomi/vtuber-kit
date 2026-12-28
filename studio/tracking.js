@@ -1,5 +1,5 @@
 // Local capture only. Keep sensor channels independent when one input stops.
-const neutral = {x:0, y:0, roll:0, left:0, right:0, brow:0, smile:0, round:0, tracking:false}
+const neutral = {x:0, y:0, roll:0, left:0, right:0, gazeX:0, gazeY:0, brow:0, smile:0, round:0, tracking:false}
 export const live = {...neutral, mouth:0}
 let jaw = 0, volume = 0
 const updateMouth = () => { live.mouth = Math.max(jaw, volume) }
@@ -41,6 +41,7 @@ async function camera(stream, cleanup) {
   cleanup.push(() => tracker.close())
   const x = channel(2, 2), y = channel(2, 2), mouth = channel(5, 3)
   const left=channel(10,4), right=channel(10,4), roll=channel(3,2)
+  const gazeX=channel(3,2), gazeY=channel(3,2)
   const brow=channel(4,2), smile=channel(5,3), round=channel(5,3)
   let previous = -100, frame = -1
   return time => {
@@ -58,6 +59,15 @@ async function camera(stream, cleanup) {
     live.roll = roll(m ? clamp(m[1]*2.5,-1) : 0,dt)
     live.left = left(clamp(((scores.eyeBlinkLeft || 0)-.07)*1.65),dt)
     live.right = right(clamp(((scores.eyeBlinkRight || 0)-.07)*1.65),dt)
+    // Mirrored preview. Ignore unreliable eye directions while the lids are shut.
+    const horizontal = -((scores.eyeLookOutLeft || 0) + (scores.eyeLookInRight || 0)
+      - (scores.eyeLookInLeft || 0) - (scores.eyeLookOutRight || 0)) * 1.7
+    const vertical = ((scores.eyeLookDownLeft || 0) + (scores.eyeLookDownRight || 0)
+      - (scores.eyeLookUpLeft || 0) - (scores.eyeLookUpRight || 0)) * 1.35
+    if (!m || Math.max(live.left,live.right)<.6) {
+      live.gazeX = gazeX(clamp(horizontal,-1),dt)
+      live.gazeY = gazeY(clamp(vertical,-1),dt)
+    }
     live.brow = brow(clamp((scores.browInnerUp||0)-.5*((scores.browDownLeft||0)+(scores.browDownRight||0)),-1),dt)
     live.smile = smile(clamp(((scores.mouthSmileLeft||0)+(scores.mouthSmileRight||0))*.7),dt)
     live.round = round(clamp((scores.mouthPucker||0)+(scores.mouthFunnel||0)),dt)

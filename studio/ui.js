@@ -48,8 +48,13 @@ function showList() {
 
 function select(i) {
   current = wrap(i, avatars.length)
+  $("#layers").href="packs/"+String(current+1).padStart(3,"0")+".zip"
   stop(false)
-  player.select(current)
+  const id=current
+  player.select(id).catch(error=>{
+    console.error(error)
+    if(current===id)$("#name").textContent="角色載入失敗，請重新選擇"
+  })
   $('#name').textContent = number(current) + '　' + avatars[current].name
   $('#fav').textContent = favorites.has(current) ? '★' : '☆'
   $('#fav').setAttribute('aria-pressed', favorites.has(current))

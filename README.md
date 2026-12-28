@@ -2,7 +2,7 @@
 
 專為 **VTuber 2am** 整理的直播配件、OBS 畫面框、待機場景、網頁互動小元件與 VTube Studio 道具包。
 
-- 🎙️ **[直播角色工作室](studio/)**　80 位角色、50 種動作、面捕、語音嘴型與 OBS 透明來源。
+- 🎙️ **[直播角色工作室](studio/)**　80 位三視角角色、分層素材下載、50 種動作、面捕、語音嘴型與 OBS 透明來源。
 - 🎮 **配套直播小遊戲大廳（VTuber Playbox）**：https://jaylooloomi.github.io/vtuber-playbox/
 - 📦 **遊戲專案 Repo**：https://github.com/jaylooloomi/vtuber-playbox
 

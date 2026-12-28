@@ -21,9 +21,7 @@ with sync_playwright() as p:
       sheet.id='sheet'
       let total=0
       for(const [i,a] of avatars.entries()){
-        const img=new Image()
-        img.src=a.src
-        await img.decode()
+        const img=await (await import('./views.js')).loadViews(a)
         if(img.width<200||img.height<300)throw Error(a.name)
         ctx.clearRect(0,0,640,800);ctx.drawImage(img,0,0)
         const pixels=ctx.getImageData(0,0,img.width,img.height).data

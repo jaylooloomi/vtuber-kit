@@ -15,9 +15,9 @@ with sync_playwright() as pw:
       const sample=[0,22,52,65]
       let count=0
       for(const [i,a] of avatars.entries()){
-        const img=new Image();img.src=a.src;await img.decode()
+        const img=await (await import('./views.js')).loadViews(a)
         const hashes=new Set()
-        for(const [j,s] of [{x:-1,y:-.25,roll:-.3},{},{x:1,y:.25,roll:.3},{left:1,right:1},{mouth:1,round:.5},{left:1},{right:1},{mouth:.7,smile:1},{y:-1},{y:1}].entries()){
+        for(const [j,s] of [{x:-1,y:-.25,roll:-.3},{},{x:1,y:.25,roll:.3},{left:1,right:1},{mouth:1,round:.5},{left:1},{right:1},{mouth:.7,smile:1},{y:-1},{y:1},{x:-1,left:1,right:1,mouth:1},{x:1,left:1,right:1,mouth:1}].entries()){
           draw(c,img,a,-1,0,0,s)
           const data=c.getImageData(0,0,640,800).data
           let hash=0,n=0
@@ -30,7 +30,7 @@ with sync_playwright() as pw:
           if(sample.includes(i)&&j<5)sc.drawImage(canvas,0,16,640,768,j*200,sample.indexOf(i)*240,200,240)
           count++
         }
-        if(hashes.size!==10)throw Error('duplicate poses '+a.name+' '+hashes.size)
+        if(hashes.size!==12)throw Error('duplicate poses '+a.name+' '+hashes.size)
       }
       return [count,sheet.toDataURL()]
     }""")
