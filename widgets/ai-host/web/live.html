@@ -16,7 +16,7 @@ button[aria-pressed=true]{background:#ff7a1a;color:#2b1600;border-color:#ff7a1a}
 #warn{position:absolute;top:84px;left:14px;right:14px;color:#7a1500;font-weight:700;font-size:14px}
 </style>
 <iframe id="game" title="貪食蛇對戰" src="snake.html" allow="autoplay"></iframe>
-<div id="side"><iframe id="host" title="主持人" src="rig/index.html?obs=1&model=host.psd"></iframe><div id="warn" role="status"></div><div id="cap" aria-live="polite"></div>
+<div id="side"><iframe id="host" title="主持人" src="rig/index.html?obs=1&model=host.psd"></iframe><script>{const h=new URLSearchParams(location.search).get('host');if(h==='neko')document.getElementById('host').src='rig/index.html?obs=1&model=neko.psd'}</script><div id="warn" role="status"></div><div id="cap" aria-live="polite"></div>
 <dialog id="yd"><form method="dialog"><label for="yu">貼上 YouTube 直播網址</label><input id="yu" autocomplete="off"><p id="ys" role="status"></p><button value="ok">接上</button><button value="off">中斷</button><button value="">關閉</button></form></dialog><div id="bub"></div><form id="talk"><input id="nm" aria-label="觀眾名字" maxlength="16" value="阿明"><input id="tx" aria-label="留言" maxlength="100" placeholder="假裝你是觀眾，留個言" autocomplete="off"><button>送出</button></form>
 <div id="bar"><button data-v="xiaoyi" aria-pressed="true">曉伊</button><button data-v="xiaoxiao" aria-pressed="false">曉曉</button><button id="yt" aria-pressed="false">YouTube</button><button id="me" aria-pressed="false">我來玩</button></div></div>
 <button id="go" disabled>載入中…</button>
