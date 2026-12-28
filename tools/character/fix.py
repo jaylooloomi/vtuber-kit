@@ -6,8 +6,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 from psd_tools import PSDImage
 
+if len(sys.argv) != 3:
+    sys.exit("用法：python fix.py <設定.json> <工作資料夾>")
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 work = Path(sys.argv[2])
+for f in ("host.psd", "open.png"):
+    if not (work / f).is_file():
+        sys.exit(f"工作資料夾少了 {f}：{work / f}")
 psd = PSDImage.open(work / "host.psd")
 N = 1024
 assert psd.size == (N, N), "圖層檔要是 1024x1024"
@@ -100,24 +105,22 @@ def back_hair(top, bottom, color):
     save("back_hair", np.dstack([rgb, oa * 255]))
 
 
-def eyelids(x0, width, y, arch, mirror, color):
-    """畫閉眼線；mirror 是左右眼 x 座標相加的值。"""
+def eyelids(x0, x1, y, arch, width, mirror, color):
+    """畫弧度小、兩頭漸細的閉眼線。x0 外側、x1 內側、width 最粗處；mirror 是左右眼 x 座標相加的值。"""
+    import cv2
     S = 4
-    top = y - 112
-    t = np.linspace(0, 1, 80)
-    xs, ys = x0 + t * width, y - arch * np.sin(np.pi * (.12 + t * .8))
-    w = 1.2 + 6.2 * np.sin(np.pi * (t * .86 + .06)) ** .7
-    line = [(a, b - c) for a, b, c in zip(xs, ys, w)] + [(a, b + c * .55) for a, b, c in zip(xs[::-1], ys[::-1], w[::-1])]
-    lashes = [[(x0 + a - 5, y + b + 5), (x0 + e, y + g), (x0 + a + 7, y + b - 1)] for a, b, e, g in ((8, -13, -7, -18), (20, -23, 8, -32))]
+    t = np.linspace(0, 1, 120)
+    xs, ys = x0 + t * (x1 - x0), y - arch * np.sin(np.pi * t) + 5 * (1 - t) ** 2
+    w = width * np.minimum(1, t / .10 + .35) * np.clip((1 - t) / .62, 0, 1) ** .8
+    line = [(a, b - c * .6) for a, b, c in zip(xs, ys, w)] + [(a, b + c * .4) for a, b, c in zip(xs[::-1], ys[::-1], w[::-1])]
+    lashes = [[(x0 + 12, y - 3), (x0 - 9, y + 2), (x0 - 13, y - 1), (x0 + 2, y + 8)], [(x0 + 16, y + 2), (x0 + 1, y + 13), (x0 + 26, y + 3)]]
     for n in (1, 2):
-        im = Image.new("L", (N * S, 200 * S))
-        d = ImageDraw.Draw(im)
+        alpha = np.zeros((N, N), np.uint8)
         for poly in [line] + lashes:
-            d.polygon([(((mirror - a) if n == 2 else a) * S, (b - top) * S) for a, b in poly], fill=255)
-        o = np.zeros((N, N, 4))
-        o[..., :3] = color
-        o[top:top + 200, :, 3] = np.array(im.resize((N, 200), Image.LANCZOS))
-        save(f"eye_close-{n}", o)
+            m = np.zeros((N * S, N * S), np.uint8)
+            cv2.fillPoly(m, [np.array([[round(((mirror - a) if n == 2 else a) * S), round(b * S)] for a, b in poly], np.int32)], 255)
+            alpha = np.maximum(alpha, cv2.resize(m, (N, N), interpolation=cv2.INTER_AREA))
+        save(f"eye_close-{n}", np.dstack([np.full((N, N, 3), color, np.uint8), alpha]))
 
 
 closed_mouth(cfg["mouth_close"])

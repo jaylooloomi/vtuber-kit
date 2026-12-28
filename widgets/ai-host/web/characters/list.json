@@ -1,0 +1,4 @@
+[
+{"id":"02","name":"緋碼","alias":["pinkhood"],"fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"},
+{"id":"10","name":"夜喵","alias":["neko"],"psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"}
+]

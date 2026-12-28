@@ -6,12 +6,14 @@ button{position:absolute;left:50%;bottom:24px;transform:translateX(-50%);font:70
 button:focus-visible{outline:4px solid #fff}
 </style>
 <iframe id="f" title="角色"></iframe><button id="b" aria-pressed="false">動嘴巴</button>
+<script src="hosts.js"></script>
 <script>
-// 只預覽動作，不出聲。character.html?model=neko.psd
-const m=new URLSearchParams(location.search).get('model')||'neko.psd';
+// 只預覽動作，不出聲。character.html?host=10（編號或舊名稱）；rig/ 裡的檔案用 ?model=host.psd
+const q=new URLSearchParams(location.search),m=q.get('model');
 // 每個預覽頁用自己的頻道，不會干擾同時開著的直播頁
 const id='preview-'+Math.random().toString(36).slice(2);
-document.getElementById('f').src='rig/index.html?obs=1&ch='+id+'&model='+encodeURIComponent(/^[\w-]+\.psd$/.test(m)?m:'neko.psd');
+const show=model=>{document.getElementById('f').src='rig/index.html?obs=1&ch='+id+'&model='+encodeURIComponent(model)};
+if(/^[\w-]+\.psd$/.test(m))show(m);else pickHost(q.get('host')||'10').then(c=>show(c.model));
 const ch=new BroadcastChannel(id),b=document.getElementById('b'),t0=performance.now();
 let talk=false,blink=2,blinkAt=-1;
 b.onclick=()=>{talk=!talk;b.setAttribute('aria-pressed',talk);b.textContent=talk?'停下來':'動嘴巴'};

@@ -147,7 +147,10 @@ class S(unittest.TestCase):
         s.assertGreater(calls[0],calls[3])
 class P(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'),'沒有 node，略過網頁留言測試')
-    def test_page(s):
-        r=subprocess.run([shutil.which('node'),str(Path(__file__).with_name('live-page.test.js'))],capture_output=True,text=True,encoding='utf-8',timeout=60)
+    def test_page(s): s.js('live-page.test.js')
+    @unittest.skipUnless(shutil.which('node'),'沒有 node，略過角色切換測試')
+    def test_characters(s): s.js('characters.test.js')
+    def js(s,name):
+        r=subprocess.run([shutil.which('node'),str(Path(__file__).with_name(name))],capture_output=True,text=True,encoding='utf-8',timeout=60)
         s.assertEqual(r.returncode,0,r.stdout+r.stderr)
 if __name__=='__main__': unittest.main()
