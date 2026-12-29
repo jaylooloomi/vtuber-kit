@@ -94,15 +94,32 @@ class WiringTests(unittest.TestCase):
         self.assertIn("window.addEventListener('beforeunload'", self.js)   # 卸載中不回報 hidden
         self.assertIn("hidden: document.hidden && !unloading", self.js)     # 心跳帶背景狀態，伺服器以它為準
 
+    def test_page_identity_claim_preview_and_release_are_wired(self):
+        self.assertIn('const PID = ', self.js)                             # 每頁一個代號
+        self.assertIn("return OWNER ? postRaw(p, body) : Promise.resolve({});", self.js)   # 預覽頁不送事件
+        self.assertIn("Object.assign({ pid: PID }, body)", self.js)        # 每個請求都帶代號
+        self.assertIn("postRaw('/api/page'", self.js)                      # 開頁登記
+        self.assertIn('function showPreview()', self.js)                   # 預覽頁只顯示說明
+        self.assertIn('claimPage().then((ok) => { OWNER = ok; if (ok) startPlayer(); else showPreview(); });', self.js)
+        self.assertIn("window.addEventListener('pagehide'", self.js)       # 關頁或重新整理時讓位
+        self.assertIn('release: true', self.js)
+        html = open(HERE / 'web' / 'index.html', encoding='utf-8').read()
+        self.assertNotIn('src="/shared/snake.html"', html, '預覽頁不可在 HTML 就載入遊戲')
+
     def test_resume_at_start_is_time_limited(self):
         i = self.js.index("  $('start').onclick")
         start = self.js[i:i + 500]
         self.assertIn('RESUME_MAX_S', start)
         self.assertIn('Promise.race', start)
+        import re
+        m = re.search(r'const RESUME_MAX_S = ([0-9.]+);', self.js)
+        self.assertIsNotNone(m)
+        self.assertLessEqual(float(m.group(1)), 5, 'resume 最多等 5 秒（超過就會拖住開演）')
 
     def test_instant_captions_hold_their_length(self):
         self.assertIn('onEnd: (instant) =>', self.js)
         self.assertIn('instant === true', self.js)
+        self.assertIn('setTimeout(() => finish(h), left * 1000)', self.js)   # 立即字幕照原本長度顯示完才換下一句
         sub = open(HERE / 'web' / 'subaudio.js', encoding='utf-8').read()
         self.assertGreaterEqual(sub.count('cb.onEnd(true)'), 2)
 

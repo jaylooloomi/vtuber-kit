@@ -272,6 +272,13 @@ class PageOwnerTests(unittest.TestCase):
         self.assertEqual(self.req('POST', '/api/heartbeat', {'pid': 'B', 'hidden': True})[0], 409, '預覽頁的心跳不採用')
         self.assertFalse(self.srv.show.state()['page']['hidden'], '預覽頁不能改播出頁的背景狀態')
 
+    def test_owner_heartbeat_hidden_reaches_engine_state(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': True})
+        self.assertTrue(self.srv.show.state()['page']['hidden'], '伺服器轉交心跳的背景狀態')
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False})
+        self.assertFalse(self.srv.show.state()['page']['hidden'])
+
     def test_missing_or_unknown_pid_is_refused_everywhere(self):
         self.req('POST', '/api/page', {'pid': 'A'})
         self.assertEqual(self.req('POST', '/api/page', {})[1], {'owner': False, 'reason': 'no_pid'})
