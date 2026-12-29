@@ -147,7 +147,7 @@ node tools/character/check.cjs 10 work
    {"id":"07","name":"名稱","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"}
    ```
 
-   `fit` 是在直播頁側欄的大小，一定要寫。新角色先用 `wide`；頭髮、耳機或翅膀在兩側被切掉，就改用再小一點的 `xwide`（10 夜喵用這個）。`alias` 是舊名稱，新角色不用寫。
+   `fit` 是在直播頁側欄的大小，一定要寫。新角色先用 `wide`；頭髮、耳機或翅膀在兩側被切掉，就改用再小一點的 `xwide`（10 夜喵用這個）；雙馬尾往兩側張開、`xwide` 還是會切到，再改用 `xxwide`（01 音澪用這個）。`alias` 是舊名稱，新角色不用寫。胸口擺動不用設定，清單裡的角色一律關掉；錄影片時也要關（`bust` 設 0），兩邊才一致。
 
 4. 跑 `python widgets/ai-host/tests/test_host.py`。編號寫錯、檔案漏放或多放都會失敗。
 5. **放進專案前一定要看構圖**。打開 `live.html?host=07`，一般和 `obs=1`、1280×720 和 1920×1080 都看：

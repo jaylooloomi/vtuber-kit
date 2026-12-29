@@ -34,7 +34,9 @@ AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留�
 | 編號 | 名稱 | 直播頁 | 舊名稱（仍可用） |
 | --- | --- | --- | --- |
 | 無 | 橘髮（預設） | `live.html` | |
+| 01 | 音澪：青綠雙馬尾、貓耳耳機 | `live.html?host=01` | |
 | 02 | 緋碼：粉髮貓耳連帽 | `live.html?host=02` | `pinkhood` |
+| 03 | 琥星：金色短髮、護目鏡、耳麥 | `live.html?host=03` | |
 | 10 | 夜喵：黑髮紫光貓耳 | `live.html?host=10` | `neko` |
 
 沒列在清單裡的名稱一律用橘髮。只看角色、不開直播：`character.html?host=02`。
@@ -46,6 +48,8 @@ AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留�
 | `character.psd` | 會動的角色檔，直播頁用這份 |
 | `original.png` | 1024×1024 原始大圖 |
 | `idle.webm`、`talk.webm` | 待機和說話的循環影片，各 7.2 秒、透明背景、沒有聲音，給不能跑網頁的地方用（尚未在 OBS 實測） |
+
+清單裡的角色在直播頁和預覽頁都關掉胸口擺動，只跟著身體呼吸，和影片一致；新角色自動套用，不用另外設定（`web/rig/still-chest.json`）。橘髮照舊。
 
 要加新角色，看 [tools/character 的「放進專案」](../../tools/character/README.md#5-放進專案)。
 
@@ -77,7 +81,7 @@ AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留�
 | --- | --- | --- |
 | `web/rig/`（角色動畫程式） | [Anime2.5DRig](https://github.com/852wa/Anime2.5DRig) `d9c80ac`，未附鏡頭追蹤模型與範例角色；`lib/app.js` 改了一行，可以讀 `web/characters/` 的角色 | MIT，見 `web/rig/LICENSE` |
 | `web/rig/host.psd`、`host-original.png` | AI 生成的原創角色，以 [See-through](https://github.com/shitagaki-lab/see-through) 拆圖層後手動修整 | 本專案自有 |
-| `web/characters/`（02、10） | 立繪來自本專案 `feature/live2d-80` 分支的 `studio/art`（`2.png`、`10.png`），經 Codex 圖片生成重畫成大圖，以 See-through 拆圖層後用 `tools/character` 修整；影片由角色檔逐格擷取 | 本專案自有 |
+| `web/characters/`（01、02、03、10） | 立繪來自本專案 `feature/live2d-80` 分支的 `studio/art`（`1.png`、`2.png`、`3.png`、`10.png`），經 Codex 圖片生成重畫成大圖，以 See-through 拆圖層後用 `tools/character` 修整；影片由角色檔逐格擷取 | 本專案自有 |
 | `web/snake.html` | [vtuber-playbox](https://github.com/jaylooloomi/vtuber-playbox) 的 3D 貪食蛇，加了音量控制 | 本專案自有 |
 | 語音 | [edge-tts](https://github.com/rany2/edge-tts)，非官方的微軟語音介面 | 正式營利直播前建議換成 Azure 官方語音 |
 
