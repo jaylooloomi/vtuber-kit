@@ -28,7 +28,7 @@
   // 每個頁面載入時產生一個代號；伺服器只採用目前播出頁帶來的代號（預覽頁與舊頁的請求會被拒絕）
   const PID = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Math.random().toString(36).slice(2) + Date.now().toString(36));
   let OWNER = false;   // 只有播出頁才送事件、收指令；預覽頁不送
-  let LOADED = false;  // 本次頁面載入是否已完成（人物與遊戲都就緒，或走退路）；心跳帶上它
+  let LOADED = false;  // 本次頁面載入是否已完成（遊戲、人物、語音都就緒，或走退路）；心跳帶上它
   function postRaw(p, body) {
     return fetch(p, { method: 'POST', headers: { 'X-Show-Control': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify(Object.assign({ pid: PID }, body)) }).then((r) => r.json()).catch(() => ({}));
@@ -448,8 +448,8 @@
       Object.assign(FAULT, s.fault || {});
       // 只有主持人與遊戲都載入完成，且還沒開演，才露出「開始演出」
       $('start').hidden = !(s.phase === 'ready' && G && hostReady() && voicesReady);
-      // 載入完成（與開始鈕露出同一個條件；走退路也算完成）：之後心跳帶上 loaded，伺服器改用前景 5 秒寬限。只會從假變真
-      if ((s.phase === 'ready' && G && hostReady() && voicesReady) || document.body.dataset.scene === 'fallback') LOADED = true;
+      // 載入完成（遊戲、人物、語音都就緒，或走退路；不看 phase，節目進行中重新整理也要成立）：之後心跳帶上 loaded，伺服器改用前景 5 秒寬限。只會從假變真
+      if ((G && hostReady() && voicesReady) || document.body.dataset.scene === 'fallback') LOADED = true;
       if (!$('start').hidden) warmShaders();   // 開始按鈕露出時（等待畫面蓋著）先預編
     } catch (e) { /* 忽略 */ }
     if (!LOST) setTimeout(pollState, 500);
