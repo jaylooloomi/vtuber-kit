@@ -43,7 +43,13 @@ function world() {
     const q = frames; frames = [];
     q.forEach((cb) => cb(tsMs));
   };
-  return { gate, log, advance, frame, setSpeaking: (v) => { speakingOn = v; }, clock: () => clock, deps };
+  // 每 16 毫秒送一格 rAF 地推進（清字幕後的等待需要畫格）
+  const pump = (s) => {
+    const end = clock + s;
+    while (clock + 0.016 <= end) { advance(0.016); frame(clock * 1000); }
+    advance(end - clock);
+  };
+  return { gate, log, advance, pump, frame, setSpeaking: (v) => { speakingOn = v; }, clock: () => clock, deps };
 }
 const names = (log) => log.map((x) => x[0] + (x[3] ? ':' + x[3] : ''));
 const cases = {};
@@ -57,12 +63,29 @@ cases.waits_for_speech_then_swaps = () => {
   w.advance(2);
   assert.deepStrictEqual(w.log.filter((x) => x[0] === 'swap'), []);
   w.setSpeaking(false);
-  w.advance(0.1);
+  w.pump(0.3);
   const sw = w.log.find((x) => x[0] === 'swap');
   assert.ok(sw, 'swap after speech');
   const cc = w.log.find((x) => x[0] === 'clearCaption');
   assert.ok(cc && cc[1] <= sw[1], 'caption cleared before swap');
-  assert.ok(sw[1] - 102 < 0.2, 'swap soon after speech ends');
+  assert.ok(sw[1] - 102 < 0.35, 'swap soon after speech ends (clear wait included)');
+  return 'ok';
+};
+
+// 1b. 清字幕後先等畫面真的畫掉：不到 3 格或不到 150 毫秒都不換 iframe
+cases.swap_waits_for_caption_paint = () => {
+  const w = world();
+  w.gate.start(5, false);          // 不在說話：馬上進入清字幕
+  w.advance(0.05);
+  assert.ok(!w.log.some((x) => x[0] === 'swap'), 'no swap before paint');
+  w.frame(1000); w.frame(1016);    // 只有 2 格
+  w.advance(0.2);
+  assert.ok(!w.log.some((x) => x[0] === 'swap'), 'no swap with only 2 frames');
+  w.frame(1032);                    // 第 3 格，而且已超過 150 毫秒
+  const sw = w.log.find((x) => x[0] === 'swap');
+  assert.ok(sw, 'swap after 3 frames and 150 ms');
+  const cc = w.log.find((x) => x[0] === 'clearCaption');
+  assert.ok(sw[1] - cc[1] >= 0.15 - 1e-9, 'at least 150 ms after caption clear');
   return 'ok';
 };
 
@@ -71,10 +94,10 @@ cases.speech_wait_capped_at_6s = () => {
   const w = world();
   w.setSpeaking(true);
   w.gate.start(8, false);
-  w.advance(6.2);
+  w.pump(6.5);
   const sw = w.log.find((x) => x[0] === 'swap');
   assert.ok(sw, 'swap after cap');
-  assert.ok(sw[1] - 100 <= 6.1 && sw[1] - 100 >= 5.9, 'swap near 6s: ' + (sw[1] - 100));
+  assert.ok(sw[1] - 100 <= 6.4 && sw[1] - 100 >= 5.9, 'swap near 6s (+clear wait): ' + (sw[1] - 100));
   return 'ok';
 };
 
@@ -82,7 +105,7 @@ cases.speech_wait_capped_at_6s = () => {
 cases.smooth_after_load_releases = () => {
   const w = world();
   w.gate.start(9, false);
-  w.advance(0.1);
+  w.pump(0.3);
   assert.ok(w.log.some((x) => x[0] === 'swap'));
   w.advance(1);                          // 載入中
   assert.ok(w.gate.holding());
@@ -101,7 +124,7 @@ cases.smooth_after_load_releases = () => {
 cases.hiccup_after_load_delays_release = () => {
   const w = world();
   w.gate.start(10, false);
-  w.advance(0.1);
+  w.pump(0.3);
   w.gate.loaded(10);
   w.frame(1000);
   w.frame(1016);
@@ -118,7 +141,7 @@ cases.hiccup_after_load_delays_release = () => {
 cases.settle_capped_at_1s = () => {
   const w = world();
   w.gate.start(11, false);
-  w.advance(0.1);
+  w.pump(0.3);
   w.gate.loaded(11);
   let t = 1000;
   for (let i = 0; i < 20; i++) { w.frame(t); t += 200; w.advance(0.2); }
@@ -132,7 +155,7 @@ cases.settle_capped_at_1s = () => {
 cases.no_load_response_releases_at_3s = () => {
   const w = world();
   w.gate.start(12, false);
-  w.advance(0.1);
+  w.pump(0.3);
   const swapAt = w.log.find((x) => x[0] === 'swap')[1];
   w.advance(2.4);
   assert.ok(w.gate.holding(), 'still holding at 2.5s');
@@ -168,7 +191,7 @@ cases.double_reload_uses_latest_only = () => {
   w.advance(1);
   w.gate.start(21, true);                // 第二次取代第一次
   w.setSpeaking(false);
-  w.advance(0.1);
+  w.pump(0.3);
   const swaps = w.log.filter((x) => x[0] === 'swap');
   assert.strictEqual(swaps.length, 1, 'one swap only');
   assert.strictEqual(swaps[0][2], 21);
@@ -189,7 +212,7 @@ cases.double_reload_uses_latest_only = () => {
 cases.no_residue_after_release = () => {
   const w = world();
   w.gate.start(30, false);
-  w.advance(0.1);
+  w.pump(0.3);
   w.gate.loaded(30);
   w.frame(1000); w.frame(1016); w.frame(1032); w.frame(1048);
   assert.ok(!w.gate.holding());
@@ -203,11 +226,11 @@ cases.no_residue_after_release = () => {
 cases.phase_order = () => {
   const w = world();
   w.gate.start(40, false);
-  w.advance(0.1);
+  w.pump(0.3);
   w.gate.loaded(40);
   w.frame(1000); w.frame(1016); w.frame(1032); w.frame(1048);
   const ph = w.log.filter((x) => x[0] === 'phase' || x[0] === 'release').map((x) => (x[0] === 'release' ? 'release' : x[3]));
-  assert.deepStrictEqual(ph, ['speech', 'loading', 'settle', 'release']);
+  assert.deepStrictEqual(ph, ['speech', 'clear', 'loading', 'settle', 'release']);
   return 'ok';
 };
 

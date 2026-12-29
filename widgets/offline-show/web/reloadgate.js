@@ -8,7 +8,8 @@
 //   6. 同一時間只有一個閘門；新的 reload_game 會取代舊的（舊的計時器全部失效）。
 //   7. cancel() 立刻放行，不留暫停狀態。
 (function () {
-  const SPEECH_MAX_S = 6, LOAD_MAX_S = 3, SETTLE_MAX_S = 1, SETTLE_FRAMES = 3, GAP_MS = 50, POLL_S = 0.05;
+  const SPEECH_MAX_S = 6, LOAD_MAX_S = 3, SETTLE_MAX_S = 1, SETTLE_FRAMES = 3, GAP_MS = 50, POLL_S = 0.05,
+    CLEAR_FRAMES = 3, CLEAR_MS = 150;
 
   function create(deps) {
     // deps: now()（秒）、raf(cb)（cb 收到 rAF 時間戳，毫秒）、later(fn, ms)、clear(id)、
@@ -38,11 +39,26 @@
 
     function pollSpeech(g) {
       const t = deps.now();
-      if (!deps.speaking() || t - g.startAt >= SPEECH_MAX_S) return swapNow(g);
+      if (!deps.speaking() || t - g.startAt >= SPEECH_MAX_S) return clearThenSwap(g);
       timer(g, POLL_S * 1000, () => pollSpeech(g));
     }
-    function swapNow(g) {
+    // 先收掉字幕，等畫面真的畫掉（至少 CLEAR_FRAMES 格 rAF 且至少 CLEAR_MS 毫秒）才換 iframe；
+    // 不然字幕框還在畫面上，換 iframe 的卡住會蓋住它的消失。
+    function clearThenSwap(g) {
       deps.clearCaption();
+      phase(g, 'clear');
+      g.clearAt = deps.now();
+      g.clearFrames = 0; g.clearLast = null;
+      timer(g, 1000, () => { if (g.state === 'clear') swapNow(g); });   // 安全上限：畫面凍住時也不能一直等
+      const step = (ts) => {
+        if (gate !== g || g.state !== 'clear') return;
+        g.clearFrames += 1;
+        if (g.clearFrames >= CLEAR_FRAMES && (deps.now() - g.clearAt) * 1000 >= CLEAR_MS) return swapNow(g);
+        deps.raf(step);
+      };
+      deps.raf(step);
+    }
+    function swapNow(g) {
       phase(g, 'loading');
       deps.swap(g.seq, g.fail);
       timer(g, LOAD_MAX_S * 1000, () => release(g, 'load_timeout'));
@@ -92,6 +108,6 @@
 
   window.OfflineReloadGate = {
     create,
-    SPEECH_MAX_S, LOAD_MAX_S, SETTLE_MAX_S, SETTLE_FRAMES, GAP_MS,
+    SPEECH_MAX_S, LOAD_MAX_S, SETTLE_MAX_S, SETTLE_FRAMES, GAP_MS, CLEAR_FRAMES, CLEAR_MS,
   };
 })();
