@@ -176,14 +176,14 @@ class WatchRecoverE2E(unittest.TestCase):
         self.assertEqual([w.get('method') for w in wakes], ['watch'])   # 值班中，沒有外部喚醒
 
         # 2) recover：接手、重開（測試扮演播出頁回執）、goto、release
-        seq0 = max([d['seq'] for d in self.http('GET', '/api/next?after=0')] + [0])
+        seq0 = max([d['seq'] for d in self.http('GET', f'/api/next?after=0&pid={self.pid}')] + [0])
         rec = subprocess.Popen([sys.executable, str(CONTROL), 'recover', '--by', 'director'], env=self.env,
                                cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                encoding='utf-8')
         acked = False
         deadline = time.time() + 40
         while time.time() < deadline and not acked and rec.poll() is None:
-            for d in self.http('GET', f'/api/next?after={seq0}'):
+            for d in self.http('GET', f'/api/next?after={seq0}&pid={self.pid}'):
                 if d.get('kind') == 'reload_game':
                     self.http('POST', '/api/ack', {'seq': d['seq'], 'status': 'done'})
                     acked = True

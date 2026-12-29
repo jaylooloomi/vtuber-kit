@@ -24,6 +24,7 @@ def free_port():
 
 
 TEST_PID = 'test-page'
+from server import page_claim as E_claim  # noqa: E402
 GATED_ROUTES = ('/api/game', '/api/heartbeat', '/api/start', '/api/voice', '/api/ack')
 
 
@@ -266,7 +267,7 @@ class PageOwnerTests(unittest.TestCase):
 
     def test_first_claim_owns_second_is_preview_and_events_are_refused(self):
         self.assertEqual(self.req('POST', '/api/page', {'pid': 'A'})[1], {'owner': True})
-        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'other_page'})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'wait'})
         self.assertEqual(self.req('POST', '/api/game', {'pid': 'B', 'name': 'alive'})[0], 409, '預覽頁的事件不採用')
         self.assertEqual(self.req('POST', '/api/game', {'pid': 'A', 'name': 'alive'})[0], 200)
         self.assertEqual(self.req('POST', '/api/heartbeat', {'pid': 'B', 'hidden': True})[0], 409, '預覽頁的心跳不採用')
@@ -278,6 +279,75 @@ class PageOwnerTests(unittest.TestCase):
         self.assertTrue(self.srv.show.state()['page']['hidden'], '伺服器轉交心跳的背景狀態')
         self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False})
         self.assertFalse(self.srv.show.state()['page']['hidden'])
+
+    def test_denied_page_gets_preview_once_owner_sends_heartbeat(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'wait'}, '第一次被拒：等待')
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'wait'}, '原播出頁沒心跳：繼續等')
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'preview'}, '原播出頁還活著：預覽')
+
+    def test_denied_page_takes_over_when_owner_times_out_in_background(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': True})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'wait'})
+        self.srv.page['last'] -= 80                # 背景 75 秒逾時，沒有再心跳
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True}, '原播出頁逾時後接手，不用重新整理')
+
+    def test_next_directives_need_owner_pid(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('GET', '/api/next?after=0&pid=B', headers={'Host': f'127.0.0.1:{self.port}'})
+        r = c.getresponse(); body = json.loads(r.read()); c.close()
+        self.assertEqual((r.status, body), (409, {'error': 'not_owner'}), '不是播出頁不給指令')
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('GET', '/api/next?after=0', headers={'Host': f'127.0.0.1:{self.port}'})
+        r = c.getresponse(); r.read(); c.close()
+        self.assertEqual(r.status, 409, '沒帶代號也不給')
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        c.request('GET', '/api/next?after=0&pid=A', headers={'Host': f'127.0.0.1:{self.port}'})
+        r = c.getresponse(); r.read(); c.close()
+        self.assertEqual(r.status, 200)
+
+    def test_twenty_threads_claiming_at_once_only_one_owns(self):
+        import concurrent.futures as cf
+        for round_no in range(20):
+            self.srv.page = None
+            self.srv.page_denied = {}
+            barrier = threading.Barrier(20)
+            def claim(i, round_no=round_no):
+                barrier.wait()
+                return E_claim(self.srv, {'pid': f'p{round_no}-{i}'})
+            with cf.ThreadPoolExecutor(max_workers=20) as ex:
+                results = list(ex.map(claim, range(20)))
+            owners = [r for r in results if r.get('owner')]
+            self.assertEqual(len(owners), 1, f'第 {round_no} 輪只能有一頁成功，實際 {len(owners)}')
+            self.assertIsNotNone(self.srv.page)
+
+    def test_claim_waits_for_page_lock(self):
+        """確定性的鎖測試：持有鎖時登記必須等待（沒有鎖的實作會立刻完成）。多執行緒競態本身在 GIL 下難以穩定重現。"""
+        result = {}
+        self.srv.page = None
+        with self.srv.page_lock:
+            t = threading.Thread(target=lambda: result.update(E_claim(self.srv, {'pid': 'A'})))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive(), '持有鎖時登記應該等待')
+            self.assertEqual(result, {}, '鎖未釋放前不可有結果')
+        t.join(5)
+        self.assertEqual(result, {'owner': True})
+
+    def test_release_racing_with_claim_keeps_page_state_consistent(self):
+        import concurrent.futures as cf
+        self.srv.page = {'pid': 'A', 'last': time.monotonic(), 'hidden': False}
+        def op(i):
+            if i % 2:
+                return E_claim(self.srv, {'pid': 'A', 'release': True})
+            return E_claim(self.srv, {'pid': f'B{i}'})
+        with cf.ThreadPoolExecutor(max_workers=10) as ex:
+            list(ex.map(op, range(200)))
+        page = self.srv.page
+        self.assertTrue(page is None or isinstance(page.get('last'), float), '心跳時間不可被壞掉')
 
     def test_missing_or_unknown_pid_is_refused_everywhere(self):
         self.req('POST', '/api/page', {'pid': 'A'})
@@ -297,7 +367,7 @@ class PageOwnerTests(unittest.TestCase):
         self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True})
         self.srv.page['hidden'] = True
         self.srv.page['last'] -= 30                # 背景 30 秒：還在寬限內
-        self.assertEqual(self.req('POST', '/api/page', {'pid': 'C'})[1], {'owner': False, 'reason': 'other_page'})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'C'})[1], {'owner': False, 'reason': 'wait'})
 
     def test_claim_by_new_page_takes_over_background_state(self):
         self.req('POST', '/api/page', {'pid': 'A'})

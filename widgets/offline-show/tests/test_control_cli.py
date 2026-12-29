@@ -90,7 +90,7 @@ class ControlCliEndToEnd(unittest.TestCase):
         # reload_game 要等播出頁回執：先收到指令，再由測試扮演播出頁回 done
         rl = self.ctl('reload_game')
         self.assertEqual(rl['status'], 'accepted', rl)
-        seq = max(d['seq'] for d in self.http('GET', '/api/next?after=0') if d['kind'] == 'reload_game')
+        seq = max(d['seq'] for d in self.http('GET', f'/api/next?after=0&pid={self.pid}') if d['kind'] == 'reload_game')
         self.http('POST', '/api/ack', {'seq': seq, 'status': 'done'})
         done = [x for x in self.http('GET', '/api/log') if x['kind'] == 'cmd' and x.get('cmd') == 'reload_game']
         self.assertEqual(done[-1]['status'], 'done')

@@ -96,10 +96,14 @@ class WiringTests(unittest.TestCase):
 
     def test_page_identity_claim_preview_and_release_are_wired(self):
         self.assertIn('const PID = ', self.js)                             # 每頁一個代號
-        self.assertIn("return OWNER ? postRaw(p, body) : Promise.resolve({});", self.js)   # 預覽頁不送事件
+        self.assertIn("if (!OWNER) return Promise.resolve({});", self.js)   # 預覽頁不送事件
+        self.assertIn("if (r && r.error === 'not_owner') lose();", self.js)  # 被換掉就停下
+        self.assertIn("'/api/next?after=' + seq + '&pid=' + encodeURIComponent(PID)", self.js)
         self.assertIn("Object.assign({ pid: PID }, body)", self.js)        # 每個請求都帶代號
         self.assertIn("postRaw('/api/page'", self.js)                      # 開頁登記
         self.assertIn('function showPreview()', self.js)                   # 預覽頁只顯示說明
+        self.assertIn("if (r.reason === 'preview') return false;", self.js)   # 原播出頁還活著才停止重試
+        self.assertIn('function lose()', self.js)
         self.assertIn('claimPage().then((ok) => { OWNER = ok; if (ok) startPlayer(); else showPreview(); });', self.js)
         self.assertIn("window.addEventListener('pagehide'", self.js)       # 關頁或重新整理時讓位
         self.assertIn('release: true', self.js)

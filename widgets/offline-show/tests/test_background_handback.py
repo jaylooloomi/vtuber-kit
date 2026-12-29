@@ -118,6 +118,26 @@ class FrozenClockAndDeferredReloadTests(unittest.TestCase):
         self.assertEqual(self.h.wakes, ['hidden-1'])
 
 
+class LateReceiptTests(unittest.TestCase):
+    def test_late_done_for_timed_out_reload_does_not_complete_new_reload(self):
+        h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        h.show.start()
+        calls = []
+        with h.show.lock:
+            s1 = h.show._send('reload_game', h.clock(), timeout=5,
+                              on_done=lambda t: calls.append(('old', 'done')), on_fail=lambda r: calls.append(('old', 'fail')))
+        h.step(6)                                   # 第一次重開逾時：等待被移除，記為失敗
+        self.assertIn(('old', 'fail'), calls)
+        with h.show.lock:
+            s2 = h.show._send('reload_game', h.clock(), timeout=20,
+                              on_done=lambda t: calls.append(('new', 'done')), on_fail=lambda r: calls.append(('new', 'fail')))
+        late = h.show.ack(s1, 'done')                # 舊的回執晚到
+        self.assertFalse(late['ok'], '晚到的舊回執不可接受')
+        self.assertNotIn(('new', 'done'), calls, '舊回執不可讓新的重開被當成完成')
+        self.assertTrue(h.show.ack(s2, 'done')['ok'])
+        self.assertIn(('new', 'done'), calls)
+
+
 class FakeDirectorGuardTests(unittest.TestCase):
     def test_background_event_is_logged_and_never_taken_over(self):
         import os

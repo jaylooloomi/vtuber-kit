@@ -32,7 +32,11 @@
     return fetch(p, { method: 'POST', headers: { 'X-Show-Control': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify(Object.assign({ pid: PID }, body)) }).then((r) => r.json()).catch(() => ({}));
   }
-  function post(p, body) { return OWNER ? postRaw(p, body) : Promise.resolve({}); }
+  let LOST = false;      // 播出頁失去資格（伺服器回 not_owner）後停止所有動作
+  function post(p, body) {
+    if (!OWNER) return Promise.resolve({});
+    return postRaw(p, body).then((r) => { if (r && r.error === 'not_owner') lose(); return r; });
+  }
   const ack = (s, status, reason = '') => post('/api/ack', { seq: s, status, reason });
 
   // ---- 場景 ----
@@ -427,13 +431,15 @@
   async function pump() {
     window.__pumps = (window.__pumps || 0) + 1;
     try {
-      const list = await getJSON('/api/next?after=' + seq);
+      if (LOST) return;
+      const list = await getJSON('/api/next?after=' + seq + '&pid=' + encodeURIComponent(PID));
+      if (list && list.error === 'not_owner') { lose(); return; }
       for (const d of list) {
         seq = Math.max(seq, d.seq);
         try { await handle(d); } catch (e) { console.error('directive ' + d.kind + ' failed: ' + (e && e.message)); }
       }
     } catch (e) { /* 伺服器暫時連不上就下一輪再試 */ }
-    setTimeout(pump, 200);
+    if (!LOST) setTimeout(pump, 200);
   }
   async function pollState() {
     try {
@@ -443,7 +449,7 @@
       $('start').hidden = !(s.phase === 'ready' && G && hostReady() && voicesReady);
       if (!$('start').hidden) warmShaders();   // 開始按鈕露出時（等待畫面蓋著）先預編
     } catch (e) { /* 忽略 */ }
-    setTimeout(pollState, 500);
+    if (!LOST) setTimeout(pollState, 500);
   }
 
   // ---- 安全畫面：純 DOM 計時，不依賴遊戲或模型 ----
@@ -452,6 +458,7 @@
     $('clock').textContent = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${Math.floor(d.getMilliseconds() / 100)}`;
   }, 100);
   // 心跳每秒帶上目前是否在背景：伺服器以它為準修正（漏掉一次 visible／hidden 事件也會自己恢復）
+  let beatTimer = null;
   const beat = () => { hb++; $('hbn').textContent = hb; post('/api/heartbeat', { scene: document.body.dataset.scene, hidden: document.hidden && !unloading }); };
 
   // 錄影同步標記（只給彩排錄影呼叫）：左上角亮一塊洋紅色方塊 400 毫秒，回傳瀏覽器時鐘（Date.now，毫秒）。
@@ -487,12 +494,13 @@
   $('game').addEventListener('load', setupGame);
 
   // 開頁時登記為播出頁：沒有別頁或原播出頁已讓位／逾時就成功；否則每秒重試，最多 15 秒（之後變成預覽頁，不會自己升級）
+  // 被拒的第一次就顯示「等待原播出頁離開」；伺服器說 preview（原播出頁還活著）就停止重試，變成預覽頁
   async function claimPage() {
-    const t0 = Date.now();
     for (;;) {
       const r = await postRaw('/api/page', { hidden: document.hidden });
       if (r.owner) return true;
-      if (Date.now() - t0 > 15000) return false;
+      if (r.reason === 'preview') return false;
+      setOverlay('等待原播出頁離開……');
       await new Promise((res) => setTimeout(res, 1000));
     }
   }
@@ -501,18 +509,34 @@
     $('host').src = '/shared/rig/index.html?obs=1&model=host.psd';
     reportVisibility();
     beat();
-    setInterval(beat, 1000);
+    beatTimer = setInterval(beat, 1000);
     setupGame();
     pump();
     pollState();
     preloadVoices();
   }
-  function showPreview() {
-    const d = document.createElement('div');
-    d.id = 'preview';
-    d.textContent = '已有另一個播出頁，這一頁不播出。請關掉另一頁後重新整理這一頁。';
-    d.style.cssText = 'position:fixed;inset:0;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;font-size:28px;z-index:99999';
-    document.body.appendChild(d);
+  // 說明畫面：等待原播出頁離開、確定是預覽頁、或播出已換到另一頁（同一個元素，只換文字）
+  function setOverlay(text) {
+    let d = $('preview');
+    if (!d) {
+      d = document.createElement('div');
+      d.id = 'preview';
+      d.style.cssText = 'position:fixed;inset:0;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;font-size:28px;z-index:99999;text-align:center;padding:24px';
+      document.body.appendChild(d);
+    }
+    d.textContent = text;
+  }
+  function showPreview() { setOverlay('已有另一個播出頁，這一頁不播出'); }
+  // 播出頁失去資格（被另一頁接手，或伺服器重啟後這頁沒有重新整理）：立刻停下，不再送事件、不再收指令、不再出聲
+  function lose() {
+    if (LOST) return;
+    LOST = true;
+    OWNER = false;
+    if (beatTimer) clearInterval(beatTimer);
+    try { $('game').src = 'about:blank'; $('host').src = 'about:blank'; } catch (e) { /* 忽略 */ }
+    try { const c = getCtx(); if (c && c.suspend) c.suspend(); } catch (e) { /* 忽略 */ }
+    document.querySelectorAll('audio, video').forEach((el) => { try { el.pause(); } catch (e) { /* 忽略 */ } });
+    setOverlay('播出已換到另一頁，請重新整理');
   }
   // 舊頁關閉或重新整理時讓位（keepalive，頁面卸載時也能送出）；通知遺失時伺服器用心跳逾時判斷
   window.addEventListener('pagehide', () => {
