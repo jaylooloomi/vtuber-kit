@@ -13,7 +13,8 @@
   - 子行程數在兩次行程表之間可能落後最多 3 秒。
   - 本機位址（127.0.0.1、::1 等）不算外部。
 
-用法：python tools/tree_monitor.py --match "rehearse.py --run a3" --out rehearsal-local/runs/a3/monitor
+用法：python tools/tree_monitor.py --match "rehearse.py --run a3" --out rehearsal-local/runs/a3.monitor
+（輸出放在 runs/<名稱> 外面：錄影同名重跑會把 runs/<名稱> 改名，監看不能寫在裡面）
 """
 import argparse
 import json

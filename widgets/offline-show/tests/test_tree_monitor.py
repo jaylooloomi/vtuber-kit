@@ -130,9 +130,6 @@ class CimQueryTests(unittest.TestCase):
         self.assertEqual(snap[11][0], 10)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 class RootPickTests(unittest.TestCase):
     """Windows 的 venv 會多一層啟動器（父行程），它的命令列也含 --match；監看自己與父行程都不能當根。"""
@@ -148,3 +145,7 @@ class RootPickTests(unittest.TestCase):
     def test_no_candidate_returns_none(self):
         tb = table((7, 5, 'python.exe', 'python tools/tree_monitor.py --match x'))
         self.assertIsNone(TM.pick_root(tb, 'x', me=7, ancestors={5}))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -41,6 +41,8 @@ class Harness:
         n = int(round(seconds / 0.1))
         for _ in range(n):
             self.clock.t += 0.1
+            if self.alive and self.show.match['active'] and not self.show.match.get('started', True):
+                self.show.game_event('start')   # 播出頁開賽後會送 start；沒有開賽就不算沉默時間（見 engine._tick_inner）
             if self.alive and self.show.match['active'] and self.clock() - self._last_alive >= 1.0:
                 self.show.game_event('alive')
                 self._last_alive = self.clock()

@@ -1,4 +1,4 @@
-// 遊戲前進計數（web/gameprogress.js）的行為測試（由 tests/test_gameprogress.py 呼叫：node gameprogress_scenario.js <gameprogress.js 路徑>）。
+// 遊戲前進計數（web/gameprogress.js）的行為測試（由 tests/test_playstate.py 呼叫：node gameprogress_scenario.js <gameprogress.js 路徑>）。
 // 用假的遊戲主迴圈：每格依序 update → render，與 snake.html 的 Fh 相同順序。輸出每個情境的結果（ok 或失敗原因）。
 const path = require('path');
 const assert = require('assert');

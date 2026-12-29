@@ -86,7 +86,7 @@
       const h = { name: name || null, done: false, timer: null, guard: null, src: null, captioned: false };
       const captionOnce = () => { if (h.captioned) return; h.captioned = true; cb.onCaption(); };
       if (!name) {                       // 這句沒有語音：字幕立刻出現，不排佇列
-        h.timer = later(() => { h.timer = null; if (h.done) return; h.done = true; captionOnce(); cb.onEnd(); }, 0);
+        h.timer = later(() => { h.timer = null; if (h.done) return; h.done = true; captionOnce(); cb.onEnd(true); }, 0);
         return h;
       }
       const ctx = getCtx();
@@ -95,7 +95,8 @@
         // 退路：沒有語音、解碼失敗、或音訊沒啟動 → 字幕照常出現，不等語音（音訊沒啟動時順便叫它恢復）
         if (ctx && ctx.state !== 'running') resumeQuietly(ctx);
         log(name, !e || e.onset === null ? 'error' : 'blocked');
-        h.timer = later(() => { h.timer = null; if (h.done) return; h.done = true; log(name, 'sub'); captionOnce(); cb.onEnd(); }, 0);
+        // onEnd(true)：字幕是立刻出現的（沒有語音或音訊不通），呼叫的人要讓它照原本長度顯示，不能讓下一句馬上蓋掉
+        h.timer = later(() => { h.timer = null; if (h.done) return; h.done = true; log(name, 'sub'); captionOnce(); cb.onEnd(true); }, 0);
         return h;
       }
       const src = ctx.createBufferSource();

@@ -21,8 +21,8 @@
 | `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁，由瀏覽器錄下本分頁的畫面與聲音（getDisplayMedia＋MediaRecorder），轉成 1280×720 mp4 |
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
 | `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 70 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
-| `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險（27 個檔，共 284 項；含以 node 執行的情境） |
+| `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，輸出放在 `rehearsal-local/runs/<名稱>.monitor/`（在 `runs/<名稱>` 外面，錄影的同名重跑不會搬走它）。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險（29 個檔，共 315 項；含以 node 執行的情境） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 安裝（工具用）
@@ -32,6 +32,7 @@
 ```bash
 pip install numpy psutil edge-tts
 pip install -r requirements-rehearsal.txt   # 鎖定 playwright 1.58.0（見下）
+pip install pytest                          # 測試用：python -m pytest tests
 python -m playwright install chromium
 ```
 
@@ -95,7 +96,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 | 事件 | 偵測 | 處理 | 會不會叫模型 |
 | --- | --- | --- | --- |
 | 觀眾提問 | `POST /api/sim/question`（`--sim`）或之後接真實留言來源 | 先播接話句，再問模型一次（3 秒限時、只傳那一則留言、無工具權限）；逾時或失敗就播備援句。同一 `event_id` 不再呼叫 | 是，最多一次（預算在 `budget`）。只有帶 `--model-session` 才會啟動常駐模型程序 |
-| 遊戲卡住 | 遊戲 5 秒沒有前進（播出頁每秒回報一次「遊戲更新有前進」，遊戲丟例外或凍住就不送） | 切到備援畫面（主持人與字幕，遊戲藏起來），播 F1、F2，請播出頁重開遊戲（等 `reload_timeout_s`，預設 14 秒，見「重新載入時限」）；成功就從開場重來，失敗就喚醒導播（只一次）並等 `wake_timeout_s`，等候期間仍是備援畫面；等導播時若腳本有 `sudden.game_stall.idle`，F1、F2 之後輪播待機台詞（12 句一輪不重複、每句隔 3～5 秒，接手／交還／stop 立刻切掉） | 否 |
+| 遊戲卡住 | 遊戲 5 秒沒有前進（播出頁每秒回報一次「遊戲更新有前進」，遊戲丟例外或凍住就不送） | 切到備援畫面（主持人與字幕，遊戲藏起來），播 F1、F2，請播出頁重開遊戲（等 `reload_timeout_s`，預設 14 秒，見「重新載入時限」）；同一段比賽最多自動重開 2 次，第 3 次卡住停在備援並通知導播、不再重開（導播 release 或進到下一段比賽才歸零，`RELOAD_CAP`）；成功就從開場重來，失敗就喚醒導播（只一次）並等 `wake_timeout_s`，等候期間仍是備援畫面；等導播時若腳本有 `sudden.game_stall.idle`，F1、F2 之後輪播待機台詞（12 句一輪不重複、每句隔 3～5 秒，接手／交還／stop 立刻切掉） | 否 |
 | 道具沒反應 | 道具 `timeout_s` 內沒有回執 | 第一次播 G1 並重試，再失敗播 G2 並本場停用該道具 | 否 |
 
 主線因突發事件而凍結，處理完接回。
@@ -191,8 +192,15 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 | 備援畫面（`scene fallback`，或遊戲卡住時） | 在背景照跑 | 靜音（看不到的遊戲不出聲） | 照常 |
 | 緊急停止（`stop`） | 停下，不再更新、不再送事件 | 靜音 | 全部停止，之後不再有新聲音 |
 | 切回比賽畫面（`scene main`，遊戲已露出） | 照常 | 恢復 | 照常 |
+| 導播手動切備援後再切回比賽畫面（`scene main`），遊戲沒有重新露出 | 比賽在背景繼續計時，不會自動露出 | 維持靜音 | 照常；要從 B4 重開（`goto_cue B4`，再 `release`）才會恢復 |
 
-緊急停止不能復原，要重新開頁。
+緊急停止後的復原（已實際走過）：
+
+1. 在 `server.py` 的終端機按 Ctrl+C，停止伺服器。
+2. 用同樣的參數重新啟動 `server.py`（`--script`、`--log`、`--voice`）。
+3. 在播出頁重新整理（F5），回到開始按鈕，再按開始。
+
+只重啟伺服器不夠：舊頁面還記得停止狀態與指令序號，會收到舊的 `stop` 又停下。只重新整理也不夠：伺服器的狀態仍是 `stopped`，開始與接手都會被拒絕（`started: false`、「已緊急停止」）。
 
 ## 重新載入時限
 
@@ -229,6 +237,9 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 ## 測試
 
 ```bash
+python tests/test_background_handback.py  # 背景分頁（不算沉默、不重開、通知一次、回前景從零算、背景超過導播逾時才等導播）；同一段比賽自動重開最多 2 次；交還後等 game_start 才算 5 秒、等開賽時限 20 秒；show.jsonl 寫入同一把鎖（多執行緒無壞行），17 項
+python tests/test_rehearse_fixes.py    # 語音缺檔進 voice_lines_failed（全部缺檔結束碼 1、只缺幾句列出檔名）；show.jsonl 壞行跳過並記數量，6 項
+python tests/test_runner_wiring.py     # 測試入口：每個測試檔的 unittest.main() 都在檔尾；直接執行 test_take.py、test_tree_monitor.py 會跑到全部類別，4 項
 python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start、導播重開到伺服器時限才失敗），58 項
 python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400，17 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤，3 項
@@ -243,11 +254,11 @@ python tests/test_runner_wiring.py  # 直接執行的測試檔會跑到所有測
 python tests/test_av_sync.py         # 音字量測：未配對、超出 0.12 秒、句數不足都判未過；零能量與低 NCC 不採用；空片段與 ffmpeg 逾時也有測試，11 項
 python tests/test_tree_monitor.py    # 連線監看：伺服器早退後仍保留外部端點與行程名稱；UDP 沒有遠端位址時寫明限制；查詢失敗不當成根行程結束；根行程不會是監看自己或 venv 啟動器，13 項
 python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，14 項
-python tests/test_playstate.py       # 開賽作廢（web/playstate.js）：重開中的開賽、700 毫秒計時、reload_game／緊急停止／備援或安全畫面／接手／重開失敗都作廢；遊戲前進計數（web/gameprogress.js）：update 或 render 丟例外、context 遺失都不前進；接線與接手送 takeover、停止後不出字幕、只靠 alive 延長沉默時間，12 項（node 情境）
+python tests/test_playstate.py       # 接線（alive 只在畫面前進時送、停止後遊戲凍住、停止後靜音的三處，各自改壞都會失敗；背景回報、開始時 resume 限時、立即字幕照長度）與開賽作廢（web/playstate.js）：重開中的開賽、700 毫秒計時、reload_game／緊急停止／備援或安全畫面／接手／重開失敗都作廢；遊戲前進計數（web/gameprogress.js）：update 或 render 丟例外、context 遺失都不前進；接線與接手送 takeover、停止後不出字幕、只靠 alive 延長沉默時間，17 項（含 node 情境）
 python tests/test_rehearse_audio.py  # 錄影聲音設定：回音消除、降噪、自動增益必須明確為 false，實際值不符就不通過（不開瀏覽器），7 項
 ```
 
-前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。測試檔可以平行執行（各檔直接 `python tests/test_*.py`，或 `python -m pytest`）；node 情境檔直接 `node tests/<名稱>_scenario.js web/<模組>.js`，需要帶 `web/*.js` 的路徑。
+前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。測試檔可以平行執行（各檔直接 `python tests/test_*.py`，或 `python -m pytest tests`，不要只打 `python -m pytest`，那會連 `rehearsal-local/analysis/out` 底下的舊副本一起收集）；node 情境檔直接 `node tests/<名稱>_scenario.js web/<模組>.js`，需要帶 `web/*.js` 的路徑。
 
 ## 彩排錄影
 
@@ -269,17 +280,17 @@ python tools/check_audio.py rehearsal-local/runs/a                              
 
 - 只有一個角色（貓耳主持人），沒有換角色流程。
 - 目前沒有接真實直播留言來源，觀眾提問只能用模擬注入。
-- 遊戲卡住的偵測看的是「畫面有沒有前進」（`web/gameprogress.js`）：一格只有在遊戲的更新跑完、同一格的 `world.render` 也跑完、而且 WebGL context 沒有遺失時才算前進；伺服器只用這個「alive」訊號延長沉默時間，遊戲的其他事件（吃到、撞牆等）不算，因為畫面凍住時更新還會送出它們；比賽結束事件仍會更新沉默時間。遊戲更新丟例外、畫面的 render 丟例外、context 遺失或凍住時都不前進，5 秒後視為卡住。倒數、暫停、結算、暖機與重開時更新和畫面都照跑，不會誤判。限制：播出頁必須在前景，瀏覽器會停掉背景分頁的畫面更新，遊戲也跟著停，會被當成卡住。
-- 緊急停止後不能復原：`stop` 會停下遊戲、靜音並停掉所有語音，直到重新開頁。
+- 遊戲卡住的偵測看的是「畫面有沒有前進」（`web/gameprogress.js`）：一格只有在遊戲的更新跑完、同一格的 `world.render` 也跑完、而且 WebGL context 沒有遺失時才算前進；伺服器只用這個「alive」訊號（與開賽的 `start`）延長沉默時間，遊戲的其他事件（吃到、撞牆等）不算，因為畫面凍住時更新還會送出它們；比賽結束事件仍會更新沉默時間。遊戲更新丟例外、畫面的 render 丟例外、context 遺失或凍住時都不前進，5 秒後視為卡住。倒數、暫停、結算、暖機與重開時更新和畫面都照跑，不會誤判。背景：播出頁切到背景時，瀏覽器停掉畫面更新，伺服器不把它當成卡住：背景期間不算沉默時間、不重開、場景不動，只通知導播一次（記為 `page_hidden`）。回到前景後沉默時間從零重算（`page_visible`）；沒有人接手就照常走。背景超過導播逾時（`wake_timeout_s`，預設 120 秒）就交給導播：進入等導播，導播沒接手再依 `giveup_cue` 收尾（與其他等導播的情況相同）。
+- 緊急停止後要照「緊急停止與安全畫面」的三步重新開始（重啟伺服器、重新整理播出頁、再按開始）；只做其中一步不會恢復。
 - 語音中斷：音訊在播到一半被系統中斷時，每句最長等「語音長度加 1 秒」就結束，並嘗試 `resume()`；救不回來就只出字幕，之後不補播舊句。只有假的音訊環境測試，真實裝置上的中斷沒有實測。
-- 重開還沒完成就交還：開賽會等重開完成（新遊戲載入、閘門放行）才開始；若重開一直沒完成，比賽不會開始，要導播重新下指令。等待中的開賽（以及已排好的 700 毫秒）會在新的 `reload_game`、緊急停止、切到備援或安全畫面、導播接手、重開失敗時作廢（`web/playstate.js`），之後才到的載入不會開賽。
+- 重開還沒完成就交還：開賽會等重開完成（新遊戲載入、閘門放行）才開始；若重開一直沒完成，比賽不會開始，要導播重新下指令。交還或重開後，沉默計時要等遊戲送來 `start` 才開始（5 秒）；等開賽最多 20 秒（`START_WAIT_S`，大於播出頁重開最長 11 秒加開賽延後），超過才算卡住並計入重開次數。重開逾時（`reload_timeout_s`）伺服器只記錄，不會通知播出頁。 已知未解：導播在重開途中立刻交還（不等回執）時，實測（2026-12-29，CPU 約 90%）重開沒有完成，比賽要等 20 秒後才被判卡住、再重開一次；HEAD（7c767a3）與本版的結果相同，所以這不是本版新增的問題，但「誤判為 0 次」的條件在這種情況下還沒達成（本機操作紀錄，不在版控內）。等待中的開賽（以及已排好的 700 毫秒）會在新的 `reload_game`、緊急停止、切到備援或安全畫面、導播接手、重開失敗時作廢（`web/playstate.js`），之後才到的載入不會開賽。
 - 重開換頁時的小聲響（約 0.04 秒、約 −50 dB）：來源是播出頁切鏡頭（`player.js` 的 `setupGame` 呼叫 `onCameraToggle`，`snake.html` 的 `Lh` 會 `Ze.unlock()` 並播 `playUI`，屬於遊戲的介面提示音）。備援畫面時遊戲增益已經是 0（`guardGameAudio` 在新的 AudioContext 連接時就把增益設為 0，`syncAudio` 之後也維持 0），所以這聲響在備援時不出聲。本機錄音量測（導播接手、備援、沒有人說話，送 `reload_game`）：換頁前後 12 秒與換頁前後 3 秒的最大值都是 −91 dB，沒有測到聲響。量測只涵蓋導播送出的重開，卡住觸發的重開走同一條 `reload_game` 與同一個備援靜音，但沒有分開量。
 - 預設主持人（`widgets/ai-host` 的 host.psd）的眨眼與眉毛動作會因圖層名稱改動而改變，合併前要看一次畫面。
 - 播出頁需要有硬體加速的瀏覽器，否則幀率太低，錄影會斷。
 - 語音：曉伊是 edge-tts（非官方介面）；能否用於公開或營利直播尚未確認，開播前要由主人決定。只用於本機彩排。
 - 語音只在開演前產檔。演出中若缺檔就靜音加字幕，不會臨時補產。
 - 待機台詞（`sudden.game_stall.idle`，選填）：只在本機腳本裡，公開範例與測試一律用合成句；等導播時於 F1、F2 之後輪播，接手、交還、stop 立刻切掉。沒有這個欄位就維持原本的備援畫面。
-- 字幕排隊：播出頁在上一句語音播放中收到新字幕時會等它播完才顯示，避免切掉語音（反應句如道具失敗、重開完成）。排隊的句子字幕與語音同時出現，但會比伺服器的計時晚，最長以上一句的長度為準。
+- 字幕排隊：播出頁在上一句語音播放中收到新字幕時會等它播完才顯示，避免切掉語音（反應句如道具失敗、重開完成）。排隊的句子字幕與語音同時出現，但會比伺服器的計時晚，最長以上一句的長度為準。 音訊中斷或沒有語音檔時，字幕立刻出現，但每句照原本長度顯示完才換下一句，不會一閃而過（`web/player.js` 的 `showSub`，`web/subaudio.js` 的 `onEnd(true)`）。開始演出時音訊恢復最多等 3 秒（`RESUME_MAX_S`），之後只出字幕、節目照開。
 - 音字同步：播出頁開演前用 Web Audio 把所有語音檔解碼到記憶體（`/api/voices`），開始演出時排程播放，不再臨時載入。舊版 (b) 有一句晚 0.47 秒，原因是遊戲開始時的載入與語音同時發生，已改為重開比賽延後 0.7 秒開始。
   - **更正**：先前寫的「0.008／0.009／0.01 秒」是播放紀錄與字幕時間的差，不是影片裡的音字差，不能當作成片同步的證據。
   - 成片量測（`tools/av_sync.py`，只讀 mp4；字幕第一格對上該句語音在影片中的聲音起點）：

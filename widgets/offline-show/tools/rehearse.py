@@ -25,6 +25,7 @@ import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright  # noqa: E402
+from showlog import read_show_log  # noqa: E402
 
 HERE = Path(__file__).resolve().parents[1]
 RUNS = HERE / 'rehearsal-local' / 'runs'
@@ -126,8 +127,14 @@ def voice_timeline(logs, to_video, trim):
     to_video 把瀏覽器時鐘（毫秒）換成錄影時間（相對錄影開始）；trim 是裁掉的開頭秒數。"""
     rows, failed = [], []
     for i, x in enumerate(logs):
+        if x.get('kind') != 'voice':
+            continue
+        # 缺檔或音訊沒啟動：只會記到 error／blocked，從來沒有 audible，要直接算失敗（否則全部缺檔也會被當成成功）
+        if x.get('phase') in ('error', 'blocked'):
+            failed.append({'name': x['name'], 'phase': x['phase']})
+            continue
         # audible：排程估計的實際出聲（新版）；start：舊版 HTMLAudio 的 onplay（舊紀錄仍可讀）
-        if x.get('kind') != 'voice' or x.get('phase') not in ('audible', 'start'):
+        if x.get('phase') not in ('audible', 'start'):
             continue
         name = x['name']
         end = next((y for y in logs[i + 1:] if y.get('kind') == 'voice' and y.get('name') == name
@@ -563,7 +570,10 @@ def run(a):
             srv.kill()
         time.sleep(0.2)
     # 開錄前就不合格時還沒有任何紀錄（show.jsonl 不存在）：照空紀錄處理，結果仍寫入 result.json
-    logs = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines() if l.strip()] if log.exists() else []
+    logs, bad_lines = read_show_log(log) if log.exists() else ([], 0)
+    result['show_bad_lines'] = bad_lines   # 壞行跳過並記數量（寫入已加鎖；這裡只是防線）
+    if bad_lines:
+        print(f'show.jsonl 有 {bad_lines} 行壞掉，已跳過', file=sys.stderr)
     flow = flow_problems(a.plan, logs)
     result['flow_missing'] = flow
     if flow:

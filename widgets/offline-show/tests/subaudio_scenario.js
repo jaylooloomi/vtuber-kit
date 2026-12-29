@@ -250,6 +250,18 @@ async function run(name, fn) {
     assert.strictEqual(w.ctx.lastSrc.dest.gain.value, 1, 'unmuted voice must be audible');
   });
 
+  await run('instant_fallback_end_is_marked', async () => {
+    const w = makeWorld();
+    let flag = 'unset';
+    w.api.play(null, { onCaption: () => {}, onEnd: (instant) => { flag = instant; } });
+    w.advance(0.01);
+    assert.strictEqual(flag, true, 'no-voice fallback must tell the caller it ended instantly');
+    let flag2 = 'unset';
+    w.api.play('bad.mp3', { onCaption: () => {}, onEnd: (instant) => { flag2 = instant; } });
+    w.advance(0.01);
+    assert.strictEqual(flag2, true, 'missing-audio fallback must tell the caller it ended instantly');
+  });
+
   const bad = Object.entries(cases).filter(([, v]) => v !== 'ok');
   process.stdout.write(JSON.stringify(cases));
   process.exit(bad.length ? 1 : 0);

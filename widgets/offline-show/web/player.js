@@ -4,6 +4,7 @@
   'use strict';
   const $ = (id) => document.getElementById(id);
   const now = () => performance.now() / 1000;
+  const RESUME_MAX_S = 3;       // 開始演出時音訊恢復最多等這麼久（秒）；resume() 沒回應就只出字幕
   const FAULT = { game_freeze: false, reload_fail: false, prop_no_receipt: false };
   window.__FAULT = FAULT;
   let seq = 0, capTimer = 0, talkUntil = 0, mood = 'calm', moodAt = 0, hb = 0, pendingReload = null;
@@ -90,16 +91,23 @@
   // 字幕排隊：上一句的語音還在播時，新字幕等它播完才開始（不切掉語音、不重疊）
   let subQueue = [];
   let curVoice = null;      // 目前這句的 handle（SubAudio.play 回傳）
+  let capAt = 0, capDur = 0;   // 目前字幕開始的時刻與長度（秒）：立刻出現的字幕要照原本長度顯示
   function showCaption(d) {
     if (stopped) return;   // 緊急停止後不再出現字幕（遲到的語音起播回呼也一樣）
+    capAt = now(); capDur = d.duration || 4;
     caption(d.text, d.mood, d.duration);
     requestAnimationFrame(() => logVoice(d.voice, 'paint'));
   }
   function showSub(d) {
     if (stopped) return;
+    const finish = (h) => { if (curVoice === h) curVoice = null; drainSubs(); };
     const h = SubAudio ? SubAudio.play(d.voice || null, {
       onCaption: () => showCaption(d),
-      onEnd: () => { if (curVoice === h) curVoice = null; drainSubs(); },
+      // instant：字幕是立刻出現的（沒有語音或音訊不通）。等它照原本長度顯示完才換下一句，不能一閃而過
+      onEnd: (instant) => {
+        if (instant === true) { const left = capAt + capDur - now(); if (left > 0) { setTimeout(() => finish(h), left * 1000); return; } }
+        finish(h);
+      },
     }) : null;
     if (!h) { showCaption(d); return; }
     curVoice = h;
@@ -355,6 +363,10 @@
 
   // 每秒送一次「還活著」，但只在遊戲更新有前進時送：遊戲丟例外或凍住時，伺服器會看到沉默超過 5 秒。
   // 倒數、暫停、結算、暖機、重開時遊戲的更新照跑，所以不會誤判。
+  // 播出頁在背景（分頁切走）：背景期間瀏覽器不再排畫面，比賽沒有前進，回報給引擎（不算沉默、不重開，只通知導播）
+  const reportVisibility = () => post('/api/game', { name: document.hidden ? 'hidden' : 'visible', data: {} });
+  document.addEventListener('visibilitychange', reportVisibility);
+  if (document.hidden) reportVisibility();
   let aliveSent = -1;
   setInterval(() => {
     if (!matchOn || !G || stopped || progress() === aliveSent) return;
@@ -459,7 +471,10 @@
   $('start').onclick = async () => {
     $('start').hidden = true;
     const c = getCtx();
-    if (c && c.state !== 'running') { try { await c.resume(); } catch (e) { /* 沒有音訊就走退路（字幕照常） */ } }
+    // 音訊恢復最多等 RESUME_MAX_S 秒：resume() 永不回應也不能擋住開演（之後只出字幕）
+    if (c && c.state !== 'running') {
+      try { await Promise.race([c.resume(), new Promise((r) => setTimeout(r, RESUME_MAX_S * 1000))]); } catch (e) { /* 沒有音訊就走退路（字幕照常） */ }
+    }
     await post('/api/start', {});
   };
   $('game').addEventListener('load', setupGame);

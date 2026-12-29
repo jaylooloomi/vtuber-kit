@@ -18,7 +18,7 @@ class SubAudioBehaviourTests(unittest.TestCase):
         failed = {k: v for k, v in res.items() if v != 'ok'}
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(failed, {}, failed)
-        self.assertEqual(len(res), 14)
+        self.assertEqual(len(res), 15)
 
 
 class SubAudioWiringTests(unittest.TestCase):

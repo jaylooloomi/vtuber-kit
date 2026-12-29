@@ -27,6 +27,8 @@ LEASE_CMDS = WHITELIST - {'take', 'stop'}
 PAGE_RELOAD_MAX_S = 11       # 播出頁：說話 6 + 清字幕保險 1 + 載入 3 + 畫面順暢 1（web/reloadgate.js 的 LIMITS 加總；測試對照）
 RELOAD_WAIT_DEFAULT_S = 14   # 伺服器等播出頁的重開回執（腳本 game_stall.reload_timeout_s 沒寫時用這個）
 CMD_TIMEOUT_DEFAULT_S = 30   # 導播指令逾時（仍是 accepted 的指令，最後的保險）
+START_WAIT_S = 20            # 等遊戲 game_start 的時限：交還或重開後，播出頁最長 11 秒（含開賽延後）才會開賽，超過才當成卡住
+RELOAD_CAP = 2              # 同一段比賽自動重開的上限；第 3 次卡住停在備援並通知導播（導播 release 或下一段比賽才歸零）
 DEFAULT_LINE_S = 4.0
 VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
 VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
@@ -72,6 +74,7 @@ class Show:
         self.ask = ask
         self.log_path = Path(log_path) if log_path else None
         self.lock = threading.RLock()
+        self._file_lock = threading.Lock()   # show.jsonl 只在這裡寫，請求執行緒與引擎執行緒寫入不交錯
         self._tick_errors = 0
         self._game_start_logged = False
         self.lease_ttl = lease_ttl
@@ -80,6 +83,9 @@ class Show:
         if not PAGE_RELOAD_MAX_S < self.reload_wait < self.cmd_timeout:
             raise ValueError(f'重新載入時限不一致：播出頁最長 {PAGE_RELOAD_MAX_S} 秒、伺服器等待 {self.reload_wait:g} 秒、'
                              f'導播指令逾時 {self.cmd_timeout:g} 秒，需要 播出頁 < 伺服器 < 導播')
+        if not PAGE_RELOAD_MAX_S + 1 < START_WAIT_S < self.cmd_timeout:
+            raise ValueError(f'等開賽時限不一致：播出頁重開最長 {PAGE_RELOAD_MAX_S} 秒（另加開賽延後），'
+                             f'等開賽 {START_WAIT_S:g} 秒，導播指令逾時 {self.cmd_timeout:g} 秒')
         self.wake_timeout = wake_timeout if wake_timeout is not None else self.sud.get('game_stall', {}).get('wake_timeout_s', 120)
         self.phase = 'ready'          # ready / running / held / waiting_director / director / paused / stopped / ending
         self.controller = 'program'
@@ -91,6 +97,9 @@ class Show:
         self.last_safe = self.order[0]
         self.scene = None
         self.match = {'active': False, 'last_event': 0.0, 'result': None}
+        self.page = {'hidden': False, 'since': None, 'n': 0}   # 播出頁是否在背景（web/player.js 回報 hidden／visible）
+        self.seg_reloads = 0          # 同一段比賽已自動重開的次數（RELOAD_CAP）
+        self.seg_cue = None           # 目前這一段比賽的開賽 cue；重開跳回同一個 cue 不算新的一段
         self.held = None
         self.pending_game = None      # 等待中的遊戲觸發事件（例如 tenSeconds），由 on_game 的 cue 取用
         self.resume_cue = None        # goto_cue 設定的接回點；release 沒指定 --to 時用它
@@ -132,8 +141,10 @@ class Show:
         if len(self.events_log) > 5000:
             del self.events_log[:1000]
         if self.log_path:
-            with self.log_path.open('a', encoding='utf-8') as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+            line = json.dumps(rec, ensure_ascii=False) + '\n'
+            with self._file_lock:
+                with self.log_path.open('a', encoding='utf-8') as f:
+                    f.write(line)
         return rec
 
     def _find_start_cursor(self):
@@ -240,7 +251,12 @@ class Show:
         if cue.get('safe'):
             self.last_safe = cid
         if cue.get('start_match'):
-            self.match = {'active': True, 'last_event': now, 'result': None}
+            # 還沒收到 game_start 前不計沉默時間（交還或重開後，頁面要先載入）；start 才開始算 stall_s
+            self.match = {'active': True, 'last_event': now, 'result': None,
+                          'started': False, 'began': now}
+            if cid != self.seg_cue:       # 進到下一段比賽：重開次數歸零；重開跳回同一段的開賽點不歸零
+                self.seg_cue = cid
+                self.seg_reloads = 0
             self._game_start_logged = False   # 新的一場：下一次 start 才記一筆
             self._send('start_match', now)
             self._log('match_start', cue=cid)
@@ -358,10 +374,19 @@ class Show:
         if self.phase == 'running':
             self.show_time += dt
             self._emit_due(now)
-            if self.phase == 'running' and self.match['active']:
-                stall_s = self.sud.get('game_stall', {}).get('stall_s', 5)
-                if now - self.match['last_event'] > stall_s:
-                    self._start_stall(now)
+            if self.page['hidden'] and self.phase == 'running' and self.match['active']:
+                # 播出頁在背景：不算沉默、不重開；背景超過導播逾時（wake_timeout）才交給導播
+                if now - self.page['since'] > self.wake_timeout:
+                    self._log('event', kind='page_hidden_timeout', hidden_s=round(now - self.page['since'], 1))
+                    self._await_director(now, {'event': f"hidden-{self.page['n']}"})
+            elif self.phase == 'running' and self.match['active']:
+                if not self.match.get('started', True):
+                    if now - self.match.get('began', now) > START_WAIT_S:
+                        self._start_stall(now)
+                else:
+                    stall_s = self.sud.get('game_stall', {}).get('stall_s', 5)
+                    if now - self.match['last_event'] > stall_s:
+                        self._start_stall(now)
         if self.held:
             self._tick_held(now)
         if self.phase == 'waiting_director' and self.held is None:
@@ -443,7 +468,13 @@ class Show:
         self.stall_n += 1
         event_id = f'stall-{self.stall_n}-{self.cue_id}'
         g = self.sud.get('game_stall', {})
-        self._log('event', kind='game_stall', event_id=event_id)
+        self._log('event', kind='game_stall', event_id=event_id, reloads_in_segment=self.seg_reloads)
+        if self.seg_reloads >= RELOAD_CAP:
+            # 同一段已重開到上限：停在備援、通知導播，不再自動重開
+            self._log('event', kind='reload_cap', event_id=event_id, cap=RELOAD_CAP)
+            self._subtitle(g.get('first', PLACEHOLDER), now)
+            self._await_director(now, {'event': event_id, 'reload': None})
+            return
         self.held = {'kind': 'stall', 'event': event_id, 'stage': 'f1', 'until': now,
                      'reload': None, 'ref': None}
         self.phase = 'held'
@@ -496,6 +527,7 @@ class Show:
                 self._resume(now)
 
     def _send_reload(self, now, h):
+        self.seg_reloads += 1
         timeout = self.reload_wait
         def done(t, h=h):
             if self.held is h: h['reload'] = 'done'
@@ -739,6 +771,7 @@ class Show:
         self._idle_stop(now, 'release')
         self.lease = None
         self.controller = 'program'
+        self.seg_reloads = 0          # 導播交還：重開次數歸零
         self._handover('director', 'program', str(payload.get('reason') or '導播交還')[:80], now)
         self.scene = None
         # 接回點：release 指定的 --to；否則是導播最後 goto_cue 的 cue；都沒有就回上一個安全 cue
@@ -834,6 +867,25 @@ class Show:
             # 在畫面凍住、只有更新還在跑時也會出現，不能用來延長沉默時間
             if (self.match['active'] and name == 'alive') or name == 'matchEnd':
                 self.match['last_event'] = now
+            if name == 'hidden':   # 播出頁切到背景：不算沉默，通知導播一次（同一段背景只一次）
+                if not self.page['hidden']:
+                    self.page.update(hidden=True, since=now)
+                    self.page['n'] += 1
+                    self._log('page_hidden', n=self.page['n'])
+                    # 直接通知外部（不經值班）：值班只在 waiting_director 才會醒，背景期間程式仍是 running
+                    eid = f"background-{self.page['n']}"
+                    self.woken.add(eid)
+                    ok = self.wake_fn(eid)
+                    self._log('wake', event_id=eid, sent=bool(ok), method='external',
+                              note='播出頁在背景：通知導播，不切場景、不重開')
+                return {'ok': True}
+            if name == 'visible':  # 回到前景：沉默從零重新算；沒有人接手就照常走
+                if self.page['hidden']:
+                    self.page.update(hidden=False, since=None)
+                    if self.match['active']:
+                        self.match['last_event'] = now
+                    self._log('page_visible', n=self.page['n'])
+                return {'ok': True}
             if name == 'matchEnd':
                 w = {0: 'p1', 1: 'p2'}.get(data.get('winner'), data.get('winner'))
                 margin = int(data.get('margin') or 0)
@@ -851,6 +903,8 @@ class Show:
                     self._start_stall(now)
                 return {'ok': True, 'fallback': True}
             if name == 'start':
+                if self.match['active']:
+                    self.match['started'] = True   # 開賽後才開始算沉默時間
                 self.match['last_event'] = now
                 if not self._game_start_logged:   # 每場只記一筆（前端可能送兩次）
                     self._game_start_logged = True

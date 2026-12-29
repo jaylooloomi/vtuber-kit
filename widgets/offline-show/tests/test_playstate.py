@@ -75,6 +75,34 @@ class WiringTests(unittest.TestCase):
     def test_alive_uses_progress(self):
         block_alive = block(self.js, '  let aliveSent')
         self.assertIn('progress()', block_alive)
+        # 畫面不前進就不送 alive（改回固定每秒送，就會把凍住的遊戲當成沒卡住）
+        self.assertIn('progress() === aliveSent', block_alive)
+        self.assertIn('stopped', block_alive)
+
+    def test_stop_freezes_game_progress(self):
+        body = block(self.js, '    g.update = (PROG')
+        self.assertIn('FAULT.game_freeze || stopped', body)   # 緊急停止後遊戲不前進（不只是靜音）
+
+    def test_stop_mutes_voice_and_game(self):
+        sync = block(self.js, '  function syncAudio')
+        self.assertIn('SubAudio.setMuted(stopped)', sync)     # 停止後語音靜音（拿掉這行就會出聲）
+
+    def test_background_reported_to_engine(self):
+        self.assertIn("document.addEventListener('visibilitychange', reportVisibility)", self.js)
+        self.assertIn("name: document.hidden ? 'hidden' : 'visible'", self.js)
+        self.assertIn('if (document.hidden) reportVisibility()', self.js)   # 一開頁就在背景也要回報
+
+    def test_resume_at_start_is_time_limited(self):
+        i = self.js.index("  $('start').onclick")
+        start = self.js[i:i + 500]
+        self.assertIn('RESUME_MAX_S', start)
+        self.assertIn('Promise.race', start)
+
+    def test_instant_captions_hold_their_length(self):
+        self.assertIn('onEnd: (instant) =>', self.js)
+        self.assertIn('instant === true', self.js)
+        sub = open(HERE / 'web' / 'subaudio.js', encoding='utf-8').read()
+        self.assertGreaterEqual(sub.count('cb.onEnd(true)'), 2)
 
     def test_start_handled_by_playstate(self):
         self.assertNotIn('startWanted', self.js)

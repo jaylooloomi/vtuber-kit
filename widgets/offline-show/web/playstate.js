@@ -12,7 +12,7 @@
     let timer = null;       // 已排好的 700 毫秒計時
     let epoch = 0;          // 每次作廢就加一；計時器只認自己排好時的那一代
     let closed = false;     // 緊急停止後不再開賽（只有重新開頁才解除，頁面本身不會重新開）
-    let dead = false;       // 重開失敗或逾時：在下一次 reload_game 之前不開賽
+    let dead = false;       // 重開失敗（伺服器回報或頁面模擬失敗）：在下一次 reload_game 之前不開賽；重開逾時伺服器不通知頁面，由等待中的開賽與 takeover 處理
 
     function clear() {
       if (timer !== null) { deps.clearTimer(timer); timer = null; }
