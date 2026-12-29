@@ -294,6 +294,45 @@ class PageOwnerTests(unittest.TestCase):
         self.srv.page['last'] -= 80                # 背景 75 秒逾時，沒有再心跳
         self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True}, '原播出頁逾時後接手，不用重新整理')
 
+    def test_loading_page_survives_six_seconds_without_heartbeat(self):
+        """播出頁還在載入（人物、遊戲）時主執行緒忙碌，前景 6 秒沒心跳不算離開，後開的頁不能擠掉它。"""
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.assertFalse(self.srv.page['loaded'], '登記後是載入中')
+        self.srv.page['last'] -= 6
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'wait'}, '載入中 6 秒沒心跳：不接手')
+
+    def test_loading_page_taken_over_after_thirty_seconds(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.srv.page['last'] -= 31
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True}, '載入中超過 30 秒沒心跳：可以接手')
+
+    def test_loaded_page_returns_to_five_second_rule(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.assertEqual(self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False, 'loaded': True})[0], 200)
+        self.assertTrue(self.srv.page['loaded'], '心跳帶上已載入，伺服器記下')
+        self.srv.page['last'] -= 6
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True}, '已載入後 5 秒沒心跳就接手')
+
+    def test_loaded_flag_never_goes_back_to_loading(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False, 'loaded': True})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False, 'loaded': False})
+        self.assertTrue(self.srv.page['loaded'], '同一次載入只會從載入中變成已載入')
+
+    def test_reload_starts_loading_again_with_new_page_identity(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False, 'loaded': True})
+        self.req('POST', '/api/page', {'pid': 'A', 'release': True})          # 重新整理：舊頁先讓位
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'C'})[1], {'owner': True})
+        self.assertFalse(self.srv.page['loaded'], '新的頁面載入重新從載入中開始')
+
+    def test_loading_page_in_background_keeps_seventy_five_seconds(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': True})
+        self.srv.page['last'] -= 40
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'wait'}, '背景仍是 75 秒寬限')
+
     def test_next_directives_need_owner_pid(self):
         self.req('POST', '/api/page', {'pid': 'A'})
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
@@ -363,7 +402,8 @@ class PageOwnerTests(unittest.TestCase):
 
     def test_stale_foreground_owner_is_replaced_but_background_owner_gets_longer_grace(self):
         self.req('POST', '/api/page', {'pid': 'A'})
-        self.srv.page['last'] -= 6                 # 前景 6 秒沒心跳：視為離開
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': False, 'loaded': True})   # 已載入：前景 5 秒規則
+        self.srv.page['last'] -= 6                 # 前景已載入後 6 秒沒心跳：視為離開
         self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True})
         self.srv.page['hidden'] = True
         self.srv.page['last'] -= 30                # 背景 30 秒：還在寬限內

@@ -22,7 +22,7 @@
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
 | `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 70 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，輸出放在 `rehearsal-local/runs/<名稱>.monitor/`（在 `runs/<名稱>` 外面，錄影的同名重跑不會搬走它）。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險（29 個檔，共 349 項；含以 node 執行的情境） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險（29 個檔，共 355 項；含以 node 執行的情境） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 安裝（工具用）
@@ -120,6 +120,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 - 先到先得：沒有播出頁時，第一個登記的頁面成為播出頁。之後開的頁面是預覽頁，畫面寫「已有另一個播出頁，這一頁不播出」，不載入遊戲與主持人、不出聲、沒有開始鈕。
 - 預覽頁不會自己升級：新頁在載入後的 15 秒內，若原播出頁還沒逾時，每秒重試登記；之後就維持預覽，要關掉另一頁再重新整理。
 - 讓位：舊頁關閉或重新整理時送出讓位（keepalive）。若沒有收到讓位，前景頁 5 秒沒心跳、背景頁 75 秒沒心跳就視為離開，新頁可以登記。
+- 載入中的寬限：頁面還在載入（人物或遊戲尚未都就緒、也沒有走退路）時，前景頁 30 秒沒心跳才視為離開；載入完成後心跳帶上「已載入」，之後回到前景 5 秒。背景仍是 75 秒。重新整理是新的頁面載入，重新從載入中開始。
 - 換成新的播出頁後，背景狀態以新頁為準。
 
 ## 喚醒導播
@@ -256,7 +257,7 @@ python tests/test_background_handback.py  # 背景分頁（不算沉默、不重
 python tests/test_rehearse_fixes.py    # 語音缺檔進 voice_lines_failed（全部缺檔結束碼 1、只缺幾句列出檔名）；show.jsonl 壞行跳過並記數量，6 項
 python tests/test_runner_wiring.py     # 測試入口：每個測試檔的 unittest.main() 都在檔尾；直接執行 test_take.py、test_tree_monitor.py 會跑到全部類別，4 項
 python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start、導播重開到伺服器時限才失敗），58 項
-python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時），23 項
+python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時、載入中寬限 30 秒與已載入後 5 秒），35 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤，3 項
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）；背景時 watch 只回報一次 page_background、不接手
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過

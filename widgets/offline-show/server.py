@@ -76,7 +76,8 @@ def _audit(event, args):
 
 
 PAGE_ROUTES = ('/api/game', '/api/heartbeat', '/api/start', '/api/voice', '/api/ack')
-PAGE_FG_STALE_S = 5.0    # 前景頁 5 秒沒心跳就視為離開
+PAGE_FG_STALE_S = 5.0    # 前景頁（已載入）5 秒沒心跳就視為離開
+PAGE_LOADING_FG_S = 30.0 # 載入中的前景頁：人物與遊戲載入時主執行緒會忙碌，寬限 30 秒（載入完成後回到 5 秒）
 PAGE_BG_STALE_S = 75.0   # 背景分頁的計時器可能被降到每分鐘一次，所以背景頁寬限 75 秒
 
 
@@ -87,7 +88,7 @@ def page_is_owner(srv, d):
 
 def page_claim(srv, d):
     """播出頁登記（先到先得，整段在 srv.page_lock 內完成）。
-    成功：沒有播出頁、原播出頁已讓位，或它逾時（前景 5 秒、背景 75 秒沒心跳）。
+    成功：沒有播出頁、原播出頁已讓位，或它逾時（前景已載入 5 秒、前景載入中 30 秒、背景 75 秒沒心跳）。
     被拒：記下這個新頁被拒的時間。之後若原播出頁送過心跳（代表還活著）回 preview，新頁停止重試；
     原播出頁一直沒有心跳就回 wait，新頁繼續重試到它逾時再接手。release=true 表示舊頁讓位（pagehide）。"""
     pid = str(d.get('pid', ''))[:64]
@@ -104,7 +105,10 @@ def page_claim(srv, d):
             return {'owner': True}
         hidden = bool(d.get('hidden'))
         if cur is not None:
-            limit = PAGE_BG_STALE_S if cur.get('hidden') else PAGE_FG_STALE_S
+            if cur.get('hidden'):
+                limit = PAGE_BG_STALE_S
+            else:
+                limit = PAGE_FG_STALE_S if cur.get('loaded') else PAGE_LOADING_FG_S
             if now - cur['last'] <= limit:
                 denied = srv.page_denied.get(pid)
                 if denied is None:
@@ -114,7 +118,7 @@ def page_claim(srv, d):
                     return {'owner': False, 'reason': 'preview'}   # 原播出頁被拒後還送過心跳：還活著
                 return {'owner': False, 'reason': 'wait'}
         srv.page_denied.pop(pid, None)
-        srv.page = {'pid': pid, 'last': now, 'hidden': hidden}
+        srv.page = {'pid': pid, 'last': now, 'hidden': hidden, 'loaded': False}   # 每次頁面載入（含重新整理）都從載入中開始
         srv.show.heartbeat(hidden=hidden)   # 換成新的播出頁：背景狀態以新頁為準
         return {'owner': True}
 
@@ -270,6 +274,8 @@ def make_handler(srv):
                         srv.page['last'] = time.monotonic()
                         if 'hidden' in d:
                             srv.page['hidden'] = bool(d.get('hidden'))
+                        if d.get('loaded'):
+                            srv.page['loaded'] = True   # 只會從載入中變成已載入，同一次載入不會變回去
                 if not owner:
                     # 不是目前播出頁（預覽頁、舊頁、或沒帶代號）：一律不採用
                     return self._send(409, {'error': 'not_owner'})
