@@ -647,4 +647,9 @@ if __name__ == '__main__':
                     help='刻意測失敗的情境（例如重開兩次都失敗的對照）：失敗時退出碼 2，通過時退出碼 1；預設不加，失敗一律退出碼 1')
     ns_args = ns.parse_args()
     res = run(ns_args)
+    missed = res.get('voice_lines_failed') or []
+    if missed and res.get('run_status') == 'ok':
+        # 只缺幾句（仍有句子播出）：結束碼照常，收尾提醒寫出缺幾句，不要悄悄當成完整
+        print(f'提醒：{len(missed)} 句語音缺檔或未出聲，已列在 result.json 的 voice_lines_failed：'
+              + '、'.join(str(m.get('name')) for m in missed), file=sys.stderr)
     sys.exit(exit_code(res['run_status'], ns_args.expect_failure))
