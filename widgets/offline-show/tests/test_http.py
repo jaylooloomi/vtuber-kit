@@ -4,6 +4,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -22,6 +23,20 @@ def free_port():
     return p
 
 
+TEST_PID = 'test-page'
+GATED_ROUTES = ('/api/game', '/api/heartbeat', '/api/start', '/api/voice', '/api/ack')
+
+
+def with_pid(method, path, body):
+    """測試用：把 gated 路由的請求補上目前播出頁的代號（真的頁面會自己帶）。"""
+    if method == 'POST' and path in GATED_ROUTES and isinstance(body, dict) and 'pid' not in body:
+        return dict(body, pid=TEST_PID)
+    return body
+
+
+def make_owner(srv):
+    srv.page = {'pid': TEST_PID, 'last': time.monotonic(), 'hidden': False}
+
 class HttpTests(unittest.TestCase):
     def setUp(self):
         # 每個測試用新的伺服器，避免 stop 之類的指令互相影響
@@ -30,6 +45,7 @@ class HttpTests(unittest.TestCase):
         self.log.parent.mkdir(parents=True, exist_ok=True)
         self.srv, self.httpd = SRV.build(self.port, str(EXAMPLE), str(self.log), sim=True, fake_model=True)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        make_owner(self.srv)
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -38,6 +54,7 @@ class HttpTests(unittest.TestCase):
 
     def req(self, method, path, body=None, headers=None, host=None):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        body = with_pid(method, path, body)
         h = {'Host': host or f'127.0.0.1:{self.port}'}
         if body is not None:
             h['Content-Type'] = 'application/json'
@@ -187,6 +204,7 @@ class StaticAndWatchTests(unittest.TestCase):
         self.log.parent.mkdir(parents=True, exist_ok=True)
         self.srv, self.httpd = SRV.build(self.port, str(EXAMPLE), str(self.log), sim=True, fake_model=True)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        make_owner(self.srv)
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -221,12 +239,12 @@ class StaticAndWatchTests(unittest.TestCase):
         self.assertEqual(self.srv.show.state()['watch']['state'], 'standby')
 
 
-class BadTypeTests(unittest.TestCase):
-    """驗收：Content-Length、seq、ms 型別錯誤要回 400，不可斷線不回應。獨立伺服器，不重跑 HttpTests。"""
+class PageOwnerTests(unittest.TestCase):
+    """播出頁代號：先到先得；預覽頁與舊頁的請求不採用；讓位、逾時、沒有代號。"""
 
     def setUp(self):
         self.port = free_port()
-        self.log = HERE / 'rehearsal-local' / 'logs' / f'test-badtype-{self.port}.jsonl'
+        self.log = HERE / 'rehearsal-local' / 'logs' / f'test-page-{self.port}.jsonl'
         self.log.parent.mkdir(parents=True, exist_ok=True)
         self.srv, self.httpd = SRV.build(self.port, str(EXAMPLE), str(self.log), sim=True, fake_model=True)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -236,8 +254,71 @@ class BadTypeTests(unittest.TestCase):
         self.httpd.server_close()
         self.log.unlink(missing_ok=True)
 
+    def req(self, method, path, body=None):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        h = {'Host': f'127.0.0.1:{self.port}', 'Content-Type': 'application/json', 'X-Show-Control': '1'}
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        raw = json.loads(r.read() or b'{}')
+        c.close()
+        return r.status, raw
+
+    def test_first_claim_owns_second_is_preview_and_events_are_refused(self):
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'A'})[1], {'owner': True})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': False, 'reason': 'other_page'})
+        self.assertEqual(self.req('POST', '/api/game', {'pid': 'B', 'name': 'alive'})[0], 409, '預覽頁的事件不採用')
+        self.assertEqual(self.req('POST', '/api/game', {'pid': 'A', 'name': 'alive'})[0], 200)
+        self.assertEqual(self.req('POST', '/api/heartbeat', {'pid': 'B', 'hidden': True})[0], 409, '預覽頁的心跳不採用')
+        self.assertFalse(self.srv.show.state()['page']['hidden'], '預覽頁不能改播出頁的背景狀態')
+
+    def test_missing_or_unknown_pid_is_refused_everywhere(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.assertEqual(self.req('POST', '/api/page', {})[1], {'owner': False, 'reason': 'no_pid'})
+        for path, body in [('/api/game', {'name': 'alive'}), ('/api/heartbeat', {}), ('/api/start', {}),
+                           ('/api/voice', {'name': 'v0001.mp3', 'phase': 'sub', 'ms': 1}), ('/api/ack', {'seq': 1, 'status': 'done'})]:
+            self.assertEqual(self.req('POST', path, body)[0], 409, path)
+
+    def test_release_on_pagehide_lets_new_page_claim(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'A', 'release': True})[1], {'owner': False, 'released': True})
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True})
+
+    def test_stale_foreground_owner_is_replaced_but_background_owner_gets_longer_grace(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.srv.page['last'] -= 6                 # 前景 6 秒沒心跳：視為離開
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B'})[1], {'owner': True})
+        self.srv.page['hidden'] = True
+        self.srv.page['last'] -= 30                # 背景 30 秒：還在寬限內
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'C'})[1], {'owner': False, 'reason': 'other_page'})
+
+    def test_claim_by_new_page_takes_over_background_state(self):
+        self.req('POST', '/api/page', {'pid': 'A'})
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'hidden': True})
+        self.srv.page['last'] -= 80                # 背景頁超過 75 秒才算離開
+        self.assertEqual(self.req('POST', '/api/page', {'pid': 'B', 'hidden': False})[1], {'owner': True})
+        self.assertFalse(self.srv.show.state()['page']['hidden'], '換成新的播出頁後，背景狀態以新頁為準')
+
+
+class BadTypeTests(unittest.TestCase):
+    """驗收：Content-Length、seq、ms 型別錯誤要回 400，不可斷線不回應。獨立伺服器，不重跑 HttpTests。"""
+
+    def setUp(self):
+        self.port = free_port()
+        self.log = HERE / 'rehearsal-local' / 'logs' / f'test-badtype-{self.port}.jsonl'
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.srv, self.httpd = SRV.build(self.port, str(EXAMPLE), str(self.log), sim=True, fake_model=True)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        make_owner(self.srv)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.log.unlink(missing_ok=True)
+
     def req(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        body = with_pid(method, path, body)
         h = {'Host': f'127.0.0.1:{self.port}', 'Content-Type': 'application/json'}
         h.update(headers or {})
         data = json.dumps(body).encode('utf-8') if body is not None else None

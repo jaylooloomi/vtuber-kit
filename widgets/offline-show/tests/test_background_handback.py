@@ -46,11 +46,19 @@ class NotifyVsWakeTests(unittest.TestCase):
         self.assertEqual(self.h.notices, [], '停止後切背景不提醒導播')
         self.assertEqual(self.h.wakes, [])
 
-    def test_background_never_calls_wake_even_after_long_hidden(self):
+    def test_background_under_timeout_never_wakes_and_keeps_control(self):
         self.h.show.game_event('hidden')
-        self.h.step(30)
-        self.assertEqual(self.h.wakes, [], '背景不會呼叫喚醒，控制權不變')
+        self.h.step(30)   # 未超過 120 秒：只提醒，不喚醒
+        self.assertEqual(self.h.wakes, [], '背景未超過導播逾時，不呼叫喚醒，控制權不變')
         self.assertEqual(self.h.show.phase, 'running')
+
+    def test_background_over_timeout_waits_director_and_wakes_once_with_real_event_id(self):
+        self.h.show.game_event('hidden')
+        self.h.step(130)   # 超過 120 秒：進入等導播，喚醒剛好一次
+        self.assertEqual(self.h.show.phase, 'waiting_director')
+        self.assertEqual(len(self.h.wakes), 1, '超過逾時只喚醒一次')
+        self.assertFalse(self.h.wakes[0].startswith('background-'), '代號不可是 background-，否則假導播會忽略真的接手')
+        self.assertEqual(self.h.wakes[0], 'hidden-1')
 
 
 class TwoStartPointsTests(unittest.TestCase):
@@ -64,6 +72,50 @@ class TwoStartPointsTests(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             E.Show(data, clock=lambda: 0.0)
         self.assertIn('開賽點', str(cm.exception))
+
+
+class FrozenClockAndDeferredReloadTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        self.h.show.start()
+        self.h.alive = False
+        in_match(self.h)
+
+    def test_show_time_stops_while_hidden_and_resumes_on_front(self):
+        self.h.step(1)
+        t0 = self.h.show.show_time
+        self.h.show.game_event('hidden')
+        self.h.step(30)
+        self.assertAlmostEqual(self.h.show.show_time, t0, places=3, msg='背景期間節目時間停住')
+        self.h.show.game_event('visible')
+        self.h.step(2)
+        self.assertGreater(self.h.show.show_time, t0, '回前景後節目時間繼續')
+
+    def test_background_timeout_still_uses_wall_clock(self):
+        self.h.show.game_event('hidden')
+        self.h.step(130)
+        self.assertEqual(self.h.show.phase, 'waiting_director', '節目時間停住，逾時仍以牆上時間計')
+
+    def test_stall_not_yet_reloaded_waits_while_hidden_and_reloads_on_front(self):
+        with self.h.show.lock:
+            self.h.show._start_stall(self.h.clock())
+        self.assertEqual(self.h.show.phase, 'held')
+        self.h.show.game_event('hidden')
+        self.h.step(30)
+        self.assertEqual(reloads(self.h), [], '背景期間不送重開')
+        self.assertEqual(self.h.show.phase, 'held')
+        self.h.show.game_event('visible')
+        self.h.step(20)
+        self.assertTrue(reloads(self.h), '回前景後才送重開')
+
+    def test_stall_not_yet_reloaded_goes_to_director_after_background_timeout(self):
+        with self.h.show.lock:
+            self.h.show._start_stall(self.h.clock())
+        self.h.show.game_event('hidden')
+        self.h.step(130)
+        self.assertEqual(reloads(self.h), [], '超過 120 秒背景仍不送重開')
+        self.assertEqual(self.h.show.phase, 'waiting_director')
+        self.assertEqual(self.h.wakes, ['hidden-1'])
 
 
 class FakeDirectorGuardTests(unittest.TestCase):

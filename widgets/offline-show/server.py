@@ -75,6 +75,39 @@ def _audit(event, args):
             AUDIT['child_names'].append(exe)
 
 
+PAGE_ROUTES = ('/api/game', '/api/heartbeat', '/api/start', '/api/voice', '/api/ack')
+PAGE_FG_STALE_S = 5.0    # 前景頁 5 秒沒心跳就視為離開
+PAGE_BG_STALE_S = 75.0   # 背景分頁的計時器可能被降到每分鐘一次，所以背景頁寬限 75 秒
+
+
+def page_is_owner(srv, d):
+    """目前的播出頁代號與請求帶的代號相同才算數（srv.page 由 page_claim 設定）。"""
+    return srv.page is not None and d.get('pid') == srv.page['pid']
+
+
+def page_claim(srv, d):
+    """播出頁登記（先到先得）。沒有播出頁、或原播出頁已讓位／逾時，這一頁成為播出頁；否則這一頁是預覽頁。
+    release=true 表示舊頁關閉前讓位（pagehide）。"""
+    pid = str(d.get('pid', ''))[:64]
+    if not pid:
+        return {'owner': False, 'reason': 'no_pid'}
+    now = time.monotonic()
+    cur = srv.page
+    if d.get('release'):
+        if cur is not None and cur['pid'] == pid:
+            srv.page = None
+        return {'owner': False, 'released': True}
+    hidden = bool(d.get('hidden'))
+    if cur is not None and cur['pid'] != pid:
+        limit = PAGE_BG_STALE_S if cur.get('hidden') else PAGE_FG_STALE_S
+        if now - cur['last'] <= limit:
+            return {'owner': False, 'reason': 'other_page'}
+    if cur is None or cur['pid'] != pid:
+        srv.page = {'pid': pid, 'last': now, 'hidden': hidden}
+        srv.show.heartbeat(hidden=hidden)   # 換成新的播出頁：背景狀態以新頁為準
+    return {'owner': True}
+
+
 class Server:
     def __init__(self, port, script_path, log_path, sim=False, fake_model=False, lease_ttl=60.0, wake_timeout=None,
                  model_session=False, voice=False):
@@ -98,6 +131,7 @@ class Server:
                          lease_ttl=lease_ttl, wake_timeout=wake_timeout, voices=voices)
         self.last_hb = None
         self.hb_gaps = []
+        self.page = None   # 目前的播出頁：{'pid', 'last', 'hidden'}；只有它的心跳與事件會被採用（先到先得）
         self.nonlocal_peers = 0   # 來源不是 127.0.0.1 的請求數（應為 0）
         self.stop_flag = threading.Event()
 
@@ -210,6 +244,11 @@ def make_handler(srv):
                 return self._send(400, {'error': 'json'})
             p = urlparse(self.path).path
             sh = srv.show
+            if p == '/api/page':
+                return self._send(200, page_claim(srv, d))
+            if p in PAGE_ROUTES and not page_is_owner(srv, d):
+                # 不是目前播出頁（預覽頁、舊頁、或沒帶代號）：一律不採用
+                return self._send(409, {'error': 'not_owner'})
             if p == '/api/watch':
                 # 值班 watch 的心跳／通知：只登記，不接手
                 return self._send(200, sh.watch_report(str(d.get('state', '')), (str(d.get('event') or '')[:64] or None)))
@@ -230,7 +269,9 @@ def make_handler(srv):
                 if srv.last_hb is not None and sh.state()['scene'] == 'safe' and now - srv.last_hb > 1.5:
                     srv.hb_gaps.append(round(now - srv.last_hb, 2))
                 srv.last_hb = now
+                srv.page['last'] = now
                 if 'hidden' in d:
+                    srv.page['hidden'] = bool(d.get('hidden'))
                     sh.heartbeat(hidden=bool(d.get('hidden')))   # 心跳帶的背景狀態：以它為準
                 return self._send(200, {'ok': True})
             if p == '/api/start':

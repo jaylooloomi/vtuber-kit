@@ -396,7 +396,8 @@ class Show:
         self._expire_waits(now)
         self._expire_lease(now)
         if self.phase == 'running':
-            self.show_time += dt
+            if not self.page['hidden']:
+                self.show_time += dt   # 播出頁在背景時節目時間一起停住，回前景再繼續（倒數等句子才不會被跳過）；背景逾時仍以牆上時間計
             self._emit_due(now)
             if self.page['hidden'] and self.phase == 'running' and self.match['active']:
                 # 播出頁在背景：不算沉默、不重開；背景超過導播逾時（wake_timeout）才交給導播
@@ -527,6 +528,12 @@ class Show:
             elif h['stage'] == 'speak' and now >= h['until']:
                 self._resume(now)
         elif h['kind'] == 'stall':
+            if h['stage'] == 'f1' and self.page['hidden']:
+                # 還沒送出重開就切到背景：背景期間不送重開，回前景再送；背景超過導播逾時就交給導播
+                if now - self.page['since'] > self.wake_timeout:
+                    self._log('event', kind='page_hidden_timeout', hidden_s=round(now - self.page['since'], 1))
+                    self._await_director(now, {'event': f"hidden-{self.page['n']}"})
+                return
             if h['stage'] == 'f1' and now >= h['until']:
                 h['stage'] = 'reload'
                 # 先送重開，再送 second 那句：頁面會先暫停說話、換 iframe，second 排在重開之後播（不與重開重疊）

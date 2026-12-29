@@ -25,10 +25,14 @@
   }) : null;
 
   async function getJSON(p) { const r = await fetch(p, { cache: 'no-store' }); return r.json(); }
-  function post(p, body) {
+  // 每個頁面載入時產生一個代號；伺服器只採用目前播出頁帶來的代號（預覽頁與舊頁的請求會被拒絕）
+  const PID = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Math.random().toString(36).slice(2) + Date.now().toString(36));
+  let OWNER = false;   // 只有播出頁才送事件、收指令；預覽頁不送
+  function postRaw(p, body) {
     return fetch(p, { method: 'POST', headers: { 'X-Show-Control': '1', 'Content-Type': 'application/json' },
-      body: JSON.stringify(body) }).then((r) => r.json()).catch(() => ({}));
+      body: JSON.stringify(Object.assign({ pid: PID }, body)) }).then((r) => r.json()).catch(() => ({}));
   }
+  function post(p, body) { return OWNER ? postRaw(p, body) : Promise.resolve({}); }
   const ack = (s, status, reason = '') => post('/api/ack', { seq: s, status, reason });
 
   // ---- 場景 ----
@@ -369,7 +373,6 @@
   window.addEventListener('beforeunload', () => { unloading = true; });
   const reportVisibility = () => { if (!(unloading && document.hidden)) post('/api/game', { name: document.hidden ? 'hidden' : 'visible', data: {} }); };
   document.addEventListener('visibilitychange', reportVisibility);
-  reportVisibility();
   let aliveSent = -1;
   setInterval(() => {
     if (!matchOn || !G || stopped || progress() === aliveSent) return;
@@ -450,8 +453,6 @@
   }, 100);
   // 心跳每秒帶上目前是否在背景：伺服器以它為準修正（漏掉一次 visible／hidden 事件也會自己恢復）
   const beat = () => { hb++; $('hbn').textContent = hb; post('/api/heartbeat', { scene: document.body.dataset.scene, hidden: document.hidden && !unloading }); };
-  beat();
-  setInterval(beat, 1000);
 
   // 錄影同步標記（只給彩排錄影呼叫）：左上角亮一塊洋紅色方塊 400 毫秒，回傳瀏覽器時鐘（Date.now，毫秒）。
   // 錄影工具在影片裡找到這塊顏色的第一格，就能把瀏覽器時間換成影片時間，不用猜錄影的起點。
@@ -484,8 +485,41 @@
     await post('/api/start', {});
   };
   $('game').addEventListener('load', setupGame);
-  setupGame();
-  pump();
-  pollState();
-  preloadVoices();
+
+  // 開頁時登記為播出頁：沒有別頁或原播出頁已讓位／逾時就成功；否則每秒重試，最多 15 秒（之後變成預覽頁，不會自己升級）
+  async function claimPage() {
+    const t0 = Date.now();
+    for (;;) {
+      const r = await postRaw('/api/page', { hidden: document.hidden });
+      if (r.owner) return true;
+      if (Date.now() - t0 > 15000) return false;
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+  }
+  function startPlayer() {
+    $('game').src = '/shared/snake.html';
+    $('host').src = '/shared/rig/index.html?obs=1&model=host.psd';
+    reportVisibility();
+    beat();
+    setInterval(beat, 1000);
+    setupGame();
+    pump();
+    pollState();
+    preloadVoices();
+  }
+  function showPreview() {
+    const d = document.createElement('div');
+    d.id = 'preview';
+    d.textContent = '已有另一個播出頁，這一頁不播出。請關掉另一頁後重新整理這一頁。';
+    d.style.cssText = 'position:fixed;inset:0;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;font-size:28px;z-index:99999';
+    document.body.appendChild(d);
+  }
+  // 舊頁關閉或重新整理時讓位（keepalive，頁面卸載時也能送出）；通知遺失時伺服器用心跳逾時判斷
+  window.addEventListener('pagehide', () => {
+    if (!OWNER) return;
+    fetch('/api/page', { method: 'POST', keepalive: true,
+      headers: { 'X-Show-Control': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pid: PID, release: true }) }).catch(() => {});
+  });
+  claimPage().then((ok) => { OWNER = ok; if (ok) startPlayer(); else showPreview(); });
 })();
