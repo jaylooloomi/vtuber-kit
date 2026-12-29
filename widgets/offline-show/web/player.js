@@ -86,8 +86,19 @@
     if (!h) { showCaption(d); return; }
     curVoice = h;
   }
-  function drainSubs() { while (subQueue.length && !curVoice) showSub(subQueue.shift()); }
-  function queueSub(d) { subQueue.push(d); if (subQueue.length > 3) subQueue.shift(); drainSubs(); }
+  // 重新載入閘門（web/reloadgate.js）：閘門開著時字幕照收、不播、不丟
+  function holding() { return !!(RG && RG.holding()); }
+  function drainSubs() { while (subQueue.length && !curVoice && !holding()) showSub(subQueue.shift()); }
+  function queueSub(d) { subQueue.push(d); if (subQueue.length > 3 && !holding()) subQueue.shift(); drainSubs(); }
+  // 重新載入閘門：還在說話就等講完（最多 6 秒）→ 收掉字幕 → 換 iframe → 等載入與畫面順暢 → 放行排隊的字幕
+  const RG = window.OfflineReloadGate ? window.OfflineReloadGate.create({
+    now, raf: (f) => requestAnimationFrame(f), later: (f, ms) => setTimeout(f, ms), clear: (id) => clearTimeout(id),
+    speaking: () => !!curVoice,
+    clearCaption: () => { clearTimeout(capTimer); $('cap').classList.remove('on'); talkUntil = 0; },
+    swap: (s, fail) => reloadGame(s, fail),
+    onPhase: (s, p) => post('/api/game', { name: 'reloadGate', data: { seq: s, phase: p } }),
+    onRelease: (s, reason) => { post('/api/game', { name: 'reloadGate', data: { seq: s, phase: 'release', reason } }); drainSubs(); },
+  }) : null;
   // 立刻停：清掉排隊、取消等待中的字幕、停掉正在播的語音
   function cutSpeech() {
     subQueue = [];
@@ -133,9 +144,10 @@
       const pr = pendingReload; pendingReload = null;
       const s = pr.seq;
       const failNow = typeof pr.fail === 'boolean' ? pr.fail : FAULT.reload_fail;
-      if (failNow) { ack(s, 'failed', '模擬：重開失敗'); return; }
+      if (failNow) { ack(s, 'failed', '模擬：重開失敗'); if (RG) RG.loaded(s); return; }
       // 重開成功只代表遊戲載入好了，不開始比賽：畫面留在備援，由 B4 的 start_match 開始唯一一次比賽
       ack(s, 'done');
+      if (RG) RG.loaded(s);
     }
   }
 
@@ -299,13 +311,14 @@
       case 'subtitle': queueSub(d); break;
       case 'clear_subtitle': {
         cutSpeech();
+        if (RG) RG.cancel('clear');   // 接手或停止：閘門立刻放行，不留暫停狀態
         clearTimeout(capTimer);
         $('cap').classList.remove('on'); talkUntil = 0;
         break;
       }
       // 延後 0.7 秒才開始比賽：讓 B4 的台詞先開口，避免遊戲開場的重負載拖慢語音起播
       case 'start_match': setTimeout(begin, 700); break;
-      case 'reload_game': reloadGame(d.seq, d.fail); break;
+      case 'reload_game': if (RG) RG.start(d.seq, d.fail); else reloadGame(d.seq, d.fail); break;
       case 'fx': {
         if (FAULT.prop_no_receipt) break;   // 模擬：道具沒有回執
         $('fx').textContent = '✦'; setTimeout(() => { $('fx').textContent = ''; }, 900);

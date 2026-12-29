@@ -27,7 +27,7 @@ SHARED = (HERE.parent / 'ai-host' / 'web').resolve()   # 只讀引用，不複�
 # 本機語音檔，不進版控。預設是裁掉開頭靜音的 voice-ready/（tools/voice_trim.py）；原檔 voice/ 保留給舊影片量測
 VOICE_DIR = Path(os.environ.get('OFFLINE_SHOW_VOICE_DIR') or (HERE / 'rehearsal-local' / 'voice-ready')).resolve()
 STATIC = {'/': 'index.html', '/index.html': 'index.html', '/player.js': 'player.js', '/player.css': 'player.css',
-          '/lead.js': 'lead.js', '/warmup.js': 'warmup.js', '/subaudio.js': 'subaudio.js'}
+          '/lead.js': 'lead.js', '/warmup.js': 'warmup.js', '/subaudio.js': 'subaudio.js', '/reloadgate.js': 'reloadgate.js'}
 SHARED_FILES = {'/shared/snake.html': 'snake.html'}
 MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
         '.json': 'application/json; charset=utf-8', '.psd': 'application/octet-stream', '.png': 'image/png',

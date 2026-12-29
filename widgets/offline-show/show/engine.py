@@ -466,10 +466,11 @@ class Show:
         elif h['kind'] == 'stall':
             if h['stage'] == 'f1' and now >= h['until']:
                 h['stage'] = 'reload'
+                # 先送重開，再送 second 那句：頁面會先暫停說話、換 iframe，second 排在重開之後播（不與重開重疊）
+                self._send_reload(now, h)
                 sec = self.sud.get('game_stall', {}).get('second')
                 if sec:
                     self._subtitle(sec, now)
-                self._send_reload(now, h)
             elif h['stage'] == 'reload' and h['reload'] is not None:
                 if h['reload'] == 'done':
                     self._log('reload', result='done', event_id=h['event'])
@@ -827,6 +828,10 @@ class Show:
                 self.match['active'] = False
                 self.match['result'] = {'winner': w if w in ('p1', 'p2', 'draw') else 'draw', 'margin': margin}
                 self._log('match_end', winner=self.match['result']['winner'], margin=margin)
+                return {'ok': True}
+            if name == 'reloadGate':   # 重新載入的說話閘門（頁面回報：speech／loading／settle／release），只記錄，不改流程
+                self._log('gate', seq=data.get('seq'), phase=str(data.get('phase') or '')[:16],
+                          reason=str(data.get('reason') or '')[:24])
                 return {'ok': True}
             if name == 'revealTimeout':   # 露出逾時：遊戲選單沒收掉，照遊戲凍住的備援流程處理（選單不露給觀眾）
                 self._log('event', kind='reveal_timeout')
