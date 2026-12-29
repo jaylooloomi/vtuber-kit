@@ -505,6 +505,8 @@
     }
   }
   function startPlayer() {
+    const ov = $('preview');   // 等待說明（登記前顯示）：成為播出頁後一定要拿掉，否則會蓋住播出畫面
+    if (ov) ov.remove();
     $('game').src = '/shared/snake.html';
     $('host').src = '/shared/rig/index.html?obs=1&model=host.psd';
     reportVisibility();
