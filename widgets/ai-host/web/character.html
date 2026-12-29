@@ -12,8 +12,8 @@ button:focus-visible{outline:4px solid #fff}
 const q=new URLSearchParams(location.search),m=q.get('model');
 // 每個預覽頁用自己的頻道，不會干擾同時開著的直播頁
 const id='preview-'+Math.random().toString(36).slice(2);
-const show=model=>{document.getElementById('f').src='rig/index.html?obs=1&ch='+id+'&model='+encodeURIComponent(model)};
-if(/^[\w-]+\.psd$/.test(m))show(m);else pickHost(q.get('host')||'10').then(c=>show(c.model));
+const show=c=>{document.getElementById('f').src='rig/index.html?obs=1&ch='+id+'&'+rigUrl(c)};
+if(/^[\w-]+\.psd$/.test(m))show({model:m});else pickHost(q.get('host')||'10').then(show);
 const ch=new BroadcastChannel(id),b=document.getElementById('b'),t0=performance.now();
 let talk=false,blink=2,blinkAt=-1;
 b.onclick=()=>{talk=!talk;b.setAttribute('aria-pressed',talk);b.textContent=talk?'停下來':'動嘴巴'};
