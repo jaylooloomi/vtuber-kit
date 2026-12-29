@@ -74,6 +74,40 @@ class TwoStartPointsTests(unittest.TestCase):
         self.assertIn('開賽點', str(cm.exception))
 
 
+class FreezeOnlyDuringMatchTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        self.h.show.start()
+        self.h.alive = False
+
+    def test_before_match_in_background_show_time_keeps_running(self):
+        self.h.show.game_event('hidden')
+        t0 = self.h.show.show_time
+        self.h.step(6)              # 腳本的開賽 cue 在 8 秒；8 秒前都還沒開賽
+        self.assertAlmostEqual(self.h.show.show_time - t0, 6.0, delta=0.15, msg='開賽前在背景，節目照走')
+        self.assertFalse(self.h.show.match['active'])
+
+    def test_background_started_during_match_freezes_then_timeout_wakes_once(self):
+        self.h.show.game_event('hidden')          # 先在背景
+        in_match(self.h)                          # 之後才開賽
+        t0 = self.h.show.show_time
+        self.h.step(10)
+        self.assertAlmostEqual(self.h.show.show_time, t0, places=3, msg='比賽中在背景，節目時間停住')
+        self.h.step(120)
+        self.assertEqual(self.h.show.phase, 'waiting_director', '背景超過 120 秒（從切到背景算）就等導播')
+        self.assertEqual(len(self.h.wakes), 1)
+        self.assertEqual(self.h.wakes[0], 'hidden-1')
+
+    def test_after_match_ends_in_background_show_time_runs_to_ending(self):
+        in_match(self.h)
+        self.h.show.game_event('hidden')
+        with self.h.show.lock:
+            self.h.show.match = {'active': False, 'last_event': self.h.clock(), 'result': None}
+        t0 = self.h.show.show_time
+        self.h.step(20)
+        self.assertGreater(self.h.show.show_time, t0 + 15, '比賽結束後在背景，節目照走到收尾')
+
+
 class FrozenClockAndDeferredReloadTests(unittest.TestCase):
     def setUp(self):
         self.h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))

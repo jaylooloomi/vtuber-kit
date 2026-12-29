@@ -396,8 +396,10 @@ class Show:
         self._expire_waits(now)
         self._expire_lease(now)
         if self.phase == 'running':
-            if not self.page['hidden']:
-                self.show_time += dt   # 播出頁在背景時節目時間一起停住，回前景再繼續（倒數等句子才不會被跳過）；背景逾時仍以牆上時間計
+            if not (self.page['hidden'] and self.match['active']):
+                # 比賽進行中、播出頁在背景：節目時間停住，回前景再繼續（倒數等句子才不會被跳過）。
+                # 沒有比賽的段落（開賽前、賽後）照常走；背景逾時仍以牆上時間計
+                self.show_time += dt
             self._emit_due(now)
             if self.page['hidden'] and self.phase == 'running' and self.match['active']:
                 # 播出頁在背景：不算沉默、不重開；背景超過導播逾時（wake_timeout）才交給導播

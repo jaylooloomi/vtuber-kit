@@ -104,6 +104,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn('function showPreview()', self.js)                   # 預覽頁只顯示說明
         self.assertIn("if (r.reason === 'preview') return false;", self.js)   # 原播出頁還活著才停止重試
         self.assertIn('function lose()', self.js)
+        self.assertIn('doStop();   // 與緊急停止同一套', self.js)   # 失去資格與緊急停止走同一套停止
         self.assertIn('claimPage().then((ok) => { OWNER = ok; if (ok) startPlayer(); else showPreview(); });', self.js)
         self.assertIn("window.addEventListener('pagehide'", self.js)       # 關頁或重新整理時讓位
         self.assertIn('release: true', self.js)

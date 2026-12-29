@@ -243,7 +243,7 @@ async function run(name, fn) {
     w.api.setMuted(true);
     w.api.play('a.mp3', { onCaption: () => {}, onEnd: () => {} });
     w.advance(0.05);
-    assert.strictEqual(w.ctx.lastSrc.dest.gain.value, 0, 'muted voice must be silent');
+    assert.ok(!w.ctx.lastSrc, 'muted voice must not create a source (stopped or lost)');
     w.api.setMuted(false);
     w.api.play('a.mp3', { onCaption: () => {}, onEnd: () => {} });
     w.advance(0.05);
@@ -260,6 +260,18 @@ async function run(name, fn) {
     w.api.play('bad.mp3', { onCaption: () => {}, onEnd: (instant) => { flag2 = instant; } });
     w.advance(0.01);
     assert.strictEqual(flag2, true, 'missing-audio fallback must tell the caller it ended instantly');
+  });
+
+  await run('muted_after_stop_never_resumes_or_creates_source', async () => {
+    const w = makeWorld({ state: 'suspended' });   // 音訊沒在跑：沒有靜音時這裡會 resume
+    w.api.setMuted(true);                           // 緊急停止／失去播出資格
+    const before = w.ctx.resumeCalls, lastBefore = w.ctx.lastSrc;
+    let ends = [];
+    for (const n of ['a.mp3', 'b.mp3', 'c.mp3']) w.api.play(n, { onCaption: () => { throw new Error('no caption after stop'); }, onEnd: (i) => ends.push(i) });
+    w.advance(5);
+    assert.strictEqual(w.ctx.resumeCalls, before, 'muted play must not call resume()');
+    assert.strictEqual(w.ctx.lastSrc, lastBefore, 'muted play must not create a voice source');
+    assert.strictEqual(ends.length, 3, 'each muted line still ends so the queue cannot hang');
   });
 
   const bad = Object.entries(cases).filter(([, v]) => v !== 'ok');

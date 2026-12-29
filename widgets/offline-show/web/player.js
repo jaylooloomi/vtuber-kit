@@ -493,7 +493,7 @@
   };
   $('game').addEventListener('load', setupGame);
 
-  // 開頁時登記為播出頁：沒有別頁或原播出頁已讓位／逾時就成功；否則每秒重試，最多 15 秒（之後變成預覽頁，不會自己升級）
+  // 開頁時登記為播出頁：成功就開演；被拒時顯示「等待原播出頁離開」並重試，直到伺服器說原播出頁還活著（preview）或原播出頁逾時後接手
   // 被拒的第一次就顯示「等待原播出頁離開」；伺服器說 preview（原播出頁還活著）就停止重試，變成預覽頁
   async function claimPage() {
     for (;;) {
@@ -533,9 +533,10 @@
     LOST = true;
     OWNER = false;
     if (beatTimer) clearInterval(beatTimer);
-    try { $('game').src = 'about:blank'; $('host').src = 'about:blank'; } catch (e) { /* 忽略 */ }
+    doStop();   // 與緊急停止同一套：stopped、清掉排隊、切掉目前語音、語音增益設為 0（之後不再 resume、不再建立語音來源）
     try { const c = getCtx(); if (c && c.suspend) c.suspend(); } catch (e) { /* 忽略 */ }
     document.querySelectorAll('audio, video').forEach((el) => { try { el.pause(); } catch (e) { /* 忽略 */ } });
+    try { $('game').src = 'about:blank'; $('host').src = 'about:blank'; } catch (e) { /* 忽略 */ }
     setOverlay('播出已換到另一頁，請重新整理');
   }
   // 舊頁關閉或重新整理時讓位（keepalive，頁面卸載時也能送出）；通知遺失時伺服器用心跳逾時判斷

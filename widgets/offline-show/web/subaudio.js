@@ -84,6 +84,10 @@
     // 回傳 handle，交給 cancel() 取消（取消後字幕不會再出現，onEnd 也不會再呼叫）。
     function play(name, cb) {
       const h = { name: name || null, done: false, timer: null, guard: null, src: null, captioned: false };
+      if (muted) {   // 已靜音（緊急停止或失去播出資格）：不 resume、不建立語音來源，這一句立刻結束且不出字幕
+        h.timer = later(() => { h.timer = null; if (h.done) return; h.done = true; cb.onEnd(false); }, 0);
+        return h;
+      }
       const captionOnce = () => { if (h.captioned) return; h.captioned = true; cb.onCaption(); };
       if (!name) {                       // 這句沒有語音：字幕立刻出現，不排佇列
         h.timer = later(() => { h.timer = null; if (h.done) return; h.done = true; captionOnce(); cb.onEnd(true); }, 0);
