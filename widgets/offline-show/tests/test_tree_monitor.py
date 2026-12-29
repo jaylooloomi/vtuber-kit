@@ -132,3 +132,19 @@ class CimQueryTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RootPickTests(unittest.TestCase):
+    """Windows 的 venv 會多一層啟動器（父行程），它的命令列也含 --match；監看自己與父行程都不能當根。"""
+
+    def test_monitor_never_targets_itself_or_its_launcher(self):
+        tb = table(
+            (5, 1, 'python.exe', 'venv\\Scripts\\python.exe tools/tree_monitor.py --match rehearse.py --run a'),
+            (7, 5, 'python.exe', 'C:\\Python\\python.exe tools/tree_monitor.py --match rehearse.py --run a'),
+            (9, 1, 'python.exe', 'python tools/rehearse.py --run a'),
+        )
+        self.assertEqual(TM.pick_root(tb, 'rehearse.py --run a', me=7, ancestors={5, 1}), 9)
+
+    def test_no_candidate_returns_none(self):
+        tb = table((7, 5, 'python.exe', 'python tools/tree_monitor.py --match x'))
+        self.assertIsNone(TM.pick_root(tb, 'x', me=7, ancestors={5}))

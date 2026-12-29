@@ -35,11 +35,16 @@ function makeWorld({ latency = 0, state = 'running', decodeFail = false } = {}) 
       if (decodeFail) throw new Error('decode');
       return ab;
     },
+    resumeCalls: 0,
+    resume() { ctx.resumeCalls += 1; return Promise.resolve(); },   // 不改 state：救不救得回來由測試決定
+    sources: [],
+    createGain() { return { gain: { value: 1 }, connect() {} }; },
     createBufferSource() {
-      const src = { buffer: null, started: null, stopped: false, onended: null,
-        connect() {}, start(at) { this.started = at; },
+      const src = { buffer: null, started: null, stopped: false, onended: null, dest: null,
+        connect(d) { this.dest = d; }, start(at) { this.started = at; },
         stop() { this.stopped = true; } };
       ctx.lastSrc = src;
+      ctx.sources.push(src);
       return src;
     },
     destination: {},
@@ -57,7 +62,7 @@ function fakeBuf(onset, dur = 2, sr = 1000) {
   const n = dur * sr;
   const d = new Float32Array(n);
   for (let i = Math.round(onset * sr); i < n; i++) d[i] = 1;
-  return { numberOfChannels: 1, sampleRate: sr, getChannelData: () => d, length: n };
+  return { numberOfChannels: 1, sampleRate: sr, getChannelData: () => d, length: n, duration: dur };
 }
 
 async function loaded(w, name, onset) {
@@ -183,6 +188,66 @@ async function run(name, fn) {
   await run('onset_is_five_percent_of_peak', async () => {
     assert.ok(Math.abs(S.onsetOf(fakeBuf(0.1)) - 0.1) < 0.002);
     assert.strictEqual(S.onsetOf({ numberOfChannels: 1, sampleRate: 1000, getChannelData: () => new Float32Array(10) }), null);
+  });
+
+  await run('guard_ends_line_when_onended_never_comes', async () => {
+    const w = makeWorld();
+    await loaded(w, 'a.mp3', 0.1);      // 語音 2 秒
+    let n = 0;
+    w.api.play('a.mp3', { onCaption: () => {}, onEnd: () => { n += 1; } });
+    w.advance(2.5);
+    assert.strictEqual(n, 0, 'must not end before the audio should have finished');
+    w.advance(1.5);                      // 排程 0.03 + 語音 2 秒 + 保險 1 秒 = 3.03 秒後結束
+    assert.strictEqual(n, 1, 'guard must end the line once');
+    assert.ok(w.ctx.lastSrc.stopped, 'the stuck source must be stopped');
+    w.advance(10);
+    assert.strictEqual(n, 1, 'and never twice');
+  });
+
+  await run('suspend_midway_ends_line_once_and_nothing_replays', async () => {
+    const w = makeWorld();
+    await loaded(w, 'a.mp3', 0.1);
+    let n = 0;
+    w.api.play('a.mp3', { onCaption: () => {}, onEnd: () => { n += 1; } });
+    w.advance(0.5);
+    w.ctx.state = 'suspended';           // 播到一半音訊被系統中斷
+    w.advance(3.5);
+    assert.strictEqual(n, 1, 'line must end by its guard when audio stops');
+    assert.ok(w.ctx.resumeCalls >= 1, 'must try resume()');
+    assert.ok(w.ctx.lastSrc.stopped, 'stopped source must not come back later');
+    w.ctx.state = 'running';             // 之後音訊恢復
+    w.advance(5);
+    assert.strictEqual(n, 1);
+    assert.strictEqual(w.ctx.sources.length, 1, 'old line must not be replayed');
+    let m = 0;
+    w.api.play('a.mp3', { onCaption: () => {}, onEnd: () => { m += 1; } });
+    w.advance(0.2);
+    assert.strictEqual(w.ctx.sources.length, 2, 'a new line after recovery plays');
+    w.ctx.lastSrc.onended();
+    assert.strictEqual(m, 1);
+  });
+
+  await run('play_while_suspended_tries_resume_then_caption_only', async () => {
+    const w = makeWorld({ state: 'suspended' });
+    await loaded(w, 'a.mp3', 0.1);
+    let capped = false;
+    w.api.play('a.mp3', { onCaption: () => { capped = true; }, onEnd: () => {} });
+    w.advance(0.01);
+    assert.ok(capped, 'caption must show');
+    assert.ok(w.ctx.resumeCalls >= 1, 'must try resume() when not running');
+  });
+
+  await run('mute_sets_voice_gain_to_zero_then_back', async () => {
+    const w = makeWorld();
+    await loaded(w, 'a.mp3', 0.1);
+    w.api.setMuted(true);
+    w.api.play('a.mp3', { onCaption: () => {}, onEnd: () => {} });
+    w.advance(0.05);
+    assert.strictEqual(w.ctx.lastSrc.dest.gain.value, 0, 'muted voice must be silent');
+    w.api.setMuted(false);
+    w.api.play('a.mp3', { onCaption: () => {}, onEnd: () => {} });
+    w.advance(0.05);
+    assert.strictEqual(w.ctx.lastSrc.dest.gain.value, 1, 'unmuted voice must be audible');
   });
 
   const bad = Object.entries(cases).filter(([, v]) => v !== 'ok');

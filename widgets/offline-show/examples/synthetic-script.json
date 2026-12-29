@@ -27,7 +27,7 @@
       "after_reload": {"line": "【合成】重開了。", "mood": "joy"},
       "giveup": {"line": "【合成】今天到此。", "mood": "calm"},
       "giveup_cue": "S7",
-      "reload_timeout_s": 8,
+      "reload_timeout_s": 14,
       "wake_timeout_s": 120
     },
     "prop_fail": {

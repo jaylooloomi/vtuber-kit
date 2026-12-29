@@ -9,7 +9,7 @@
 //   7. cancel() 立刻放行，不留暫停狀態。
 (function () {
   const SPEECH_MAX_S = 6, LOAD_MAX_S = 3, SETTLE_MAX_S = 1, SETTLE_FRAMES = 3, GAP_MS = 50, POLL_S = 0.05,
-    CLEAR_FRAMES = 3, CLEAR_MS = 150;
+    CLEAR_FRAMES = 3, CLEAR_MS = 150, CLEAR_MAX_S = 1;
 
   function create(deps) {
     // deps: now()（秒）、raf(cb)（cb 收到 rAF 時間戳，毫秒）、later(fn, ms)、clear(id)、
@@ -49,7 +49,7 @@
       phase(g, 'clear');
       g.clearAt = deps.now();
       g.clearFrames = 0; g.clearLast = null;
-      timer(g, 1000, () => { if (g.state === 'clear') swapNow(g); });   // 安全上限：畫面凍住時也不能一直等
+      timer(g, CLEAR_MAX_S * 1000, () => { if (g.state === 'clear') swapNow(g); });   // 安全上限：畫面凍住時也不能一直等
       const step = (ts) => {
         if (gate !== g || g.state !== 'clear') return;
         g.clearFrames += 1;
@@ -106,8 +106,10 @@
     return { start, loaded, cancel, holding, current, _id: () => ++seqNo };
   }
 
+  // LIMITS：播出頁每一段的上限（秒）。最長總時間 = 加總，tests/test_timeouts_stop.py 用它對照伺服器與導播的時限。
   window.OfflineReloadGate = {
     create,
-    SPEECH_MAX_S, LOAD_MAX_S, SETTLE_MAX_S, SETTLE_FRAMES, GAP_MS, CLEAR_FRAMES, CLEAR_MS,
+    SPEECH_MAX_S, LOAD_MAX_S, SETTLE_MAX_S, SETTLE_FRAMES, GAP_MS, CLEAR_FRAMES, CLEAR_MS, CLEAR_MAX_S,
+    LIMITS: { SPEECH_MAX_S, CLEAR_MAX_S, LOAD_MAX_S, SETTLE_MAX_S },
   };
 })();

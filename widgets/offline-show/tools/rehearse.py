@@ -32,7 +32,7 @@ FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
 VOICE_DIR = Path(os.environ.get('OFFLINE_SHOW_VOICE_DIR') or (HERE / 'rehearsal-local' / 'voice-ready'))   # 開演前產好並裁掉開頭靜音的語音，演出中只讀本機檔
 END_HOLD_S = 1.0                                  # 節目結束後再錄這麼久就停
-END_PHASES = ('end', 'cut', 'error', 'blocked')
+END_PHASES = ('end', 'cut', 'guard', 'error', 'blocked')   # guard：語音播完的保險時間到（onended 沒來），與 cut 一樣以紀錄時間計長度
 CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間照原樣補進這個格子，約 20 毫秒一格）
 CAPTURE_TOL_S = 1.0     # 成品長度與實際錄影時間相差超過這麼多，就不可信，不產出 mp4
 LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
@@ -138,7 +138,7 @@ def voice_timeline(logs, to_video, trim):
         if end is None or end['phase'] in ('error', 'blocked'):
             failed.append({'name': name, 'phase': end['phase'] if end else 'no_end'})
             continue
-        cut = end['phase'] == 'cut'
+        cut = end['phase'] in ('cut', 'guard')
         played = (end['client_ms'] - x['client_ms']) / 1000 if cut else mp3_seconds(VOICE_DIR / name)
         rows.append({'name': name, 'start_s': round(start_s, 3), 'played_s': round(played, 3), 'cut': cut,
                      'end_phase': end['phase'],
@@ -182,6 +182,8 @@ def run_status(result, flow, no_capture):
         return 'env_failed'
     if flow or result.get('run_error'):
         return 'failed'
+    if not no_capture and result.get('voice_lines_failed') and not result.get('voice_lines_played'):
+        return 'failed'   # 語音全部失敗（沒有任何一句播出來）：不可以當成彩排成功
     if not no_capture and not result.get('mp4'):
         return 'failed'
     if not no_capture and result.get('env_in_run_ok') is False:
@@ -243,6 +245,35 @@ def make_mp4(webm, mp4, trim_s, length_s):
                     '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(mp4)], check=True, timeout=1800)
 
 
+FRAME_W, FRAME_H = 1280, 720   # 錄影與成品的畫面尺寸；實際影格不是這個就不可信（底部或右側會被切）
+
+def check_frame_size(webm):
+    """錄影檔的實際影格尺寸必須是 1280×720；不是就報錯（例如 playwright 1.66.1 錄成 1280×712）。"""
+    r = subprocess.run([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+                        '-of', 'csv=p=0', str(webm)], capture_output=True, text=True, timeout=120)
+    parts = [x.strip() for x in r.stdout.strip().split(',')]
+    if len(parts) < 2 or not all(x.isdigit() for x in parts[:2]):
+        raise CaptureError('讀不到錄影的畫面尺寸')
+    w, h = int(parts[0]), int(parts[1])
+    if (w, h) != (FRAME_W, FRAME_H):
+        raise CaptureError(f'錄影畫面是 {w}×{h}，不是 {FRAME_W}×{FRAME_H}（畫面會被切，不可信）')
+    return w, h
+
+
+def archive_previous_run(out):
+    """同名重跑：舊資料夾（有內容的）改名保留成 <名稱>.old-時間，不刪、也不和新的混在一起。沒有舊的就回傳 None。"""
+    if not out.exists() or not any(out.iterdir()):
+        return None
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    dest = out.with_name(f'{out.name}.old-{stamp}')
+    n = 1
+    while dest.exists():
+        n += 1
+        dest = out.with_name(f'{out.name}.old-{stamp}-{n}')
+    out.rename(dest)
+    return dest
+
+
 def check_mp4(mp4, length_s):
     """成品要有畫面與聲音，長度與實際錄影時間相符；不符就報錯（不可信的錄影不產出）。"""
     r = subprocess.run([FFPROBE, '-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', str(mp4)],
@@ -257,11 +288,20 @@ def check_mp4(mp4, length_s):
     return dur
 
 
+def _playwright_version():
+    try:
+        from importlib.metadata import version
+        return version('playwright')
+    except Exception:
+        return None
+
+
 def run(a):
     if not (VOICE_DIR / 'manifest.json').exists():
-        raise SystemExit('缺少 rehearsal-local/voice/manifest.json，請先跑 tools/make_voice.py（開演前產檔）')
+        raise SystemExit(f'缺少 {VOICE_DIR / "manifest.json"}，請先跑 tools/make_voice.py 與 tools/voice_trim.py（開演前產檔）')
     port = a.port or free_port()
     out = RUNS / a.run
+    archived = archive_previous_run(out)   # 同名重跑：舊資料夾先改名保留，不刪、不混用
     out.mkdir(parents=True, exist_ok=True)
     log = out / 'show.jsonl'
     log.unlink(missing_ok=True)
@@ -288,7 +328,8 @@ def run(a):
                                         cwd=str(HERE), env=senv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     counts = {'local': 0, 'nonlocal': []}
     errors = []
-    result = {'run': a.run, 'script': Path(a.script).name, 'port': port, 'sim': a.sim}
+    result = {'run': a.run, 'script': Path(a.script).name, 'port': port, 'sim': a.sim,
+              'archived_previous': archived.name if archived else None, 'playwright_version': _playwright_version()}
     injections = []
     webm = out / f"{a.run}-rec.{'mp4' if a.codec == 'h264' else 'webm'}"
     mp4 = out / f'{a.run}.mp4'
@@ -521,7 +562,8 @@ def run(a):
         except subprocess.TimeoutExpired:
             srv.kill()
         time.sleep(0.2)
-    logs = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines() if l.strip()]
+    # 開錄前就不合格時還沒有任何紀錄（show.jsonl 不存在）：照空紀錄處理，結果仍寫入 result.json
+    logs = [json.loads(l) for l in log.read_text(encoding='utf-8').splitlines() if l.strip()] if log.exists() else []
     flow = flow_problems(a.plan, logs)
     result['flow_missing'] = flow
     if flow:
@@ -543,6 +585,7 @@ def run(a):
         try:
             trim = max(0.0, (result['t0_client_ms'] - rec_start_ms) / 1000 - LEAD_S)
             length = (stop_ms - rec_start_ms) / 1000 - trim
+            check_frame_size(webm)
             times = webm_frame_times(webm)
             gaps = [b - a for a, b in zip(times, times[1:])]
             result['frames_captured'] = len(times)

@@ -23,6 +23,10 @@ from . import script as S
 REG = S.REGISTRY
 WHITELIST = {'take', 'renew', 'release', 'goto_cue', 'say', 'scene', 'reload_game', 'restart_show', 'stop'}
 LEASE_CMDS = WHITELIST - {'take', 'stop'}
+# 重新載入的時限（秒）：播出頁最長 < 伺服器等待 < 導播指令逾時。Show 建立時檢查腳本的值落在中間（不在就拒絕啟動）。
+PAGE_RELOAD_MAX_S = 11       # 播出頁：說話 6 + 清字幕保險 1 + 載入 3 + 畫面順暢 1（web/reloadgate.js 的 LIMITS 加總；測試對照）
+RELOAD_WAIT_DEFAULT_S = 14   # 伺服器等播出頁的重開回執（腳本 game_stall.reload_timeout_s 沒寫時用這個）
+CMD_TIMEOUT_DEFAULT_S = 30   # 導播指令逾時（仍是 accepted 的指令，最後的保險）
 DEFAULT_LINE_S = 4.0
 VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
 VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
@@ -56,7 +60,7 @@ def default_wake(event_id):
 
 class Show:
     def __init__(self, script, clock=time.monotonic, wake=None, ask=None, log_path=None,
-                 lease_ttl=TTL_DEFAULT_S, cmd_timeout=10.0, wake_timeout=None, voices=None, idle_rng=None):
+                 lease_ttl=TTL_DEFAULT_S, cmd_timeout=CMD_TIMEOUT_DEFAULT_S, wake_timeout=None, voices=None, idle_rng=None):
         self.voices = voices or {}    # 文字 → {'file', 'sec'}：來自 rehearsal-local/voice/manifest.json
         self.s = script
         self.cues = {c['id']: c for c in script['cues']}
@@ -72,6 +76,10 @@ class Show:
         self._game_start_logged = False
         self.lease_ttl = lease_ttl
         self.cmd_timeout = cmd_timeout
+        self.reload_wait = float(self.sud.get('game_stall', {}).get('reload_timeout_s', RELOAD_WAIT_DEFAULT_S))
+        if not PAGE_RELOAD_MAX_S < self.reload_wait < self.cmd_timeout:
+            raise ValueError(f'重新載入時限不一致：播出頁最長 {PAGE_RELOAD_MAX_S} 秒、伺服器等待 {self.reload_wait:g} 秒、'
+                             f'導播指令逾時 {self.cmd_timeout:g} 秒，需要 播出頁 < 伺服器 < 導播')
         self.wake_timeout = wake_timeout if wake_timeout is not None else self.sud.get('game_stall', {}).get('wake_timeout_s', 120)
         self.phase = 'ready'          # ready / running / held / waiting_director / director / paused / stopped / ending
         self.controller = 'program'
@@ -488,7 +496,7 @@ class Show:
                 self._resume(now)
 
     def _send_reload(self, now, h):
-        timeout = self.sud.get('game_stall', {}).get('reload_timeout_s', 8)
+        timeout = self.reload_wait
         def done(t, h=h):
             if self.held is h: h['reload'] = 'done'
         def fail(reason, h=h):
@@ -778,7 +786,7 @@ class Show:
                 self._log('cmd', cmd_id=r['cmd_id'], cmd='reload_game', status='failed', reason=reason)
             # 成功或失敗在這裡決定，並隨指令送給播出頁（fail）；頁面不再用輪詢到的舊故障狀態判斷
             flag = bool(self.fault.get('reload_fail'))
-            self._send('reload_game', now, timeout=self.cmd_timeout, on_done=None if flag else done,
+            self._send('reload_game', now, timeout=self.reload_wait, on_done=None if flag else done,
                        on_fail=fail, fail=flag)
             rec['status'] = 'accepted'
             rec['reason'] = '等待播出頁回執'
@@ -804,6 +812,7 @@ class Show:
         self.match = {'active': False, 'last_event': now, 'result': None}
         self.scene = None
         self._send('clear_subtitle', now)
+        self._send('stop', now)   # 播出頁：遊戲停下，遊戲聲音與主持人語音全部靜音
         self._scene('safe', now)
         self._log('stop', by=str(by or '')[:32])
 

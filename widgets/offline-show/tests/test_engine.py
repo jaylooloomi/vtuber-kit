@@ -11,7 +11,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from show import script as S  # noqa: E402
-from show.engine import Show  # noqa: E402
+from show.engine import Show, CMD_TIMEOUT_DEFAULT_S  # noqa: E402
 
 EXAMPLE = HERE / 'examples' / 'synthetic-script.json'
 
@@ -35,7 +35,7 @@ class Harness:
         self.wakes = wake_calls if wake_calls is not None else []
         self.show = Show(self.data, clock=self.clock, ask=ask,
                          wake=lambda eid: (self.wakes.append(eid), True)[1],
-                         wake_timeout=wake_timeout, lease_ttl=lease_ttl, cmd_timeout=10.0)
+                         wake_timeout=wake_timeout, lease_ttl=lease_ttl, cmd_timeout=CMD_TIMEOUT_DEFAULT_S)
 
     def step(self, seconds):
         n = int(round(seconds / 0.1))
@@ -252,7 +252,9 @@ class ControlTests(unittest.TestCase):
         t = h.show.command(cmd('take', by='d'))
         r = h.show.command(cmd('reload_game', lease=t['lease'], cmd_id='rl'))
         self.assertEqual(r['status'], 'accepted')
-        h.step(11)
+        h.step(13)   # 重開的等待是伺服器時限（腳本 reload_timeout_s，預設 14 秒），還沒到不可失敗
+        self.assertEqual(h.show.commands['rl']['status'], 'accepted')
+        h.step(2)
         self.assertEqual(h.show.commands['rl']['status'], 'failed')
         self.assertIn('逾時', h.show.commands['rl']['reason'])
 

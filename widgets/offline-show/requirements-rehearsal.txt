@@ -1,0 +1,2 @@
+# 彩排錄影專用（tools/rehearse.py）。鎖定版本：1.66.1 錄出 1280×712 會切掉畫面底部，見 README。
+playwright==1.58.0

@@ -47,8 +47,6 @@ class TakeTtlTests(unittest.TestCase):
         self.assertEqual(h.show.controller, 'director')
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 class TakeClearsQueuedSpeechTests(unittest.TestCase):
@@ -64,6 +62,10 @@ class TakeClearsQueuedSpeechTests(unittest.TestCase):
         kinds = [d['kind'] for d in h.show.next_directives(before)]
         self.assertIn('clear_subtitle', kinds)
         self.assertGreater(kinds.index('clear_subtitle'), kinds.index('subtitle'))
+
+
+if __name__ == '__main__':
+    unittest.main()
 
 
 if __name__ == '__main__':

@@ -156,6 +156,14 @@ class Tracker:
         }
 
 
+def pick_root(table, needle, me, ancestors):
+    """根行程：命令列含 needle 的 python 行程。排除監看自己、它的祖先（venv 啟動器）與任何 tree_monitor 行程。沒有就回傳 None。"""
+    skip = {me} | set(ancestors)
+    cands = [pid for pid, (_pp, name, cl) in table.items()
+             if pid not in skip and name.lower().startswith('python') and 'tree_monitor' not in cl and match_ok(needle, cl)]
+    return min(cands) if cands else None
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('--match', required=True, help='根行程命令列裡的字串，例如 "rehearse.py --run a3"')
@@ -166,6 +174,7 @@ def main(argv):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     me = psutil.Process().pid
+    ancestors = {p.pid for p in psutil.Process().parents()}   # Windows 的 venv 啟動器也是 python，它的命令列同樣含 --match
     t_wait = time.time()
     root = None
     while root is None:
@@ -176,10 +185,8 @@ def main(argv):
                 return 2
             time.sleep(0.5)
             continue
-        cands = [pid for pid, (_pp, name, cl) in table.items()
-                 if pid != me and name.lower().startswith('python') and match_ok(a.match, cl)]
-        if cands:
-            root = min(cands)
+        root = pick_root(table, a.match, me, ancestors)
+        if root is not None:
             break
         if time.time() - t_wait > a.wait_s:
             print('找不到根行程', file=sys.stderr)

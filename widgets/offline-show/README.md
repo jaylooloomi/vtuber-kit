@@ -4,7 +4,7 @@
 
 - 只聽 `127.0.0.1`，演出中不連任何外部服務，不需要金鑰、不開直播。
 - 語音：開演前用 edge-tts（曉伊）一次產好，演出時只播本機檔；缺檔就靜音加字幕（見「語音」）。
-- 不改 `widgets/ai-host/` 的行為：遊戲與主持人以引用方式使用（`/shared/...`），沒有複製或修改。
+- 不改 `widgets/ai-host/` 的行為：遊戲與主持人以引用方式使用（`/shared/...`），沒有複製或修改。唯一的檔案改動是 `widgets/ai-host/web/rig/host.psd` 的 8 個圖層名稱（commit `f87b2ab`，已核准）：像素未動，但預設主持人的眨眼與眉毛動作會跟著改變（見「限制」）。
 
 ## 目錄
 
@@ -20,9 +20,9 @@
 | `examples/synthetic-script.json` | 合成範例腳本（不是節目台詞），供 schema 與測試使用 |
 | `tools/rehearse.py` | 彩排錄影：Playwright 開播出頁，由瀏覽器錄下本分頁的畫面與聲音（getDisplayMedia＋MediaRecorder），轉成 1280×720 mp4 |
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
-| `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 5 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
-| `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則（十八個檔，共 212 項） |
+| `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 70 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
+| `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險（26 個檔，共 272 項；含以 node 執行的情境） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 安裝（工具用）
@@ -30,13 +30,14 @@
 播出程式（`server.py`、`show/`、`web/`）只用 Python 標準函式庫。彩排與量測工具另外需要：
 
 ```bash
-pip install numpy psutil playwright edge-tts
+pip install numpy psutil edge-tts
+pip install -r requirements-rehearsal.txt   # 鎖定 playwright 1.58.0（見下）
 python -m playwright install chromium
 ```
 
 - `numpy`：音字量測（`tools/av_sync.py`）與語音裁切（`tools/voice_trim.py`）。
 - `psutil`：連線與行程監看（`tools/tree_monitor.py`）。
-- `playwright`：彩排錄影與瀏覽器測試（`tools/rehearse.py`，需要 Chromium）。
+- `playwright`：彩排錄影與瀏覽器測試（`tools/rehearse.py`，需要 Chromium）。**鎖定 1.58.0**（`requirements-rehearsal.txt`）：實測 1.66.1 錄出的畫面是 1280×712，底部被切掉。錄影後會檢查實際影格是 1280×720，不對就算失敗。
 - `edge-tts`：開演前產語音（`tools/make_voice.py`，會連網，只送出台詞文字）。
 - `ffmpeg` 與 `ffprobe` 需在 PATH 上，錄影轉檔與音字量測都用到。
 
@@ -94,7 +95,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 | 事件 | 偵測 | 處理 | 會不會叫模型 |
 | --- | --- | --- | --- |
 | 觀眾提問 | `POST /api/sim/question`（`--sim`）或之後接真實留言來源 | 先播接話句，再問模型一次（3 秒限時、只傳那一則留言、無工具權限）；逾時或失敗就播備援句。同一 `event_id` 不再呼叫 | 是，最多一次（預算在 `budget`）。只有帶 `--model-session` 才會啟動常駐模型程序 |
-| 遊戲卡住 | 遊戲 5 秒沒有任何事件 | 切到備援畫面（主持人與字幕，遊戲藏起來），播 F1、F2，請播出頁重開遊戲（等 `reload_timeout_s`）；成功就從開場重來，失敗就喚醒導播（只一次）並等 `wake_timeout_s`，等候期間仍是備援畫面；等導播時若腳本有 `sudden.game_stall.idle`，F1、F2 之後輪播待機台詞（12 句一輪不重複、每句隔 3～5 秒，接手／交還／stop 立刻切掉） | 否 |
+| 遊戲卡住 | 遊戲 5 秒沒有前進（播出頁每秒回報一次「遊戲更新有前進」，遊戲丟例外或凍住就不送） | 切到備援畫面（主持人與字幕，遊戲藏起來），播 F1、F2，請播出頁重開遊戲（等 `reload_timeout_s`，預設 14 秒，見「重新載入時限」）；成功就從開場重來，失敗就喚醒導播（只一次）並等 `wake_timeout_s`，等候期間仍是備援畫面；等導播時若腳本有 `sudden.game_stall.idle`，F1、F2 之後輪播待機台詞（12 句一輪不重複、每句隔 3～5 秒，接手／交還／stop 立刻切掉） | 否 |
 | 道具沒反應 | 道具 `timeout_s` 內沒有回執 | 第一次播 G1 並重試，再失敗播 G2 並本場停用該道具 | 否 |
 
 主線因突發事件而凍結，處理完接回。
@@ -121,15 +122,15 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 - 伺服器只綁 `127.0.0.1`。每個請求檢查 `Host` 必須是本機；POST 必須帶 `X-Show-Control: 1`，且 `Origin` 若存在必須是本機。跨來源網頁無法在不過預檢的情況下送出這些請求。
 - 模擬注入端點（`/api/sim/*`）只有 `--sim` 才開放。
 - 安全畫面是純 HTML 計時畫面，不依賴遊戲 iframe 或模型；播出頁每秒送心跳，伺服器記錄心跳中斷超過 1.5 秒的次數（`/api/counters`）。
-- 語音檔名經過白名單檢查，只從 `rehearsal-local/voice/` 讀取。
+- 語音檔名經過白名單檢查，只從 `rehearsal-local/voice-ready/`（或 `OFFLINE_SHOW_VOICE_DIR`）讀取。`--voice` 找不到 `manifest.json` 時會印出警告，並且全部靜音（只出字幕）。
 
 ## 語音
 
-每句台詞可以選填 `voice` 欄位（本機檔名，例如 `v0123abc….mp3`）。檔案放在 `rehearsal-local/voice/`，有檔就播，沒檔就靜音，字幕照常。播出程式（`server.py`、`show/`、`web/`）不產生語音，也不呼叫任何語音服務；演出中只讀本機檔案。
+每句台詞可以選填 `voice` 欄位（本機檔名，例如 `v0123abc….mp3`）。檔案放在 `rehearsal-local/voice-ready/`（裁掉開頭靜音後的播出檔），有檔就播，沒檔就靜音，字幕照常。播出程式（`server.py`、`show/`、`web/`）不產生語音，也不呼叫任何語音服務；演出中只讀本機檔案。
 
 語音分兩步：
 
-1. **開演前產檔（會連網）**：`python tools/make_voice.py <節目 JSON> ...`。這個工具用 edge-tts 的 `zh-CN-XiaoyiNeural`（曉伊），語速、音高沿用 `widgets/ai-host/server.py` 的 calm（+7%、+0Hz）。送出的只有台詞文字。每句最多重試 3 次，仍失敗就停止並印出原因，不會換成其他聲音。放不下的句子才加快語速（+20%、+35%），仍放不下就列出、不改台詞。產生的檔案與 `manifest.json`、`voice-report.json`、`produce-log.json` 都在 `rehearsal-local/voice/`，不進版控。
+1. **開演前產檔（會連網）**：`python tools/make_voice.py <節目 JSON> ...`。這個工具用 edge-tts 的 `zh-CN-XiaoyiNeural`（曉伊），語速、音高沿用 `widgets/ai-host/server.py` 的 calm（+7%、+0Hz）。送出的只有台詞文字。每句最多重試 3 次，仍失敗就停止並印出原因，不會換成其他聲音。放不下的句子才加快語速（+20%、+35%），仍放不下就列出、不改台詞。產生的檔案與 `manifest.json`、`voice-report.json`、`produce-log.json` 在 `rehearsal-local/voice/`（原檔）；`tools/voice_trim.py` 裁切後的播出檔在 `voice-ready/`。都不進版控。
 2. **演出（不連網）**：`--voice` 讓伺服器載入 `manifest.json`；播出頁只播本機檔，回報每句的開始、結束、被切掉的時間（`voice` 紀錄）。缺檔就靜音加字幕並記錄，不臨時連線補產。
 
 授權：edge-tts 是非官方介面，曉伊能否用於公開或營利直播尚未確認。這次只用於本機彩排；開播前要由主人決定。
@@ -180,24 +181,72 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 
 `tools/c_timeline.py` 列出：觸發、備援畫面、重開失敗、喚醒送出、take、第一個指令、reload 完成、goto、release、比賽重新開始、結尾，並檢查順序。自動化的假導播流程見 `tools/fake_director.py`（只透過本機 `control.py`，紀錄寫到 `OFFLINE_SHOW_DIRECTOR_LOG`）；`python tools/rehearse.py --run c-dry --plan c --sim --wake-cmd '[...,"tools/fake_director.py"]'` 會用它跑一次（輸出在 `rehearsal-local/runs/c-dry/`）。
 
+## 緊急停止與安全畫面
+
+遊戲與語音在不同情況下的處理（`web/player.js`，聲音靠 ai-host 的 `snake.html` 提供的每個 AudioContext 音量）：
+
+| 情況 | 遊戲 | 遊戲聲音 | 主持人語音與字幕 |
+| --- | --- | --- | --- |
+| 導播或程式切到安全畫面（`scene safe`，含連續出錯自動切） | 在背景照跑（不暫停，避免誤報卡住） | 靜音 | 照常 |
+| 備援畫面（`scene fallback`，或遊戲卡住時） | 在背景照跑 | 靜音（看不到的遊戲不出聲） | 照常 |
+| 緊急停止（`stop`） | 停下，不再更新、不再送事件 | 靜音 | 全部停止，之後不再有新聲音 |
+| 切回比賽畫面（`scene main`，遊戲已露出） | 照常 | 恢復 | 照常 |
+
+緊急停止不能復原，要重新開頁。
+
+## 重新載入時限
+
+三個時限必須是「播出頁 < 伺服器 < 導播」。`show/engine.py` 啟動時會檢查腳本的值落在中間，不符合就拒絕啟動。
+
+| 層級 | 限制 | 值 | 來源 |
+| --- | --- | --- | --- |
+| 播出頁（說話閘門） | 說話最長 6 秒、清字幕保險 1 秒、載入 3 秒、畫面順暢 1 秒 | 最長 11 秒 | `web/reloadgate.js` 的 `LIMITS` |
+| 伺服器等播出頁回執 | 腳本 `game_stall.reload_timeout_s`（沒寫就用預設） | 14 秒 | `RELOAD_WAIT_DEFAULT_S`；範例腳本 14 秒，本機節目腳本 20 秒 |
+| 導播指令逾時（最後保險） | `cmd_timeout` | 30 秒 | `CMD_TIMEOUT_DEFAULT_S` |
+
+測試：`tests/test_timeouts_stop.py`（用 node 讀播出頁的數字，對照伺服器、範例腳本與本段的表）。
+
+## 開錄前環境檢查與結束碼（彩排錄影）
+
+- 開錄前：播出頁待機 10 秒，最近這段的每秒畫面更新次數要至少 55 次才錄。不合格就不錄影（不產生 webm、mp4），結束碼 3，`result.json` 寫明 `env_precheck_hz`、`run_status: env_failed`。
+- 錄影中：整場的平均每秒更新低於 55 次，標為 `env_degraded`，結束碼 3，這一場不能當合格證據。
+- 錄影後：影格必須是 1280×720；語音全部失敗（沒有任何一句播出）不算成功。
+- 同名重跑：舊資料夾先改名為 `<名稱>.old-時間` 保留，不刪、不混用。
+
+| 結束碼 | 意思 |
+| --- | --- |
+| 0 | 合格（`run_status: ok`） |
+| 1 | 失敗：流程缺項、中途停止、`run_error`、沒有 mp4、影格尺寸不是 1280×720、語音全部失敗、錄影不可信 |
+| 2 | 刻意測失敗（`--expect-failure`），且真的失敗 |
+| 3 | 環境：開錄前不合格（未錄影），或錄影中變差 |
+
+測試：`tests/test_rehearse_guards.py`（開錄前不合格走真的 `__main__` 路徑，結束碼 3 且寫出 `result.json`）、`tests/test_rehearse_exit.py`。
+
+## 語音的保險
+
+每句語音最長等「語音長度加 1 秒」，就算結束：onended 沒來（音訊被中斷）也不會讓後面的語音與字幕全部停住。結束時停掉來源，恢復後不會把舊句子補播出來與新句子重疊。紀錄的 phase 是 `guard`（與 `cut` 一樣以紀錄時間計長度）。
+
 ## 測試
 
 ```bash
-python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start），56 項
+python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start、導播重開到伺服器時限才失敗），58 項
 python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400，17 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤，3 項
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
-python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease，8 項
-python tests/test_take.py            # take 的 ttl：無效請求不改任何狀態（不清 held、不讓舊 lease 過期）
+python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease，11 項
+python tests/test_take.py            # take 的 ttl：無效請求不改任何狀態（不清 held、不讓舊 lease 過期）；並跑到 TakeClearsQueuedSpeechTests
+python tests/test_timeouts_stop.py  # 重新載入時限的大小關係（播出頁 < 伺服器 < 導播，腳本與 README 一致）；導播重開到伺服器時限才失敗；緊急停止送 stop 給播出頁
+python tests/test_rehearse_guards.py  # 開錄前不合格走真的 __main__（結束碼 3、寫 result.json）；影格尺寸 1280×720；語音全部失敗；同名重跑改名保留；playwright 鎖 1.58.0
+python tests/test_runner_wiring.py  # 直接執行的測試檔會跑到所有測試類別
 python tests/test_av_sync.py         # 音字量測：未配對、超出 0.12 秒、句數不足都判未過；零能量與低 NCC 不採用；空片段與 ffmpeg 逾時也有測試，11 項
-python tests/test_tree_monitor.py    # 連線監看：伺服器早退後仍保留外部端點與行程名稱；UDP 沒有遠端位址時寫明限制；查詢失敗不當成根行程結束，11 項
-python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，12 項
+python tests/test_tree_monitor.py    # 連線監看：伺服器早退後仍保留外部端點與行程名稱；UDP 沒有遠端位址時寫明限制；查詢失敗不當成根行程結束；根行程不會是監看自己或 venv 啟動器，13 項
+python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，14 項
 python tests/test_rehearse_audio.py  # 錄影聲音設定：回音消除、降噪、自動增益必須明確為 false，實際值不符就不通過（不開瀏覽器），7 項
 ```
 
-前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。十二個測試檔可以平行執行（各檔直接 `python tests/test_*.py`），整組約 30 秒內跑完。
+前四項不呼叫真模型、不連外網。端到端測試只連本機 127.0.0.1，lease 檔放在暫存資料夾。測試檔可以平行執行（各檔直接 `python tests/test_*.py`，或 `python -m pytest`）；node 情境檔直接 `node tests/<名稱>_scenario.js web/<模組>.js`，需要帶 `web/*.js` 的路徑。
 
 ## 彩排錄影
 
@@ -219,13 +268,18 @@ python tools/check_audio.py rehearsal-local/runs/a                              
 
 - 只有一個角色（貓耳主持人），沒有換角色流程。
 - 目前沒有接真實直播留言來源，觀眾提問只能用模擬注入。
-- 遊戲卡住的偵測是「5 秒沒有事件」，不分辨遊戲是否真的凍結；卡住的原因（主執行緒忙碌、真實當機）都會被當成卡住。
+- 遊戲卡住的偵測看的是「遊戲更新有沒有前進」：播出頁每一格都跑完遊戲的更新才計數，遊戲丟例外或凍住時不會前進，5 秒後視為卡住。倒數、暫停、結算、暖機與重開時遊戲仍在更新，不會誤判。限制：播出頁必須在前景，瀏覽器會停掉背景分頁的畫面更新，遊戲也跟著停，會被當成卡住。
+- 緊急停止後不能復原：`stop` 會停下遊戲、靜音並停掉所有語音，直到重新開頁。
+- 語音中斷：音訊在播到一半被系統中斷時，每句最長等「語音長度加 1 秒」就結束，並嘗試 `resume()`；救不回來就只出字幕，之後不補播舊句。只有假的音訊環境測試，真實裝置上的中斷沒有實測。
+- 重開還沒完成就交還：開賽會等重開完成（新遊戲載入、閘門放行）才開始；若重開一直沒完成，比賽不會開始，要導播重新下指令。
+- 重開換頁時有一聲極小的聲響（約 0.04 秒、約 −50 dB，出現在第一句之前）。來源未確認：推測是新遊戲頁開始出聲（iframe 換頁時）。不擋驗收，列為已知限制。
+- 預設主持人（`widgets/ai-host` 的 host.psd）的眨眼與眉毛動作會因圖層名稱改動而改變，合併前要看一次畫面。
 - 播出頁需要有硬體加速的瀏覽器，否則幀率太低，錄影會斷。
 - 語音：曉伊是 edge-tts（非官方介面）；能否用於公開或營利直播尚未確認，開播前要由主人決定。只用於本機彩排。
 - 語音只在開演前產檔。演出中若缺檔就靜音加字幕，不會臨時補產。
 - 待機台詞（`sudden.game_stall.idle`，選填）：只在本機腳本裡，公開範例與測試一律用合成句；等導播時於 F1、F2 之後輪播，接手、交還、stop 立刻切掉。沒有這個欄位就維持原本的備援畫面。
 - 字幕排隊：播出頁在上一句語音播放中收到新字幕時會等它播完才顯示，避免切掉語音（反應句如道具失敗、重開完成）。排隊的句子字幕與語音同時出現，但會比伺服器的計時晚，最長以上一句的長度為準。
-- 音字同步：播出頁開演前就把所有語音檔預先載入（`/api/voices`，`preload='auto'`），開始演出時只重設播放位置再播，不再臨時載入。舊版 (b) 有一句晚 0.47 秒，原因是遊戲開始時的載入與語音同時發生，已改為重開比賽延後 0.7 秒開始。
+- 音字同步：播出頁開演前用 Web Audio 把所有語音檔解碼到記憶體（`/api/voices`），開始演出時排程播放，不再臨時載入。舊版 (b) 有一句晚 0.47 秒，原因是遊戲開始時的載入與語音同時發生，已改為重開比賽延後 0.7 秒開始。
   - **更正**：先前寫的「0.008／0.009／0.01 秒」是播放紀錄與字幕時間的差，不是影片裡的音字差，不能當作成片同步的證據。
   - 成片量測（`tools/av_sync.py`，只讀 mp4；字幕第一格對上該句語音在影片中的聲音起點）：
     - a3（劇本 a，單一標記對齊）：36 句全部在 0.12 秒內，平均 −0.017 秒，最大絕對誤差 0.093 秒。通過。
@@ -237,5 +291,5 @@ python tools/check_audio.py rehearsal-local/runs/a                              
     - c-dry3（假導播，備援畫面停 65 秒才接手，單一標記）：48 句中 41 句在 0.12 秒內，最大 0.321 秒。**未通過**。超出的都是字幕比聲音晚（+0.16 到 +0.32 秒），字幕送出到畫出只差約 0.01–0.03 秒，線性殘差也偏大，原因未查明。
     - c2-synced（c2 畫面不動，聲音依量到的偏移 −0.435 秒重混）：38 句量到，平均 0.0 秒，最大絕對誤差 0.095 秒，全部在 0.12 秒內。1 句在片頭就已顯示字幕，無法量到。**此為事後重混（依量到的偏移改聲音，畫面不動），不是現場錄影，不作為驗收依據；產生它的 `tools/remix_synced.py` 已移除（它呼叫的 `mix_voice` 已不存在）。**
 - 領先易主：遊戲本身不送出「換人領先」事件，播出頁是比較兩邊分數推導的。分差要到 2 分以上才算領先，換人後 8 秒內不重複觸發（冷卻）；分數不穩時靠分差門檻避免來回觸發。這假設分數是整數、同一局內分數不會倒退，若遊戲實際規則不同，要重新檢查。「領先易主」台詞是依完整台本補上缺的句子（經主人同意），既有台詞沒有改動；新句子的語音在開演前用曉伊產檔。
-- 重開比賽：重新載入遊戲只確認可用，仍停在備援畫面，只有 B4 的「開始比賽」會真的開賽（避免開兩次）。
+- 重開比賽：重新載入遊戲只確認可用，仍停在備援畫面，只有 B4 的「開始比賽」會真的開賽（避免開兩次）。重開還沒完成就交還時，開賽會等重開完成（見上）。
 - 冷啟動模型：常駐的 claude 程序在第一次提問時超過 3 秒（實測 3.01 秒逾時，見 `rehearsal-local/probe-model.json`），因此第一則提問會落到備援句；之後的提問約 1 秒內回答。3 秒上限沒有放寬。

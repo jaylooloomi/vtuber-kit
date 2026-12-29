@@ -35,7 +35,7 @@ MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=ut
 
 
 def load_voices():
-    """讀 rehearsal-local/voice/manifest.json：文字 → {file, sec}。沒有檔就回空表（全部靜音加字幕）。"""
+    """讀語音資料夾（預設 rehearsal-local/voice-ready/）的 manifest.json：文字 → {file, sec}。沒有檔就回空表（全部靜音加字幕）。"""
     f = VOICE_DIR / 'manifest.json'
     if not f.is_file():
         return {}
@@ -89,6 +89,8 @@ class Server:
             self.session = model.Session()
             ask = self.session.ask
         voices = load_voices() if voice else {}
+        if voice and not voices:   # 找不到 manifest 時不可以安靜地全部靜音
+            print(f'警告：--voice 但找不到 {VOICE_DIR / "manifest.json"}，所有語音都會靜音（只出字幕）', file=sys.stderr)
         self.voice_count = len(voices)
         self.voice_files = sorted({v['file'] for v in voices.values()})   # 播出頁開演前預先載入的清單
         self.show = Show(self.script, clock=time.monotonic, ask=ask, log_path=log_path,
@@ -155,7 +157,7 @@ def make_handler(srv):
             if p in SHARED_FILES:
                 return self._file(SHARED / SHARED_FILES[p])
             if p.startswith('/voice/'):
-                # 語音檔只從本機 rehearsal-local/voice/ 讀；檔名經過 VOICE_RE 檢查，沒有檔就 404（播出頁會靜音）
+                # 語音檔只從本機語音資料夾（voice-ready/）讀；檔名經過 VOICE_RE 檢查，沒有檔就 404（播出頁會靜音）
                 name = p[len('/voice/'):]
                 if not S.VOICE_RE.match(name):
                     return self._send(404, {'error': 'not found'})
@@ -236,7 +238,7 @@ def make_handler(srv):
                 if not S.VOICE_RE.match(name):
                     return self._send(400, {'error': 'voice'})
                 phase = str(d.get('phase', ''))[:8]
-                if phase not in ('play', 'audible', 'sub', 'paint', 'start', 'end', 'cut', 'error', 'blocked'):   # play：叫播放；audible：估計實際出聲；sub：字幕出現；paint：字幕真的畫到螢幕的那一格；start：舊版（已不再送）
+                if phase not in ('play', 'audible', 'sub', 'paint', 'start', 'end', 'cut', 'guard', 'error', 'blocked'):   # play：叫播放；audible：估計實際出聲；sub：字幕出現；paint：字幕真的畫到螢幕的那一格；guard：語音播完的保險時間到（onended 沒來）；start：舊版（已不再送）
                     return self._send(400, {'error': 'phase'})
                 try:
                     ms = int(d.get('ms') or 0)
@@ -271,7 +273,7 @@ def main():
     ap.add_argument('--model-session', action='store_true',
                     help='啟動常駐的真模型程序，供觀眾提問用（不帶這個旗標就不會啟動任何模型程序）')
     ap.add_argument('--wake-timeout', type=float, default=None)
-    ap.add_argument('--voice', action='store_true', help='使用 rehearsal-local/voice/manifest.json 的離線語音（字幕時間跟語音長度）')
+    ap.add_argument('--voice', action='store_true', help='使用 rehearsal-local/voice-ready/manifest.json 的離線語音（字幕時間跟語音長度）')
     a = ap.parse_args()
     # 行程層級稽核：只在伺服器行程裝上，計數對外連線、DNS 與子行程
     sys.addaudithook(_audit)
