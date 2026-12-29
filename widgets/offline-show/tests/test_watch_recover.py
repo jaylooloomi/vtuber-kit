@@ -123,6 +123,8 @@ class WatchRecoverE2E(unittest.TestCase):
                 break
             except OSError:
                 time.sleep(0.1)
+        cls.pid = 'test-page'
+        cls.http('POST', '/api/page', {'pid': cls.pid})   # 播出頁登記（伺服器只採用目前播出頁的請求）
 
     @classmethod
     def tearDownClass(cls):
@@ -136,6 +138,8 @@ class WatchRecoverE2E(unittest.TestCase):
 
     @classmethod
     def http(cls, method, path, body=None):
+        if method == 'POST' and path in ('/api/start', '/api/ack', '/api/game', '/api/heartbeat', '/api/voice') and isinstance(body, dict):
+            body = dict(body, pid=cls.pid)
         data = json.dumps(body).encode('utf-8') if body is not None else None
         r = urllib.request.Request(f'http://127.0.0.1:{cls.port}{path}', data=data, method=method)
         r.add_header('X-Show-Control', '1')

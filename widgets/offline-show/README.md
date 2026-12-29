@@ -22,7 +22,7 @@
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
 | `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 70 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，輸出放在 `rehearsal-local/runs/<名稱>.monitor/`（在 `runs/<名稱>` 外面，錄影的同名重跑不會搬走它）。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險（29 個檔，共 327 項；含以 node 執行的情境） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險（29 個檔，共 339 項；含以 node 執行的情境） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 安裝（工具用）
@@ -114,11 +114,24 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 
 播出頁在 `tenSeconds` 時會算出同分與否（兩位玩家分數相同），送給伺服器。
 
+## 播出頁：只認一個
+
+- 每個頁面載入時產生一個代號，每個請求都帶著。伺服器只採用目前播出頁的心跳、遊戲事件、開始、語音回報與回執，其餘（預覽頁、舊頁、沒帶代號）一律 409 不採用。
+- 先到先得：沒有播出頁時，第一個登記的頁面成為播出頁。之後開的頁面是預覽頁，畫面寫「已有另一個播出頁，這一頁不播出」，不載入遊戲與主持人、不出聲、沒有開始鈕。
+- 預覽頁不會自己升級：新頁在載入後的 15 秒內，若原播出頁還沒逾時，每秒重試登記；之後就維持預覽，要關掉另一頁再重新整理。
+- 讓位：舊頁關閉或重新整理時送出讓位（keepalive）。若沒有收到讓位，前景頁 5 秒沒心跳、背景頁 75 秒沒心跳就視為離開，新頁可以登記。
+- 換成新的播出頁後，背景狀態以新頁為準。
+
 ## 喚醒導播
 
 兩種通知要分開：**喚醒**（`OFFLINE_SHOW_WAKE_CMD`）只用在真的需要接手（卡住且沒有值班），會啟動導播接手流程；**提醒**（`OFFLINE_SHOW_NOTIFY_CMD`，選填）只在播出頁切到背景時送一次，不接手、不重開，沒設定就只寫入紀錄。背景提醒不會呼叫喚醒指令；假導播收到 `background-` 開頭的事件也只記錄、不接手。
 
 （值班中有人接手時不會用到這裡，見「值班：watch 與 recover」。）設定環境變數 `OFFLINE_SHOW_WAKE_CMD` 為 JSON 陣列，例如 `["<喚醒程式>", "<參數>"]`。程式以參數陣列執行（不經 shell），只帶事件 ID（放在環境變數 `OFFLINE_SHOW_EVENT_ID`），**絕不放觀眾留言**。沒設定就照備援流程走，不會失敗。
+
+- 播出頁切到背景時，只做兩件事：寫入紀錄；若設定了提醒指令（`OFFLINE_SHOW_NOTIFY_CMD`，選填）就送一次提醒。提醒不接手、不切場景、不重開。
+- 背景期間節目時間停住，回前景再繼續；比賽中背景超過 120 秒，就進入等導播並喚醒一次（事件代號是 `hidden-N`，不是 `background-` 開頭）。
+- 正式環境不設提醒指令。值班時看 `watch` 的輸出就會知道播出頁在背景。**沒有人看 watch、也沒設提醒指令時，背景 120 秒內不會有人知道；120 秒後才進入等導播並喚醒。**
+- 假導播收到 `background-` 開頭的事件只記錄、不接手，作為第二道防線。
 
 ## 安全
 
@@ -239,11 +252,11 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 ## 測試
 
 ```bash
-python tests/test_background_handback.py  # 背景分頁（不算沉默、不重開、通知一次、回前景從零算、背景超過導播逾時才等導播）；同一段比賽自動重開最多 2 次；交還後等 game_start 才算 5 秒、等開賽時限 20 秒；show.jsonl 寫入同一把鎖（多執行緒無壞行）；頁面狀態以心跳校正、回到前景時等開賽計時重算、背景只提醒不喚醒、假導播不接背景提醒、劇本兩個開賽點擋下，26 項
+python tests/test_background_handback.py  # 背景分頁（不算沉默、不重開、通知一次、回前景從零算、背景超過導播逾時才等導播）；同一段比賽自動重開最多 2 次；交還後等 game_start 才算 5 秒、等開賽時限 20 秒；show.jsonl 寫入同一把鎖（多執行緒無壞行）；頁面狀態以心跳校正、回到前景時等開賽計時重算、背景只提醒不喚醒、假導播不接背景提醒、劇本兩個開賽點擋下、只認一個播出頁、背景時節目時間停住、未送重開的卡住在背景時等回前景，31 項
 python tests/test_rehearse_fixes.py    # 語音缺檔進 voice_lines_failed（全部缺檔結束碼 1、只缺幾句列出檔名）；show.jsonl 壞行跳過並記數量，6 項
 python tests/test_runner_wiring.py     # 測試入口：每個測試檔的 unittest.main() 都在檔尾；直接執行 test_take.py、test_tree_monitor.py 會跑到全部類別，4 項
 python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start、導播重開到伺服器時限才失敗），58 項
-python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400，17 項
+python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時），23 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤，3 項
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）；背景時 watch 只回報一次 page_background、不接手
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
@@ -256,7 +269,7 @@ python tests/test_runner_wiring.py  # 直接執行的測試檔會跑到所有測
 python tests/test_av_sync.py         # 音字量測：未配對、超出 0.12 秒、句數不足都判未過；零能量與低 NCC 不採用；空片段與 ffmpeg 逾時也有測試，11 項
 python tests/test_tree_monitor.py    # 連線監看：伺服器早退後仍保留外部端點與行程名稱；UDP 沒有遠端位址時寫明限制；查詢失敗不當成根行程結束；根行程不會是監看自己或 venv 啟動器，13 項
 python tests/test_idle.py            # 備援待機台詞：F1、F2 後才輪播、12 句一輪不重複、每句隔 3～5 秒、take／release／stop 立刻切掉、沒有欄位時不變、欄位錯誤擋下，14 項
-python tests/test_playstate.py       # 接線（alive 只在畫面前進時送、停止後遊戲凍住、停止後靜音的三處，各自改壞都會失敗；背景回報、開始時 resume 限時、立即字幕照長度）與開賽作廢（web/playstate.js）：重開中的開賽、700 毫秒計時、reload_game／緊急停止／備援或安全畫面／接手／重開失敗都作廢；遊戲前進計數（web/gameprogress.js）：update 或 render 丟例外、context 遺失都不前進；接線與接手送 takeover、停止後不出字幕、只靠 alive 延長沉默時間，17 項（含 node 情境）
+python tests/test_playstate.py       # 接線（alive 只在畫面前進時送、停止後遊戲凍住、停止後靜音的三處，各自改壞都會失敗；背景回報、開始時 resume 限時、立即字幕照長度）與開賽作廢（web/playstate.js）：重開中的開賽、700 毫秒計時、reload_game／緊急停止／備援或安全畫面／接手／重開失敗都作廢；遊戲前進計數（web/gameprogress.js）：update 或 render 丟例外、context 遺失都不前進；接線與接手送 takeover、停止後不出字幕、只靠 alive 延長沉默時間，18 項（含 node 情境）
 python tests/test_rehearse_audio.py  # 錄影聲音設定：回音消除、降噪、自動增益必須明確為 false，實際值不符就不通過（不開瀏覽器），7 項
 ```
 
