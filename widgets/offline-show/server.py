@@ -230,6 +230,8 @@ def make_handler(srv):
                 if srv.last_hb is not None and sh.state()['scene'] == 'safe' and now - srv.last_hb > 1.5:
                     srv.hb_gaps.append(round(now - srv.last_hb, 2))
                 srv.last_hb = now
+                if 'hidden' in d:
+                    sh.heartbeat(hidden=bool(d.get('hidden')))   # 心跳帶的背景狀態：以它為準
                 return self._send(200, {'ok': True})
             if p == '/api/start':
                 return self._send(200, {'started': sh.start()})

@@ -207,5 +207,51 @@ class LogLockTests(unittest.TestCase):
         self.assertEqual(len(lines), 600)
 
 
+class PageStateSyncTests(unittest.TestCase):
+    """頁面狀態以心跳為準：重新整理、漏掉一次事件都會自己恢復；開賽等待的計時也要在回到前景時重算。"""
+
+    def setUp(self):
+        self.h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        self.h.show.start()
+        self.h.alive = False
+        in_match(self.h, started=False)
+
+    def test_heartbeat_hidden_starts_background_once(self):
+        self.h.show.heartbeat(hidden=True)
+        self.h.show.heartbeat(hidden=True)
+        self.assertTrue(self.h.show.page['hidden'])
+        self.assertEqual(len(self.h.wakes), 1, '同一段背景只通知一次')
+
+    def test_heartbeat_visible_recovers_missed_visible_event(self):
+        self.h.show.game_event('hidden')
+        self.h.step(10)
+        self.h.show.heartbeat(hidden=False)   # 漏掉 visible 事件：心跳帶的是前景，要自己恢復
+        self.assertFalse(self.h.show.page['hidden'])
+        self.assertEqual(len([x for x in self.h.show.events_log if x.get('kind') == 'page_visible']), 1)
+
+    def test_fresh_page_reports_foreground_clears_stale_background(self):
+        # 舊頁面關閉時送出 hidden，新頁面在前景：不可以一直以為在背景
+        self.h.show.game_event('hidden')
+        self.h.show.heartbeat(hidden=False)
+        self.h.alive = True
+        self.h.step(8)
+        self.assertEqual(self.h.show.stall_n, 0, '前景、遊戲有在送 alive 時不能判卡住')
+        self.assertFalse(self.h.show.page['hidden'])
+
+    def test_visible_restarts_start_wait_too(self):
+        # 背景久了回來，還在等 game_start：等開賽的計時也要從回到前景重算，不能立刻判卡住
+        self.h.show.game_event('hidden')
+        self.h.step(60)
+        self.h.show.game_event('visible')
+        self.h.step(E.START_WAIT_S - 2)
+        self.assertEqual(self.h.show.stall_n, 0)
+
+    def test_state_exposes_page_background(self):
+        self.h.show.game_event('hidden')
+        st = self.h.show.state()
+        self.assertTrue(st['page']['hidden'])
+        self.assertEqual(st['page']['n'], 1)
+
+
 if __name__ == '__main__':
     unittest.main()

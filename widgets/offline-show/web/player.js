@@ -364,9 +364,12 @@
   // 每秒送一次「還活著」，但只在遊戲更新有前進時送：遊戲丟例外或凍住時，伺服器會看到沉默超過 5 秒。
   // 倒數、暫停、結算、暖機、重開時遊戲的更新照跑，所以不會誤判。
   // 播出頁在背景（分頁切走）：背景期間瀏覽器不再排畫面，比賽沒有前進，回報給引擎（不算沉默、不重開，只通知導播）
-  const reportVisibility = () => post('/api/game', { name: document.hidden ? 'hidden' : 'visible', data: {} });
+  // 頁面正在關閉或重新整理時不回報 hidden（舊頁面的背景不該算到新頁面上）；新頁面載入時一律回報目前狀態
+  let unloading = false;
+  window.addEventListener('beforeunload', () => { unloading = true; });
+  const reportVisibility = () => { if (!(unloading && document.hidden)) post('/api/game', { name: document.hidden ? 'hidden' : 'visible', data: {} }); };
   document.addEventListener('visibilitychange', reportVisibility);
-  if (document.hidden) reportVisibility();
+  reportVisibility();
   let aliveSent = -1;
   setInterval(() => {
     if (!matchOn || !G || stopped || progress() === aliveSent) return;
@@ -445,7 +448,10 @@
     const d = new Date(), p = (n, w = 2) => String(n).padStart(w, '0');
     $('clock').textContent = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${Math.floor(d.getMilliseconds() / 100)}`;
   }, 100);
-  setInterval(() => { hb++; $('hbn').textContent = hb; post('/api/heartbeat', { scene: document.body.dataset.scene }); }, 1000);
+  // 心跳每秒帶上目前是否在背景：伺服器以它為準修正（漏掉一次 visible／hidden 事件也會自己恢復）
+  const beat = () => { hb++; $('hbn').textContent = hb; post('/api/heartbeat', { scene: document.body.dataset.scene, hidden: document.hidden && !unloading }); };
+  beat();
+  setInterval(beat, 1000);
 
   // 錄影同步標記（只給彩排錄影呼叫）：左上角亮一塊洋紅色方塊 400 毫秒，回傳瀏覽器時鐘（Date.now，毫秒）。
   // 錄影工具在影片裡找到這塊顏色的第一格，就能把瀏覽器時間換成影片時間，不用猜錄影的起點。

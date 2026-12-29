@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -194,6 +195,54 @@ class WatchRecoverE2E(unittest.TestCase):
         wakes = [x for x in log if x.get('kind') == 'wake']
         self.assertEqual([w.get('method') for w in wakes], ['watch'])   # 接手後沒有外部喚醒
         self.assertFalse(self.lease.exists())                            # release 後 lease 已清除
+
+
+
+class WatchBackgroundTests(unittest.TestCase):
+    """值班 watch：播出頁進入背景時回報一次（不結束）；同一段背景不重複；卡住的通知（waiting_director）照常結束。"""
+
+    def _run(self, states):
+        import control
+        seq = list(states)
+        def fake_req(method, path, body=None, timeout=5):
+            if path == '/api/state':
+                return seq.pop(0) if len(seq) > 1 else seq[0]
+            return {'ok': True}
+        out = io.StringIO()
+        with unittest.mock.patch.object(control, 'try_req', fake_req), \
+                unittest.mock.patch.object(control, 'related_records', lambda: []), \
+                unittest.mock.patch.object(control.time, 'sleep', lambda s: None), \
+                contextlib.redirect_stdout(out):
+            rc = control.cmd_watch(60)
+        dec, text, lines = json.JSONDecoder(), out.getvalue(), []
+        i = 0
+        while i < len(text):
+            if text[i].isspace():
+                i += 1
+                continue
+            obj, i = dec.raw_decode(text, i)
+            lines.append(obj)
+        return rc, lines
+
+    def test_background_reported_once_and_watch_keeps_waiting(self):
+        fg = {'phase': 'running', 'page': {'hidden': False, 'n': 0}}
+        bg = {'phase': 'running', 'page': {'hidden': True, 'n': 1}}
+        wait = {'phase': 'waiting_director', 'director_event': 'stall-1', 'page': {'hidden': False, 'n': 1}}
+        rc, lines = self._run([fg, bg, bg, bg, wait])
+        bgs = [x for x in lines if x.get('result') == 'page_background']
+        self.assertEqual(len(bgs), 1, '同一段背景只回報一次')
+        self.assertIn('不需要接手', bgs[0]['note'])
+        self.assertEqual(lines[-1]['result'], 'waiting_director')
+        self.assertEqual(rc, 0)
+
+    def test_second_background_period_reports_again(self):
+        bg1 = {'phase': 'running', 'page': {'hidden': True, 'n': 1}}
+        fg = {'phase': 'running', 'page': {'hidden': False, 'n': 1}}
+        bg2 = {'phase': 'running', 'page': {'hidden': True, 'n': 2}}
+        end = {'phase': 'ending', 'page': {'hidden': False, 'n': 2}}
+        rc, lines = self._run([bg1, fg, bg2, end])
+        self.assertEqual(len([x for x in lines if x.get('result') == 'page_background']), 2)
+        self.assertEqual(rc, 2)
 
 
 if __name__ == '__main__':

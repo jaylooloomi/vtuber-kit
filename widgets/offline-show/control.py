@@ -115,6 +115,7 @@ def related_records(limit=10):
 def cmd_watch(timeout):
     start = time.time()
     seen = False
+    bg_n = None   # 已回報過的背景段（page.n）
     while True:
         st = try_req('GET', '/api/state')
         now = time.time()
@@ -125,6 +126,14 @@ def cmd_watch(timeout):
         seen = True
         try_req('POST', '/api/watch', {'state': 'standby'})   # 值班登記（心跳）
         phase = st.get('phase')
+        page = st.get('page') or {}
+        if page.get('hidden') and page.get('n') != bg_n:
+            # 播出頁進入背景：只回報一次（同一段背景），不結束、不需要接手；程式不重開、不切場景
+            bg_n = page.get('n')
+            print(json.dumps({'result': 'page_background', 'page_n': bg_n, 'phase': phase, 'scene': st.get('scene'),
+                              'waited_s': round(now - start, 1), 'at_unix': round(now, 3),
+                              'note': '播出頁在背景：程式不重開、不切場景，不需要接手；watch 繼續等'},
+                             ensure_ascii=False), flush=True)
         if phase == 'waiting_director':
             ev = st.get('director_event')
             try_req('POST', '/api/watch', {'state': 'notified', 'event': ev})   # 通知已送出；之後 20 秒內要有人 take

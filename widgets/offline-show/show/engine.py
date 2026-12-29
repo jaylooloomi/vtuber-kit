@@ -611,6 +611,33 @@ class Show:
         self._log('wake', event_id=event_id, sent=bool(ok), method='external',
                   note='' if ok else '未設定喚醒指令，照備援流程走')
 
+    def _set_page_hidden(self, hidden, now):
+        """播出頁背景狀態的唯一入口（頁面事件與心跳都走這裡）。背景開始：通知導播一次；回到前景：沉默與開賽等待都從零重算。"""
+        if hidden and not self.page['hidden']:
+            self.page.update(hidden=True, since=now)
+            self.page['n'] += 1
+            self._log('page_hidden', n=self.page['n'])
+            # 直接通知外部（不經值班）：值班只在 waiting_director 才會醒；值班也會從 /api/state 的 page 看到背景
+            eid = f"background-{self.page['n']}"
+            self.woken.add(eid)
+            ok = self.wake_fn(eid)
+            self._log('wake', event_id=eid, sent=bool(ok), method='external',
+                      note='播出頁在背景：通知導播，不切場景、不重開、不需要接手')
+        elif not hidden and self.page['hidden']:
+            self.page.update(hidden=False, since=None)
+            if self.match['active']:
+                self.match['last_event'] = now
+                self.match['began'] = now      # 等開賽的計時也從回到前景重算
+            self._log('page_visible', n=self.page['n'])
+
+    def heartbeat(self, hidden=None):
+        """播出頁每秒的心跳帶目前是否在背景：以它為準修正（漏掉事件、重新整理後都會恢復）。"""
+        if hidden is None:
+            return {'ok': True}
+        with self.lock:
+            self._set_page_hidden(bool(hidden), self.clock())
+            return {'ok': True}
+
     def watch_report(self, state, event=None):
         """值班 watch 的心跳（standby）與通知（notified）。只登記，不接手。"""
         with self.lock:
@@ -867,24 +894,8 @@ class Show:
             # 在畫面凍住、只有更新還在跑時也會出現，不能用來延長沉默時間
             if (self.match['active'] and name == 'alive') or name == 'matchEnd':
                 self.match['last_event'] = now
-            if name == 'hidden':   # 播出頁切到背景：不算沉默，通知導播一次（同一段背景只一次）
-                if not self.page['hidden']:
-                    self.page.update(hidden=True, since=now)
-                    self.page['n'] += 1
-                    self._log('page_hidden', n=self.page['n'])
-                    # 直接通知外部（不經值班）：值班只在 waiting_director 才會醒，背景期間程式仍是 running
-                    eid = f"background-{self.page['n']}"
-                    self.woken.add(eid)
-                    ok = self.wake_fn(eid)
-                    self._log('wake', event_id=eid, sent=bool(ok), method='external',
-                              note='播出頁在背景：通知導播，不切場景、不重開')
-                return {'ok': True}
-            if name == 'visible':  # 回到前景：沉默從零重新算；沒有人接手就照常走
-                if self.page['hidden']:
-                    self.page.update(hidden=False, since=None)
-                    if self.match['active']:
-                        self.match['last_event'] = now
-                    self._log('page_visible', n=self.page['n'])
+            if name in ('hidden', 'visible'):   # 播出頁切換背景／前景（頁面事件；心跳也會帶同樣的狀態，見 heartbeat）
+                self._set_page_hidden(name == 'hidden', now)
                 return {'ok': True}
             if name == 'matchEnd':
                 w = {0: 'p1', 1: 'p2'}.get(data.get('winner'), data.get('winner'))
@@ -973,6 +984,7 @@ class Show:
                 'director_event': self.director_event if self.phase == 'waiting_director' else None,
                 'wake_pending': self.wake_pending['event'] if self.wake_pending else None,
                 'watch': ({'state': self.watch['state'], 'age_s': round(now - self.watch['last'], 1)} if self.watch else None),
+                'page': {'hidden': self.page['hidden'], 'n': self.page['n']},
             }
 
     def handovers_view(self):

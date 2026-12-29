@@ -90,7 +90,9 @@ class WiringTests(unittest.TestCase):
     def test_background_reported_to_engine(self):
         self.assertIn("document.addEventListener('visibilitychange', reportVisibility)", self.js)
         self.assertIn("name: document.hidden ? 'hidden' : 'visible'", self.js)
-        self.assertIn('if (document.hidden) reportVisibility()', self.js)   # 一開頁就在背景也要回報
+        self.assertIn('reportVisibility();\n', self.js)                   # 每次載入都回報目前狀態（不只在背景時）
+        self.assertIn("window.addEventListener('beforeunload'", self.js)   # 卸載中不回報 hidden
+        self.assertIn("hidden: document.hidden && !unloading", self.js)     # 心跳帶背景狀態，伺服器以它為準
 
     def test_resume_at_start_is_time_limited(self):
         i = self.js.index("  $('start').onclick")
