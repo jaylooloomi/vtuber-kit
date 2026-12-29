@@ -952,6 +952,8 @@ class Show:
         self.phase = 'running'
         self.held = None
         self.match = {'active': False, 'last_event': now, 'result': None}
+        if self.swap is not None:
+            self.swap['wait_s'] = 0.0   # 還在等播出頁：交還後重新計 30 秒，不會立刻又回到等導播
         rec.update(status='done', reason=f'從 {self.order[self.cursor]} 接回{note}')
         self._log('cmd', cmd_id=rec['cmd_id'], cmd='release', status='done', resume=self.order[self.cursor],
                   **({'reason': rec['reason']} if note else {}))

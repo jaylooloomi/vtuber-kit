@@ -361,6 +361,17 @@ class ApprovedGapTests(unittest.TestCase):
         h.step(2)
         self.assertEqual(h.wakes, ['page-1'])
 
+    def test_handback_before_page_is_ready_gets_a_fresh_thirty_seconds(self):
+        """超過 30 秒由導播接手，頁面還沒好就交還：重新計 30 秒，不可以立刻又回到等導播。"""
+        h = PH(); h.to_match(); h.swap(load_s=None); h.step(31)
+        self.assertEqual(h.show.phase, 'waiting_director')
+        lease = h.show.command(cmd('take', ttl=60))['lease']; h.step(5)
+        self.assertEqual(h.show.command(cmd('release', lease=lease))['status'], 'done')
+        h.step(20)
+        self.assertEqual(h.show.phase, 'running')
+        h.show.page_change('loaded'); h.step(1)
+        self.assertEqual((h.show.cue_id, h.wakes), ('S3', ['page-1']))
+
     def test_no_wake_when_ready_stopped_ending_or_director(self):
         def ready(h): pass
         def stopped(h): h.show.start(); h.step(2); h.show.command(cmd('stop'))
