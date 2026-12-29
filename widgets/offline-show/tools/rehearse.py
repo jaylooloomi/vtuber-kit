@@ -120,7 +120,9 @@ def voice_timeline(logs, to_video, trim):
         name = x['name']
         end = next((y for y in logs[i + 1:] if y.get('kind') == 'voice' and y.get('name') == name
                     and y.get('phase') in END_PHASES), None)
-        sub = next((y for y in reversed(logs[:i]) if y.get('kind') == 'voice' and y.get('name') == name
+        # 字幕改成聲音開始後才顯示，sub 可能記在 start 之後：在這句結束前找最近的一筆
+        j = logs.index(end) if end is not None else len(logs)
+        sub = next((y for y in reversed(logs[:j]) if y.get('kind') == 'voice' and y.get('name') == name
                     and y.get('phase') == 'sub'), None)
         start_s = to_video(x['client_ms']) - trim
         if end is None or end['phase'] in ('error', 'blocked'):

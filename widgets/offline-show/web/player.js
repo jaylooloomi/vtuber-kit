@@ -65,25 +65,46 @@
   }
   // 語音的實際開始、結束、被切掉，用瀏覽器時鐘回報給伺服器（紀錄裡的 client_ms）
   const logVoice = (name, phase) => post('/api/voice', { name, phase, ms: Date.now() });
-  function playVoice(name) {
+  // 字幕等聲音真的開始才出現（audio 的 playing 事件），不在呼叫 play() 時就先顯示，
+  // 否則解碼、緩衝的時間會讓字幕比聲音早（QA 第一次驗收：早 0.33～0.59 秒）。
+  // 沒有語音檔、播放被擋、出錯，或 SUB_WAIT_MS 內聲音沒開始，就直接顯示字幕，節目不停。
+  const SUB_WAIT_MS = 1500;
+  let pendingSub = null;   // 等聲音開始的那一句：{ el, show, timer }
+  function cancelPendingSub() { if (pendingSub) { clearTimeout(pendingSub.timer); pendingSub = null; } }
+  function showNow(d) {
+    caption(d.text, d.mood, d.duration);
+    if (d.voice) {
+      logVoice(d.voice, 'sub');   // 字幕送出的時間（JS 改 DOM 的時刻）
+      requestAnimationFrame(() => logVoice(d.voice, 'paint'));   // 字幕真的畫到螢幕的那一格（診斷用）
+    }
+  }
+  function stopVoice() {
+    cancelPendingSub();
     if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
-    if (!name) return;
+  }
+  function playVoice(d) {
+    stopVoice();
+    const name = d.voice;
+    if (!name) { showNow(d); return; }
     // 開演前已預先載入（preloadVoices），直接用同一個元素從頭播，避免第一次播放時才解碼而晚到
     let a = voiceCache[name];
     if (a && a.readyState >= 2) { a.currentTime = 0; } else { a = new Audio('/voice/' + name); voiceCache[name] = a; }
     voiceName = name;
-    logVoice(name, 'sub');   // 字幕送出的時間（JS 改 DOM 的時刻）
-    requestAnimationFrame(() => logVoice(name, 'paint'));   // 字幕真的畫到螢幕的那一格（診斷用）
-    a.onplay = () => logVoice(name, 'start');
+    const p = { el: a, timer: 0 };
+    const reveal = () => { if (pendingSub !== p) return; cancelPendingSub(); showNow(d); };
+    p.timer = setTimeout(reveal, SUB_WAIT_MS);
+    pendingSub = p;
+    a.onplay = null;
+    a.onplaying = () => { if (voiceEl !== a) return; reveal(); logVoice(name, 'start'); };
     a.onended = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'end'); drainSubs(); };
-    a.onerror = () => { if (voiceEl === a) voiceEl = null; logVoice(name, 'error'); drainSubs(); };
-    a.play().catch(() => { if (voiceEl === a) voiceEl = null; logVoice(name, 'blocked'); drainSubs(); });
+    a.onerror = () => { reveal(); if (voiceEl === a) voiceEl = null; logVoice(name, 'error'); drainSubs(); };
     voiceEl = a;
+    a.play().catch(() => { reveal(); if (voiceEl === a) voiceEl = null; logVoice(name, 'blocked'); drainSubs(); });
   }
 
   // 字幕排隊：上一句的語音還在播時，新字幕等它播完才顯示並開始播放（不切掉語音、不重疊）
   let subQueue = [];
-  function showSub(d) { caption(d.text, d.mood, d.duration); playVoice(d.voice); }
+  function showSub(d) { playVoice(d); }
   function drainSubs() { while (subQueue.length && !voiceEl) showSub(subQueue.shift()); }
   function queueSub(d) { subQueue.push(d); if (subQueue.length > 3) subQueue.shift(); drainSubs(); }
 
@@ -224,7 +245,7 @@
       case 'clear_subtitle': {
         subQueue = [];
         $('cap').classList.remove('on'); talkUntil = 0;
-        if (voiceEl) { const old = voiceEl; voiceEl = null; old.pause(); logVoice(voiceName, 'cut'); }
+        stopVoice();
         break;
       }
       // 延後 0.7 秒才開始比賽：讓 B4 的台詞先開口，避免遊戲開場的重負載拖慢語音起播
