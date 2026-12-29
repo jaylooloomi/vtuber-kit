@@ -105,6 +105,7 @@
 
   function setupGame() {
     W = $('game').contentWindow;
+    calmMenu(W);                            // 每次載入（含重開換 src）都要重新加上
     const A = W.__APEX__;
     if (!A || !W.document.querySelector('#hud')) return setTimeout(setupGame, 150);
     if (hookedFor === A) return;          // 同一個遊戲文件只掛一次 hook
@@ -153,27 +154,51 @@
     });
   }
 
-  // 露出遊戲畫面的時機：遊戲的選單已經收掉、遊戲又在等待畫面底下畫過幾格才露出。
-  // 直接露出時，第一個遊戲畫面會卡住約 0.5 秒（a8、b8 的開場停頓），選單也會在露出的瞬間閃現。
-  // 露出前的最長等待有上限（REVEAL_MAX_S），超過就照常露出，不讓開場卡住。
-  const REVEAL_FRAMES = 8, REVEAL_MAX_S = 1.5;
-  function revealWhenPainted() {
+  // 遊戲畫面一直在標題底下畫（f25df5b 的做法，沒有「第一次變成可見」的停頓）。
+  // 選單只在開賽前蓋著、之後才收掉；選單有很重的模糊與動畫，蓋著時會拖慢頁面，所以在遊戲文件裡把它們關掉。
+  // 只針對選單與它裡面的元素；比賽中看得到的 HUD 不碰。不改共用的 snake.html。
+  const CALM_CSS = '#menu,#menu *{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;animation:none!important;transition:none!important}';
+  function calmMenu(w) {
+    const d = w && w.document;
+    if (!d || !d.head || d.getElementById('offline-calm')) return;
+    const st = d.createElement('style');
+    st.id = 'offline-calm';
+    st.textContent = CALM_CSS;
+    d.head.appendChild(st);
+  }
+  // 露出遊戲畫面的時機：開賽（begin，即 show 的 start_match）後，等遊戲的選單收掉，
+  // 又在標題底下畫過 REVEAL_FRAMES 格才拿掉標題；最多等 MENU_WAIT_MAX_S 秒，超時不露出選單，
+  // 記一筆 revealTimeout 事件，由伺服器照備援畫面流程處理。舊的等待（重開、停止、接手）不露出。
+  const REVEAL_FRAMES = 8, MENU_WAIT_MAX_S = 3;
+  let revealSeq = 0;
+  function gameMenuGone() {
     const W2 = $('game').contentWindow;
-    if (!W2 || !W2.requestAnimationFrame) { document.body.classList.add('game-on'); return; }
+    const menu = W2 && W2.document && W2.document.getElementById('menu');
+    return !menu || menu.classList.contains('hidden');
+  }
+  function revealWhenPainted() {
+    const my = ++revealSeq;
     const t0 = now();
     let frames = 0;
-    const step = () => {
-      if (!matchOn) return;                    // 開賽後又被重開或停止：不露出
-      frames += 1;
-      const menu = W2.document && W2.document.getElementById('menu');
-      const menuGone = !menu || menu.classList.contains('hidden');
-      if ((menuGone && frames >= REVEAL_FRAMES) || now() - t0 > REVEAL_MAX_S) {
-        document.body.classList.add('game-on');
+    const wait = () => {
+      if (my !== revealSeq || !matchOn) return;                       // 重開、停止、接手：這一輪不露出
+      if (document.body.dataset.scene === 'fallback') return;
+      if (gameMenuGone()) {
+        frames += 1;
+        if (frames >= REVEAL_FRAMES) {
+          if (my === revealSeq && matchOn && document.body.dataset.scene !== 'fallback') {
+            window.__revealAt = performance.now();   // 量測用：露出時刻（與 rAF 同一時鐘）
+            document.body.classList.add('game-on');
+          }
+          return;
+        }
+      } else if (now() - t0 > MENU_WAIT_MAX_S) {
+        post('/api/game', { name: 'revealTimeout', data: {} });
         return;
       }
-      W2.requestAnimationFrame(step);
+      requestAnimationFrame(wait);
     };
-    W2.requestAnimationFrame(step);
+    requestAnimationFrame(wait);
   }
 
   function begin() {
@@ -206,7 +231,7 @@
 
   function reloadGame(s, failAt) {
     // failAt 是伺服器送指令當下的故障狀態；頁面的輪詢狀態可能還是舊的，只在沒有這個欄位時才用它
-    pendingReload = { seq: s, fail: failAt }; matchOn = false;
+    pendingReload = { seq: s, fail: failAt }; matchOn = false; revealSeq += 1;
     document.body.classList.remove('game-on');
     $('game').src = '/shared/snake.html?r=' + Date.now();
   }

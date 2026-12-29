@@ -482,6 +482,10 @@ def run(a):
                 # 節目窗口（按開始 → 停止）的畫面更新間隔與長任務；兩種模式都量，才能對照
                 result['wall_show_end'] = time.time()
                 result['raf_show'] = gaps_summary(raf_all[raf_click_idx:])
+                # 量測用：整段 rAF 時間線（同一個 performance.now 時鐘）與露出時刻，供分段計算
+                result['reveal_ms'] = page.evaluate('window.__revealAt')
+                (out / 'raf-show.json').write_text(json.dumps({'perf_click': perf_click, 'click_idx': raf_click_idx,
+                                                              'ts': raf_all}), encoding='utf-8')
                 hz_run = (result['raf_show'] or {}).get('mean_hz')
                 result['env_in_run_hz'] = hz_run
                 result['env_in_run_ok'] = hz_run is not None and hz_run >= ENV_MIN_HZ

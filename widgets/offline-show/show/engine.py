@@ -828,6 +828,11 @@ class Show:
                 self.match['result'] = {'winner': w if w in ('p1', 'p2', 'draw') else 'draw', 'margin': margin}
                 self._log('match_end', winner=self.match['result']['winner'], margin=margin)
                 return {'ok': True}
+            if name == 'revealTimeout':   # 露出逾時：遊戲選單沒收掉，照遊戲凍住的備援流程處理（選單不露給觀眾）
+                self._log('event', kind='reveal_timeout')
+                if self.phase == 'running' and self.match['active'] and self.held is None:
+                    self._start_stall(now)
+                return {'ok': True, 'fallback': True}
             if name == 'start':
                 self.match['last_event'] = now
                 if not self._game_start_logged:   # 每場只記一筆（前端可能送兩次）
