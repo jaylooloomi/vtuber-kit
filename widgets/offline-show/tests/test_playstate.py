@@ -1,0 +1,129 @@
+"""開賽作廢與遊戲前進計數（web/playstate.js、web/gameprogress.js、web/player.js、show/engine.py）：
+1. 行為：node 跑 tests/playstate_scenario.js（假計時器）與 tests/gameprogress_scenario.js（假的主迴圈）。
+   前者：重開中的開賽、700 毫秒計時、reload_game／緊急停止／備援或安全畫面／接手／重開失敗都會作廢。
+   後者：update 丟例外、render 丟例外、WebGL context 遺失都不前進；倒數、結算、凍住與恢復的計數正確。
+2. 接線：模組在頁面與伺服器靜態表中；player.js 把 render 包進計數、reload_game 與 takeover 會作廢開賽、
+   停止後字幕不出現；engine 接手時送出 takeover 指令。
+3. 真實故障的操作（update 丟例外、render 丟例外、context 遺失）另由 rehearsal-local 的 ops 腳本執行，不在這裡。"""
+import json
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE / 'tests'))
+sys.path.insert(0, str(HERE))
+from test_engine import EXAMPLE, Harness  # noqa: E402
+
+
+def block(js, start_marker):
+    i = js.index(start_marker)
+    j = js.index('\n  }\n', i)
+    return js[i:j]
+
+
+def run_node(scenario, module):
+    p = subprocess.run(['node', str(HERE / 'tests' / scenario), str(HERE / 'web' / module)],
+                       capture_output=True, text=True, encoding='utf-8', timeout=120)
+    return p, json.loads(p.stdout)
+
+
+@unittest.skipUnless(shutil.which('node'), '需要 node')
+class ScenarioTests(unittest.TestCase):
+    def test_playstate_scenarios_pass(self):
+        p, res = run_node('playstate_scenario.js', 'playstate.js')
+        failed = {k: v for k, v in res.items() if v != 'ok'}
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(failed, {}, failed)
+        self.assertEqual(len(res), 13)
+
+    def test_gameprogress_scenarios_pass(self):
+        p, res = run_node('gameprogress_scenario.js', 'gameprogress.js')
+        failed = {k: v for k, v in res.items() if v != 'ok'}
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(failed, {}, failed)
+        self.assertEqual(len(res), 11)
+
+
+class WiringTests(unittest.TestCase):
+    def setUp(self):
+        self.js = (HERE / 'web' / 'player.js').read_text(encoding='utf-8')
+        self.html = (HERE / 'web' / 'index.html').read_text(encoding='utf-8')
+        self.server = (HERE / 'server.py').read_text(encoding='utf-8')
+        self.engine = (HERE / 'show' / 'engine.py').read_text(encoding='utf-8')
+
+    def test_modules_loaded_before_player_and_served(self):
+        for mod in ('gameprogress.js', 'playstate.js'):
+            self.assertLess(self.html.index(mod), self.html.index('player.js'))
+            self.assertIn(f"'/{mod}': '{mod}'", self.server)
+
+    def test_progress_wraps_update_and_render(self):
+        self.assertIn('PROG.wrapUpdate', self.js)
+        self.assertIn('PROG.wrapRender(A.world.render)', self.js)
+        body = block(self.js, '    g.update = (PROG')
+        self.assertIn('return false', body)     # 凍住或停止時這一格不算
+        self.assertIn('return true', body)
+        self.assertNotIn('upd += 1', self.js)   # 舊的計數已移除
+
+    def test_context_loss_checked(self):
+        self.assertIn('isContextLost', self.js)
+        self.assertIn('ctxLost(A)', self.js)
+
+    def test_alive_uses_progress(self):
+        block_alive = block(self.js, '  let aliveSent')
+        self.assertIn('progress()', block_alive)
+
+    def test_start_handled_by_playstate(self):
+        self.assertNotIn('startWanted', self.js)
+        self.assertNotIn('maybeStart', self.js)
+        self.assertIn('PS.request()', self.js)
+        self.assertIn('PS.ready()', self.js)
+
+    def test_cancel_points_wired(self):
+        self.assertIn('PS.newReload()', self.js)     # reload_game
+        self.assertIn('PS.close()', self.js)         # 緊急停止
+        self.assertIn('PS.failed()', self.js)        # 重開失敗
+        self.assertIn("case 'takeover': if (PS) PS.cancel()", self.js)   # 導播接手
+        self.assertIn("(name === 'fallback' || name === 'safe') && PS) PS.cancel()", self.js)
+
+    def test_no_caption_after_stop(self):
+        self.assertIn('function showCaption(d) {\n    if (stopped) return;', self.js)
+        self.assertIn('function showSub(d) {\n    if (stopped) return;', self.js)
+
+    def test_engine_sends_takeover_on_take(self):
+        i = self.engine.index('    def _take(self, rec, payload, now):')
+        take = self.engine[i:self.engine.index('    def _release(', i)]
+        self.assertIn("self._send('takeover', now)", take)
+
+
+class EngineLivenessTests(unittest.TestCase):
+    def test_only_alive_refreshes_match_liveness(self):
+        # 畫面凍住、只有遊戲更新還在跑時，遊戲事件仍會送來；它們不能讓沉默計時歸零
+        h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        h.show.start()
+        with h.show.lock:
+            h.show.match = {'active': True, 'last_event': -100.0, 'result': None}
+        h.show.game_event('crash:wall', {'a': 'x', 'b': 'y'})
+        h.show.game_event('eat', {'a': 'x'})
+        self.assertEqual(h.show.match['last_event'], -100.0)
+        h.show.game_event('alive')
+        self.assertNotEqual(h.show.match['last_event'], -100.0)
+
+
+class EngineTakeoverTests(unittest.TestCase):
+    def test_take_sends_takeover_directive(self):
+        from test_engine import cmd
+        h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        h.show.start()
+        h.step(2)
+        t = h.show.command(cmd('take', by='director', ttl=30))
+        self.assertEqual(t['status'], 'done', t)
+        kinds = [d['kind'] for d in h.directives()]
+        self.assertIn('takeover', kinds)
+
+
+if __name__ == '__main__':
+    unittest.main()

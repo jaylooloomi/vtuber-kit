@@ -7,10 +7,21 @@
   const FAULT = { game_freeze: false, reload_fail: false, prop_no_receipt: false };
   window.__FAULT = FAULT;
   let seq = 0, capTimer = 0, talkUntil = 0, mood = 'calm', moodAt = 0, hb = 0, pendingReload = null;
-  let upd = 0;                  // 遊戲更新成功的次數（見 setupGame）
+  let PROG = null;              // 遊戲前進計數（web/gameprogress.js，見 setupGame）
+  const progress = () => (PROG ? PROG.count() : 0);
+  // WebGL context 是否遺失（遺失時畫面不會再更新，這一格不算前進）
+  function ctxLost(A) {
+    try { const gl = A.world.renderer.getContext(); return !!(gl && gl.isContextLost && gl.isContextLost()); }
+    catch (e) { return false; }
+  }
   let G = null, W = null, matchOn = false, hookedFor = null;
   let stopped = false;          // 緊急停止：遊戲不再前進、所有聲音靜音；只有重新開頁才會解除
-  let startWanted = false;      // 開賽指令到的時候重開還沒完成：等重開完成後才開賽（不在舊遊戲上開始）
+  // 開賽等待與作廢（web/playstate.js）：重開還沒完成時先記下開賽，載入好才開；作廢規則見該檔
+  const PS = window.OfflinePlayState ? window.OfflinePlayState.create({
+    setTimer: (f, ms) => setTimeout(f, ms), clearTimer: (id) => clearTimeout(id),
+    begin: () => begin(),
+    blocked: () => !!pendingReload || holding(),
+  }) : null;
 
   async function getJSON(p) { const r = await fetch(p, { cache: 'no-store' }); return r.json(); }
   function post(p, body) {
@@ -26,6 +37,7 @@
     document.body.dataset.scene = name;
     // 備援畫面：遊戲藏起來，露出標題底圖與主持人，字幕照常
     if (name === 'fallback') document.body.classList.remove('game-on');
+    if ((name === 'fallback' || name === 'safe') && PS) PS.cancel();   // 切到備援或安全畫面：等待中的開賽作廢
     setTitleSub();
     syncAudio();
   }
@@ -79,10 +91,12 @@
   let subQueue = [];
   let curVoice = null;      // 目前這句的 handle（SubAudio.play 回傳）
   function showCaption(d) {
+    if (stopped) return;   // 緊急停止後不再出現字幕（遲到的語音起播回呼也一樣）
     caption(d.text, d.mood, d.duration);
     requestAnimationFrame(() => logVoice(d.voice, 'paint'));
   }
   function showSub(d) {
+    if (stopped) return;
     const h = SubAudio ? SubAudio.play(d.voice || null, {
       onCaption: () => showCaption(d),
       onEnd: () => { if (curVoice === h) curVoice = null; drainSubs(); },
@@ -101,11 +115,12 @@
     clearCaption: () => { clearTimeout(capTimer); $('cap').classList.remove('on'); talkUntil = 0; },
     swap: (s, fail) => reloadGame(s, fail),
     onPhase: (s, p) => post('/api/game', { name: 'reloadGate', data: { seq: s, phase: p } }),
-    onRelease: (s, reason) => { post('/api/game', { name: 'reloadGate', data: { seq: s, phase: 'release', reason } }); drainSubs(); maybeStart(); },
+    onRelease: (s, reason) => { post('/api/game', { name: 'reloadGate', data: { seq: s, phase: 'release', reason } }); drainSubs(); if (PS) PS.ready(); },
   }) : null;
   // 緊急停止：遊戲停下、語音與字幕全部停掉，之後不再有新聲音
   function doStop() {
     stopped = true;
+    if (PS) PS.close();
     cutSpeech();
     if (RG) RG.cancel('stop');
     clearTimeout(capTimer); $('cap').classList.remove('on'); talkUntil = 0;
@@ -152,7 +167,7 @@
   }
   // 量測與測試用（只讀）：遊戲聲音的增益、是否緊急停止
   window.__audioState = () => ({ stopped, gameAudible: gameAudible(), scene: document.body.dataset.scene,
-    gameGains: gameGains.map((n) => n.gain.value), voiceGain: SubAudio ? SubAudio.gainValue() : null, updates: upd });
+    gameGains: gameGains.map((n) => n.gain.value), voiceGain: SubAudio ? SubAudio.gainValue() : null, updates: progress() });
 
   function setupGame() {
     W = $('game').contentWindow;
@@ -168,17 +183,20 @@
     g.bot.update = (x, dt) => { up(x, dt); A.bot0.update(x, dt); };
     const gu = g.update.bind(g);
     let gl = 0;
-    g.update = () => {
-      if (FAULT.game_freeze || stopped) { gl = 0; return; }   // 模擬卡住／緊急停止：遊戲不動
+    // 一格前進 = update 跑完 + 同一格 world.render 跑完 + WebGL context 沒有遺失（web/gameprogress.js）
+    PROG = window.OfflineGameProgress ? window.OfflineGameProgress.create({ contextLost: () => ctxLost(A) }) : null;
+    g.update = (PROG ? PROG.wrapUpdate : (f) => f)(() => {
+      if (FAULT.game_freeze || stopped) { gl = 0; return false; }   // 模擬卡住／緊急停止：遊戲不動，這格不算
       const t = now(); let d = Math.min(0.3, gl ? t - gl : 0.016); gl = t;
       while (d > 1e-4) { const h = Math.min(0.05, d); gu(h); d -= h; }
-      upd += 1;   // 只有整格都跑完才算：遊戲丟例外（真的當機）時這裡不會執行
-    };
+      return true;   // 整格跑完；丟例外時不會執行到這裡
+    });
     g.pause = () => {};
     const ev = g.onEvent;
     g.onEvent = (t, d) => { ev(t, d || {}); try { forward(t, d || {}); } catch (e) { console.error(e); } };
     A.lite = (on) => { const w = A.world; w._r ??= w.render.bind(w); w.render = on ? () => w.renderer.render(w.scene, A.cameraRig.camera) : w._r; };
     A.lite(true);
+    if (PROG) A.world.render = PROG.wrapRender(A.world.render);   // 同一格的 render 跑完才算前進
     warmShaders();                    // 重開遊戲＝新文件：備援畫面蓋著時也要暖機
     A.ui.showPause = () => {};
     for (let i = 0; i < 4 && A.cameraRig.mode !== 'tactical'; i++) A.ui.h.onCameraToggle();
@@ -186,13 +204,13 @@
       const pr = pendingReload; pendingReload = null;
       const s = pr.seq;
       const failNow = typeof pr.fail === 'boolean' ? pr.fail : FAULT.reload_fail;
-      if (failNow) { ack(s, 'failed', '模擬：重開失敗'); if (RG) RG.loaded(s); maybeStart(); return; }
+      if (failNow) { ack(s, 'failed', '模擬：重開失敗'); if (PS) PS.failed(); if (RG) RG.loaded(s); return; }
       // 重開成功只代表遊戲載入好了，不開始比賽：畫面留在備援，由 B4 的 start_match 開始唯一一次比賽
       ack(s, 'done');
       if (RG) RG.loaded(s);
     }
     syncAudio();
-    maybeStart();
+    if (PS) PS.ready();
   }
 
   // ---- 著色器暖機：實作在 warmup.js（只在遊戲被備援畫面蓋著時執行；開賽時取消） ----
@@ -261,13 +279,7 @@
   // 開賽：重開還沒完成時先記下來，等新遊戲載入、閘門放行後才開（不在舊遊戲上開始）
   function requestStart() {
     if (stopped) return;
-    if (pendingReload || (RG && RG.holding())) { startWanted = true; return; }
-    setTimeout(begin, 700);
-  }
-  function maybeStart() {
-    if (!startWanted || pendingReload || (RG && RG.holding())) return;
-    startWanted = false;
-    setTimeout(begin, 700);
+    if (PS) PS.request();   // 重開或閘門還擋著就等；作廢規則在 web/playstate.js
   }
   function begin() {
     if (stopped) return;
@@ -345,8 +357,8 @@
   // 倒數、暫停、結算、暖機、重開時遊戲的更新照跑，所以不會誤判。
   let aliveSent = -1;
   setInterval(() => {
-    if (!matchOn || !G || stopped || upd === aliveSent) return;
-    aliveSent = upd;
+    if (!matchOn || !G || stopped || progress() === aliveSent) return;
+    aliveSent = progress();
     post('/api/game', { name: 'alive', data: {} });
   }, 1000);
 
@@ -382,8 +394,9 @@
       }
       // 延後 0.7 秒才開始比賽：讓 B4 的台詞先開口，避免遊戲開場的重負載拖慢語音起播
       case 'start_match': requestStart(); break;
-      case 'reload_game': if (stopped) break; if (RG) RG.start(d.seq, d.fail); else reloadGame(d.seq, d.fail); break;
+      case 'reload_game': if (stopped) break; if (PS) PS.newReload(); if (RG) RG.start(d.seq, d.fail); else reloadGame(d.seq, d.fail); break;
       case 'stop': doStop(); break;
+      case 'takeover': if (PS) PS.cancel(); break;   // 導播接手：等待中的開賽作廢
       case 'fx': {
         if (FAULT.prop_no_receipt) break;   // 模擬：道具沒有回執
         $('fx').textContent = '✦'; setTimeout(() => { $('fx').textContent = ''; }, 900);

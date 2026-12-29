@@ -725,6 +725,7 @@ class Show:
             self.phase = 'director'
             self._idle_stop(now, 'take')
             self._send('clear_subtitle', now)   # 程式台詞已送到頁面（可能還在排隊）：接手時一併切掉，與緊急停止相同
+            self._send('takeover', now)         # 頁面作廢等待中的開賽（web/playstate.js）
             self._handover(prev, 'director', str(payload.get('reason') or '導播接手')[:80], now, by=self.lease['holder'])
             rec.update(status='done', reason='已接手', lease=self.lease['id'], expires_in=ttl, ttl=ttl)
         self._log('cmd', cmd_id=rec['cmd_id'], cmd='take', status=rec['status'], reason=rec['reason'])
@@ -829,7 +830,9 @@ class Show:
         with self.lock:
             now = self.clock()
             data = data or {}
-            if self.match['active'] or name == 'matchEnd':
+            # 卡住的判斷只看「畫面有前進」（alive，見 web/gameprogress.js）：遊戲的其他事件（吃到、撞牆…）
+            # 在畫面凍住、只有更新還在跑時也會出現，不能用來延長沉默時間
+            if (self.match['active'] and name == 'alive') or name == 'matchEnd':
                 self.match['last_event'] = now
             if name == 'matchEnd':
                 w = {0: 'p1', 1: 'p2'}.get(data.get('winner'), data.get('winner'))
