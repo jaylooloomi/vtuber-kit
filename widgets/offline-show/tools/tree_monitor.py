@@ -36,14 +36,18 @@ TCP_LIMIT = '只記錄取樣時看得到的 TCP 連線（每 0.5 秒一次），
 
 def cim_snapshot():
     """行程表：{pid: (ppid, name, cmdline)}。用 PowerShell 的 CIM 一次取得。"""
-    ps = ("Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.ProcessId, "
+    ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+          "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}|{3}' -f $_.ProcessId, "
           "$_.ParentProcessId, $_.Name, ($_.CommandLine -replace '[\\r\\n|]', ' ') }")
-    out = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True, timeout=60)
+    # 明確用 UTF-8 解碼並容錯：命令列含中文時不依系統代碼頁，也不因解碼失敗當掉
+    out = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True,
+                         encoding='utf-8', errors='replace', timeout=60)
+    text = out.stdout or ''
     # 查詢失敗（返回碼非 0 或沒有輸出）不能當成「行程表是空的」：空表會讓追蹤器以為根行程已結束
-    if out.returncode != 0 or not out.stdout.strip():
+    if out.returncode != 0 or not text.strip():
         raise RuntimeError(f'CIM 行程表查詢失敗（返回碼 {out.returncode}）')
     table = {}
-    for line in out.stdout.splitlines():
+    for line in text.splitlines():
         parts = line.split('|', 3)
         if len(parts) == 4 and parts[0].isdigit():
             table[int(parts[0])] = (int(parts[1]) if parts[1].isdigit() else 0, parts[2], parts[3])
