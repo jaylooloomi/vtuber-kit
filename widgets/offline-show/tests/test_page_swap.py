@@ -417,7 +417,7 @@ class ApprovedGapTests(unittest.TestCase):
         return r
 
     def test_release_without_match_on_page_returns_to_start_point(self):
-        """接回點在開賽點之後、結算之前，而目前頁面沒有進行中的比賽：改從開賽點接回（安全段落、goto_cue、--to 都一樣）。"""
+        """接回點在開賽點之後、結算台詞之前，而目前頁面沒有進行中的比賽：改從開賽點接回（安全段落、goto_cue、--to 都一樣）。"""
         def by_swap(h, lease): h.swap()
         def by_reload(h, lease):
             h.show.command(cmd('reload_game', lease=lease)); h.ack_all(kind='reload_game')
@@ -443,12 +443,112 @@ class ApprovedGapTests(unittest.TestCase):
         self.assertEqual(r['reason'], '從 S4 接回')
         self.assertEqual((h.show.cue_id, len(h.logs('match_start'))), ('S4', 1))
 
+    def test_release_at_settle_line_without_match_returns_to_start_point(self):
+        """接回點就是結算台詞（要賽果才講）：頁面上沒有比賽就不會有賽果，一樣從開賽點接，而且能演到結尾。"""
+        for cue in ('S5', 'S6'):
+            for how in ('goto', 'to'):
+                for over in (False, True):                       # 比賽中換頁；已經分出勝負（交還會清掉賽果）
+                    with self.subTest(cue=cue, how=how, over=over):
+                        h = PH(); h.to_match(14)
+                        if over:
+                            h.finish_match(0)
+                        lease = h.show.command(cmd('take', ttl=100))['lease']; h.swap()
+                        if how == 'goto':
+                            h.show.command(cmd('goto_cue', cue=cue, lease=lease))
+                        r = self._release(h, lease, **({'to': cue} if how == 'to' else {}))
+                        self.assertIn('從 S3 接回', r['reason']); self.assertIn('沒有進行中的比賽', r['reason'])
+                        h.step(6); h.show.game_event('start'); h.finish_match(0); h.step(20)
+                        self.assertEqual(h.show.phase, 'ending')
+
+    def test_release_at_settle_line_with_match_running_is_unchanged(self):
+        h = PH(); h.to_match(14); lease = h.show.command(cmd('take', ttl=100))['lease']
+        self.assertEqual(self._release(h, lease, to='S5')['reason'], '從 S5 接回')
+
     def test_release_outside_match_part_is_unchanged(self):
         for to in ('S1', 'S3', 'S7'):
             with self.subTest(to=to):
                 h = PH(); h.to_match(14)
                 lease = h.show.command(cmd('take', ttl=100))['lease']; h.swap()
                 self.assertEqual(self._release(h, lease, to=to)['reason'], f'從 {to} 接回')
+
+
+class TitleTests(unittest.TestCase):
+    """新頁的標題卡由伺服器決定，和目前場景一起給；頁面不自己猜。開演前不帶（頁面照舊寫「比賽即將開始」）。"""
+
+    def title(self, h):
+        return [d.get('title') for d in h.new_page if d['kind'] == 'scene']
+
+    def test_before_match_has_no_title(self):
+        h = PH(); h.show.start(); h.step(2); h.swap()
+        self.assertEqual(self.title(h), [None])
+        h.step(12)
+        self.assertEqual(h.kinds().count('start_match'), 1)
+
+    def test_in_match_is_paused_until_new_match(self):
+        h = PH(); h.to_match(); h.swap()
+        self.assertEqual(self.title(h), ['paused'])
+
+    def test_after_match_is_over(self):
+        h = PH(); h.to_match(); h.finish_match(0); h.swap()       # 賽果已出，結算台詞還沒講
+        self.assertEqual(self.title(h), ['over'])
+        h = PH(); h.to_match(); h.finish_match(0); h.step(8.5); h.swap()   # 結算台詞講過
+        self.assertEqual(self.title(h), ['over'])
+        h.step(15); self.assertEqual(h.show.phase, 'ending')
+        h.swap()                                                 # 片尾
+        self.assertEqual(self.title(h), ['over'])
+
+    def test_second_match_on_new_page_is_paused_then_over(self):
+        h = PH(); h.to_match(); h.finish_match(0); h.step(1)
+        lease = h.show.command(cmd('take', ttl=100))['lease']
+        h.show.command(cmd('goto_cue', cue='S3', lease=lease)); h.show.command(cmd('release', lease=lease)); h.step(2)
+        h.swap()
+        self.assertEqual(self.title(h), ['paused'], '重賽中換頁：上一場的賽果不算')
+        h.step(5); h.show.game_event('start'); h.finish_match(1); h.swap()
+        self.assertEqual(self.title(h), ['over'])
+
+    def test_waiting_director_and_giveup(self):
+        h = PH(); h.to_match(); h.swap(load_s=None); h.step(31)
+        self.assertEqual(h.show.phase, 'waiting_director')
+        h.swap(); self.assertEqual(self.title(h), ['paused'])
+        h.step(130)                                              # 沒人接手，收尾
+        self.assertEqual(h.show.phase, 'ending')
+        h.swap(); self.assertEqual(self.title(h), ['over'], '提早收尾也不寫即將開始')
+
+    def test_handed_back_before_new_page_arrives_still_gets_title(self):
+        """交還會清掉目前場景：新頁登記時沒有場景可給（頁面停在安全畫面，看不到標題卡），之後的第一個場景要帶標題。"""
+        h = PH(); h.to_match(); h.show.page_change('release')
+        lease = h.show.command(cmd('take', ttl=60))['lease']; h.show.command(cmd('release', lease=lease))
+        h.swap(release=False); h.step(0.5)
+        self.assertEqual([d.get('title') for d in h.directives() if d['kind'] == 'scene'], ['paused'])
+
+    def test_restart_show_goes_back_to_before_match(self):
+        h = PH(); h.to_match()
+        lease = h.show.command(cmd('take', ttl=60))['lease']; h.show.command(cmd('restart_show', lease=lease))
+        h.swap()
+        self.assertEqual(self.title(h), [None])
+
+    def test_normal_show_without_swap_never_carries_title(self):
+        h = PH(); h.to_match(); h.finish_match(0); h.step(20)
+        self.assertEqual(h.show.phase, 'ending')
+        self.assertFalse([d for d in h.directives() if 'title' in d])
+
+
+class SayWhileWaitingTests(unittest.TestCase):
+    def test_say_fails_until_page_is_loaded(self):
+        h = PH(); h.to_match()
+        lease = h.show.command(cmd('take', ttl=60))['lease']
+        say = lambda: h.show.command(cmd('say', text='導播說一句', lease=lease))
+        h.show.page_change('release')
+        for claimed in (False, True):                            # 還沒有新頁、新頁載入中
+            with self.subTest(claimed=claimed):
+                n = len(h.directives()); r = say()
+                self.assertEqual((r['status'], r['reason']), ('failed', '播出頁還沒載入完成，請稍後再說'))
+                self.assertEqual(len(h.directives()), n, '不可以送出字幕')
+                self.assertEqual(h.logs('cmd')[-1]['status'], 'failed')
+            h.show.page_change('claim', hidden=False)
+        h.show.page_change('loaded')
+        self.assertEqual(say()['status'], 'done')
+        self.assertEqual(h.texts()[-1], '導播說一句')
 
 
 class ServerPageStateTests(unittest.TestCase):

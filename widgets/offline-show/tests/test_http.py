@@ -466,5 +466,68 @@ class BadTypeTests(unittest.TestCase):
         self.assertEqual(st, 400, raw)
 
 
+class RefusedRequestTests(unittest.TestCase):
+    """拒絕請求（長度不對、太長、來源或標頭不合）時，用戶端一定收得到回應。
+    http.client 分兩次送：先標頭、後內容。伺服器只看標頭就能拒絕；如果回應完立刻關連線，晚到的內容會讓 Windows 中止連線，
+    用戶端連已經送出的回應都讀不到（WinError 10053）。所以要先告知不再送，讀掉有限的剩餘內容再關。"""
+    setUp, tearDown = BadTypeTests.setUp, BadTypeTests.tearDown
+    CASES = {'長度不是數字': ('X-Show-Control: 1\r\nContent-Length: abc', b'{}', b'400'),
+             '太長': ('X-Show-Control: 1\r\nContent-Length: 9000', b'x' * 9000, b'400'),
+             '沒有控制標頭': ('Content-Length: 2', b'{}', b'403')}
+
+    def open(self, extra):
+        c = socket.create_connection(('127.0.0.1', self.port), 5)
+        self.addCleanup(c.close)
+        c.sendall(f'POST /api/ack HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n{extra}\r\n\r\n'.encode())
+        return c
+
+    @staticmethod
+    def read_all(c):
+        out = b''
+        while True:
+            b = c.recv(65536)
+            if not b:
+                return out
+            out += b
+
+    def test_reply_arrives_even_when_body_comes_late(self):
+        for name, (extra, body, code) in self.CASES.items():
+            for gap in (0, 0.02, 0.1):
+                with self.subTest(name, gap=gap):
+                    c = self.open(extra)
+                    time.sleep(gap)
+                    c.sendall(body)
+                    time.sleep(0.02)
+                    raw = self.read_all(c)           # 讀到伺服器關連線為止，中間不可以被中止
+                    self.assertEqual(raw.split(b' ')[1], code)
+                    self.assertEqual(raw.count(b'HTTP/1.1 '), 1, '沒讀的內容不可以被當成下一個請求')
+                    self.assertIn(b'connection: close', raw.lower())
+
+    def test_refusal_does_not_break_the_server_side_connection(self):
+        errs = []
+        self.httpd.handle_error = lambda *a: errs.append(repr(sys.exc_info()[1]))
+        for extra, body, _ in self.CASES.values():
+            for _ in range(5):
+                c = self.open(extra); c.sendall(body); c.recv(65536); c.close()
+        time.sleep(0.3)
+        self.assertEqual(errs, [])
+
+    def test_leftover_reading_is_bounded(self):
+        """不關連線、也不送完的用戶端：最多等一小段時間；一直送的：讀到上限就關。"""
+        c = self.open('X-Show-Control: 1\r\nContent-Length: 9000')
+        t = time.monotonic(); c.settimeout(8)
+        self.assertIn(b' 400 ', self.read_all(c))    # 伺服器先告知不再送，用戶端馬上就讀得完
+        self.assertLess(time.monotonic() - t, 0.9)
+        for step in (0.05, 0):                       # 慢慢送、全力送
+            with self.subTest(step=step):
+                c = self.open('X-Show-Control: 1\r\nContent-Length: 99999999')
+                t = time.monotonic(); sent = 0
+                with self.assertRaises(OSError):
+                    while time.monotonic() - t < 6:
+                        sent += c.send(b'x' * 1024)
+                        time.sleep(step)
+                self.assertLess(time.monotonic() - t, 4)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

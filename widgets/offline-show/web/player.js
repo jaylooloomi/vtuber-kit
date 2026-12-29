@@ -45,8 +45,12 @@
 
   // ---- 場景 ----
   let everStarted = false;
-  function setTitleSub() { $('tsub').textContent = everStarted ? '比賽暫停中，請稍候' : '比賽即將開始'; }
-  function setScene(name) {
+  // 換過頁的新頁不知道之前演到哪裡：標題由伺服器隨場景一起給（show/engine.py 的 _title）；沒給就照這一頁自己有沒有開過賽
+  const TITLES = { paused: '比賽暫停中，請稍候', over: '比賽結束' };
+  let title = null;
+  function setTitleSub() { $('tsub').textContent = TITLES[title] || (everStarted ? TITLES.paused : '比賽即將開始'); }
+  function setScene(name, t) {
+    title = t || null;
     document.body.dataset.scene = name;
     // 備援畫面：遊戲藏起來，露出標題底圖與主持人，字幕照常
     if (name === 'fallback') document.body.classList.remove('game-on');
@@ -312,7 +316,7 @@
     u.h.onStart(u.mode, 'standard', true, u.botDiff);
     G.bot0.reset(u.botDiff);
     matchOn = true;
-    everStarted = true; setTitleSub();
+    everStarted = true; title = null; setTitleSub();
     revealWhenPainted();                      // 比賽開始後才露出遊戲畫面（先在等待畫面底下開始）
     leadState = { leader: null };
     post('/api/game', { name: 'start', data: {} });
@@ -422,7 +426,7 @@
   // ---- 指令輪詢與回執 ----
   async function handle(d) {
     switch (d.kind) {
-      case 'scene': setScene(d.scene); break;
+      case 'scene': setScene(d.scene, d.title); break;
       case 'subtitle': queueSub(d); break;
       case 'clear_subtitle': {
         cutSpeech();

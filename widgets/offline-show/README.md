@@ -22,7 +22,7 @@
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
 | `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 70 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，輸出放在 `rehearsal-local/runs/<名稱>.monitor/`（在 `runs/<名稱>` 外面，錄影的同名重跑不會搬走它）。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險、換播出頁的規則、播出頁接線（31 個檔，共 405 項；含以 node 執行的情境） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險、換播出頁的規則、播出頁接線（31 個檔，共 421 項；含以 node 執行的情境） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 安裝（工具用）
@@ -60,7 +60,7 @@ python server.py --script examples/synthetic-script.json
 ```bash
 python control.py take --by director --ttl 60  # 接手；ttl 5～120 秒，預設 60（lease 存到 rehearsal-local/lease.json，只存 ID）
 python control.py goto_cue --cue C2           # 跳到某個 cue；之後 release 沒指定 --to 就從這裡接回
-python control.py say --text "現在換我講"       # 60 字以內
+python control.py say --text "現在換我講"       # 60 字以內；等播出頁載入時回 failed，請稍後再說
 python control.py scene --scene safe          # main / safe / fallback / ending
 python control.py reload_game                 # 重開遊戲，等播出頁回執
 python control.py renew                       # 手動續期（其實每個有效指令都會自動續期）
@@ -136,6 +136,8 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 - 舊頁讓位時就進入「等播出頁」，直到新頁回報載入完成。沒有讓位就消失的頁面，在新頁登記時才進入。
 - 等播出頁期間：節目時間停住，不送新台詞、開賽、待機台詞，不算沉默、不判卡住，觀眾提問跳過。
 - 新頁登記時清掉舊的待送指令，只送「目前場景」（已停止時加上停止指令）。舊字幕、舊語音、舊開賽、舊重開一律不重播；序號繼續往上。
+- 標題卡的字由伺服器隨場景一起給（`title`），新頁不自己猜：賽後（結算、片尾台詞、收尾）是「比賽結束」；比賽中換頁、等新頁重新開賽時是「比賽暫停中，請稍候」；開演前不帶，照舊是「比賽即將開始」。沒換過頁的節目不帶 `title`。
+- 等播出頁期間導播用 `say`：回執是 `failed`，原因「播出頁還沒載入完成，請稍後再說」，不送出字幕。
 - 舊頁還沒回的道具回執直接取消，不算道具失敗。
 - 時限 30 秒（`PAGE_LOAD_MAX_S`，節目進行中、由程式控制時才算）：新頁在前景這麼久還沒載入完成，或舊頁讓位後照實際時間 30 秒沒有新頁登記，就進入等導播，喚醒一次，代號 `page-N`。新頁登記時、以及導播在這段期間交還時，重新給 30 秒；新頁在背景時不算這 30 秒，照背景 120 秒的規則。人物或遊戲真的載入失敗也走這個時限。還沒開演、已停止、收尾中不喚醒；已經在等導播或導播控制中不重複喚醒。
 - 換頁不增加、也不清除自動重開次數。每次換頁記一筆 `page_swap`（另有 `page_wait`、`page_ready` 記等待的開始與結束）。
@@ -156,7 +158,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 - 新頁已載入但沒能開賽：新比賽收到 `start` 之前不算 5 秒沉默，但仍照 20 秒上限（`START_WAIT_S`）判定卡住，不會一直等。
 - 開賽指令比遊戲早到時，播出頁先記著，等遊戲可用再開賽。
 - 等導播的期限在等播出頁期間到了：先記一筆 `giveup_due`，收尾台詞等新頁載入完成那一刻才送，只送一次。這段期間導播仍可接手，`stop` 也能結束；一直沒有新頁就停在那裡。
-- 導播交還（`release`）時，如果目前的頁面上沒有進行中的比賽（換過頁，或重開過遊戲卻沒有 `goto_cue`），而接回點落在開賽點之後、結算之前（不論來自安全段落、`goto_cue` 或 `--to`），就改從開賽點接回，回執會寫明原因；否則會永遠等不到賽果。比賽還在跑時不變。
+- 導播交還（`release`）時，如果目前的頁面上沒有進行中的比賽（換過頁、重開過遊戲，或這一場已經分出勝負），而接回點落在開賽點之後、片尾之前（包含要賽果才講的結算台詞；不論來自安全段落、`goto_cue` 或 `--to`），就改從開賽點接回，回執會寫明原因；否則會永遠等不到賽果（交還會清掉賽果）。比賽還在跑、或從片尾接回時不變。
 
 ## 喚醒導播
 
@@ -172,6 +174,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 ## 安全
 
 - 伺服器只綁 `127.0.0.1`。每個請求檢查 `Host` 必須是本機；POST 必須帶 `X-Show-Control: 1`，且 `Origin` 若存在必須是本機。跨來源網頁無法在不過預檢的情況下送出這些請求。
+- 只看標頭就拒絕的 POST（403，或 `Content-Length` 不對、超過 8192 的 400）：回應後關連線，關之前最多再讀掉 64 KB、最多 1 秒的剩餘內容，用戶端才一定收得到回應，沒讀的內容也不會被當成下一個請求。
 - 模擬注入端點（`/api/sim/*`）只有 `--sim` 才開放。
 - 安全畫面是純 HTML 計時畫面，不依賴遊戲 iframe 或模型；播出頁每秒送心跳，伺服器記錄心跳中斷超過 1.5 秒的次數（`/api/counters`）。
 - 語音檔名經過白名單檢查，只從 `rehearsal-local/voice-ready/`（或 `OFFLINE_SHOW_VOICE_DIR`）讀取。`--voice` 找不到 `manifest.json` 時會印出警告，並且全部靜音（只出字幕）。
@@ -292,10 +295,10 @@ python tests/test_background_handback.py  # 背景分頁（不算沉默、不重
 python tests/test_rehearse_fixes.py    # 語音缺檔進 voice_lines_failed（全部缺檔結束碼 1、只缺幾句列出檔名）；show.jsonl 壞行（含缺少 kind 的物件）跳過並記數量，7 項
 python tests/test_runner_wiring.py     # 測試入口：每個測試檔的 unittest.main() 都在檔尾；直接執行 test_take.py、test_tree_monitor.py 會跑到全部類別，4 項
 python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start、導播重開到伺服器時限才失敗），58 項
-python tests/test_page_swap.py       # 換播出頁的規則：規則表每一列、等播出頁期間停住、只給目前場景、30 秒上限、交還時頁面上沒有比賽；身分檢查與套用同一把鎖、換頁時舊請求晚到、可見性事件與心跳先後、被拒代號不累積、混合負載不死鎖，45 項
-python tests/test_page_player.py     # 播出頁接線（node 跑真的 web/player.js，假 DOM）：兩頁的表情頻道、失去資格關閉頻道、開賽指令比遊戲早到、載入完成的判斷、停止狀態的新頁，1 項（9 個情境）
-python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時、載入中寬限 30 秒與已載入後 5 秒），35 項
-python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤，3 項
+python tests/test_page_swap.py       # 換播出頁的規則：規則表每一列、等播出頁期間停住、只給目前場景、30 秒上限、交還時頁面上沒有比賽；身分檢查與套用同一把鎖、換頁時舊請求晚到、可見性事件與心跳先後、被拒代號不累積、混合負載不死鎖；標題卡、等播出頁時 `say` 回失敗、交還到結算台詞，56 項
+python tests/test_page_player.py     # 播出頁接線（node 跑真的 web/player.js，假 DOM）：兩頁的表情頻道、失去資格關閉頻道、開賽指令比遊戲早到、載入完成的判斷、停止狀態的新頁、標題卡，1 項（11 個情境）
+python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時、載入中寬限 30 秒與已載入後 5 秒）、拒絕請求時內容晚到仍收得到回應且不影響連線，38 項
+python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤；測試開到一半失敗或被強制結束都不留下 server.py，5 項
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）；背景時 watch 只回報一次 page_background、不接手
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項

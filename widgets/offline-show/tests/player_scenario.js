@@ -175,6 +175,22 @@ const cases = {
     assert.strictEqual(a.begun, 0);
     assert.strictEqual(a.els.cap.textContent, '');
   },
+  '標題卡：新頁照伺服器說的寫，沒說就照舊': async () => {
+    const w = world();
+    const a = openPage(w); await flush();
+    const sub = async (kind, d) => { w.send(kind, d); await w.run(400); return a.els.tsub.textContent; };
+    assert.strictEqual(await sub('scene', { scene: 'main' }), '比賽即將開始');
+    assert.strictEqual(await sub('scene', { scene: 'main', title: 'paused' }), '比賽暫停中，請稍候');
+    assert.strictEqual(await sub('scene', { scene: 'ending', title: 'over' }), '比賽結束');
+  },
+  '標題卡：新頁開賽後，之前的標題作廢': async () => {
+    const w = world();
+    const a = openPage(w); await flush(); a.gameLoad(); a.hostLoad(); await w.run(1000);
+    w.send('scene', { scene: 'main', title: 'over' }); await w.run(400);
+    w.send('start_match'); await w.run(2000);
+    assert.strictEqual(a.begun, 1);
+    assert.strictEqual(a.els.tsub.textContent, '比賽暫停中，請稍候');
+  },
   '每個請求都帶遞增的順序編號': async () => {
     const w = world();
     openPage(w); await flush(); await w.run(3000);

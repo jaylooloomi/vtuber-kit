@@ -559,10 +559,10 @@ class ControlFixTests(unittest.TestCase):
         h = Harness()
         h.show.start()
         t = h.show.command(cmd('take', by='d'))
-        self.assertEqual(h.show.command(cmd('goto_cue', cue='S5', lease=t['lease']))['status'], 'done')
+        self.assertEqual(h.show.command(cmd('goto_cue', cue='S2', lease=t['lease']))['status'], 'done')
         rel = h.show.command(cmd('release', lease=t['lease']))
         self.assertEqual(rel['status'], 'done')
-        self.assertEqual(h.show.order[h.show.cursor], 'S5')
+        self.assertEqual(h.show.order[h.show.cursor], 'S2')
         self.assertIsNone(h.show.resume_cue)
 
     def test_release_without_goto_falls_back_to_last_safe(self):

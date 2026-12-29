@@ -21,7 +21,9 @@ from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE / 'tests'))
 sys.path.insert(0, str(HERE))
+import childproc  # noqa: E402
 import control as CTL  # noqa: E402
 
 SERVER = HERE / 'server.py'
@@ -114,9 +116,10 @@ class WatchRecoverE2E(unittest.TestCase):
         cls.port = free_port()
         cls.lease = cls.tmp / 'lease.json'
         cls.env = dict(os.environ, OFFLINE_SHOW_PORT=str(cls.port), OFFLINE_SHOW_LEASE_FILE=str(cls.lease))
-        cls.srv = subprocess.Popen([sys.executable, str(SERVER), '--port', str(cls.port), '--script', str(EXAMPLE),
+        cls.srv = childproc.spawn([sys.executable, str(SERVER), '--port', str(cls.port), '--script', str(EXAMPLE),
                                     '--log', str(cls.tmp / 'show.jsonl'), '--sim', '--fake-model'],
                                    cwd=str(HERE), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        cls.addClassCleanup(childproc.stop, cls.srv, cls.tmp)   # 後面任何一步失敗也會關（tearDownClass 不會）
         for _ in range(100):
             try:
                 cls.http('GET', '/api/state')
@@ -125,16 +128,6 @@ class WatchRecoverE2E(unittest.TestCase):
                 time.sleep(0.1)
         cls.pid = 'test-page'
         cls.http('POST', '/api/page', {'pid': cls.pid})   # 播出頁登記（伺服器只採用目前播出頁的請求）
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.terminate()
-        try:
-            cls.srv.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            cls.srv.kill()
-        import shutil
-        shutil.rmtree(cls.tmp, ignore_errors=True)
 
     @classmethod
     def http(cls, method, path, body=None):
@@ -152,7 +145,7 @@ class WatchRecoverE2E(unittest.TestCase):
         # 1) 值班 watch 在背景跑；沉默＋重開沒有回執 → watch 結束（通知）
         # 先讓 watch 登記心跳，才開演：比賽沒有動靜 5 秒後會自動停滯，watch 若晚到就會變成外部喚醒（設計上的備援，不是這個測試要驗的）。
         # 負載高（平行跑多個測試）時 Python 啟動可能超過 5 秒，所以不能先開演再啟動 watch。
-        watch = subprocess.Popen([sys.executable, str(CONTROL), 'watch', '--timeout', '90'], env=self.env,
+        watch = childproc.spawn([sys.executable, str(CONTROL), 'watch', '--timeout', '90'], env=self.env,
                                  cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                  encoding='utf-8')
         for _ in range(300):
@@ -177,7 +170,7 @@ class WatchRecoverE2E(unittest.TestCase):
 
         # 2) recover：接手、重開（測試扮演播出頁回執）、goto、release
         seq0 = max([d['seq'] for d in self.http('GET', f'/api/next?after=0&pid={self.pid}')] + [0])
-        rec = subprocess.Popen([sys.executable, str(CONTROL), 'recover', '--by', 'director'], env=self.env,
+        rec = childproc.spawn([sys.executable, str(CONTROL), 'recover', '--by', 'director'], env=self.env,
                                cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                encoding='utf-8')
         acked = False

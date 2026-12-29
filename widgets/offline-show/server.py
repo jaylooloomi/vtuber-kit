@@ -8,6 +8,7 @@
 import argparse
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -82,6 +83,7 @@ PAGE_BG_STALE_S = 75.0   # 背景分頁的計時器可能被降到每分鐘一�
 
 
 PAGE_DENIED_KEEP_S = 180.0  # 等待接手的頁面多久沒再來問就忘掉它（背景分頁最慢每分鐘問一次）
+REFUSE_DRAIN_BYTES, REFUSE_DRAIN_S = 65536, 1.0   # 拒絕請求後最多再讀掉多少內容、多少秒才關連線
 
 
 def page_is_owner(srv, d):
@@ -259,6 +261,23 @@ def make_handler(srv):
             o = self.headers.get('Origin')
             return o is None or o in (f'http://127.0.0.1:{srv.port}', f'http://localhost:{srv.port}')
 
+        def _refuse(self, code, body):
+            """只看標頭就拒絕、內容還沒讀：回應後關連線。內容可能還在路上，直接關會讓 Windows 中止整條連線，
+            用戶端連已送出的回應都讀不到；所以先告知不再送，讀掉有限的剩餘內容（大小與時間都有上限）再關。"""
+            self.close_connection = True   # 沒讀完的內容不可以被當成下一個請求
+            self._send(code, body)
+            left, end = REFUSE_DRAIN_BYTES, time.monotonic() + REFUSE_DRAIN_S
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                while left > 0 and time.monotonic() < end:
+                    self.connection.settimeout(max(0.01, end - time.monotonic()))
+                    got = len(self.connection.recv(min(left, 8192)))
+                    if not got:
+                        break              # 用戶端讀完回應、關了
+                    left -= got
+            except OSError:
+                pass
+
         def _send(self, code, body, ctype='application/json; charset=utf-8'):
             if not isinstance(body, bytes):
                 body = json.dumps(body, ensure_ascii=False).encode('utf-8')
@@ -267,8 +286,10 @@ def make_handler(srv):
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
+            if self.close_connection:
+                self.send_header('Connection', 'close')
             try:
+                self.end_headers()
                 self.wfile.write(body)
             except ConnectionError:
                 pass
@@ -328,15 +349,13 @@ def make_handler(srv):
 
         def do_POST(self):
             if not self._host_ok() or not self._origin_ok() or self.headers.get('X-Show-Control') != '1':
-                return self._send(403, {'error': 'forbidden'})
+                return self._refuse(403, {'error': 'forbidden'})
             try:
                 n = int(self.headers.get('Content-Length') or 0)
             except ValueError:
-                self.close_connection = True   # 長度不明，不能再讀下一個請求
-                return self._send(400, {'error': 'body'})
+                return self._refuse(400, {'error': 'body'})
             if not 0 < n <= 8192:
-                self.close_connection = True   # 沒讀完的 body 會讓下一個請求錯位，直接關連線
-                return self._send(400, {'error': 'body'})
+                return self._refuse(400, {'error': 'body'})
             try:
                 d = json.loads(self.rfile.read(n).decode('utf-8'))
                 assert isinstance(d, dict)
