@@ -57,6 +57,14 @@ class ShowLogTests(unittest.TestCase):
         self.assertEqual([r['kind'] for r in recs], ['a', 'c'])
         self.assertEqual(bad, 2)
 
+    def test_non_object_lines_count_as_bad(self):
+        d = Path(tempfile.mkdtemp())
+        p = d / 'show.jsonl'
+        p.write_text('null\n{}\n5\n[1,2]\n{"kind":"ok","t":1}\n', encoding='utf-8')
+        recs, bad = read_show_log(p)
+        self.assertEqual([r.get('kind') for r in recs], [None, 'ok'])   # {} 是物件，仍算紀錄
+        self.assertEqual(bad, 3)
+
     def test_clean_log_has_zero_bad_lines(self):
         d = Path(tempfile.mkdtemp())
         p = d / 'show.jsonl'

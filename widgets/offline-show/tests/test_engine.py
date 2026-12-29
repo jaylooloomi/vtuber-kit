@@ -33,8 +33,10 @@ class Harness:
         self.clock = Clock()
         self.data = copy.deepcopy(script or json.loads(EXAMPLE.read_text(encoding='utf-8')))
         self.wakes = wake_calls if wake_calls is not None else []
+        self.notices = []          # 背景提醒（notify）另外記，不算喚醒
         self.show = Show(self.data, clock=self.clock, ask=ask,
                          wake=lambda eid: (self.wakes.append(eid), True)[1],
+                         notify=lambda eid: (self.notices.append(eid), True)[1],
                          wake_timeout=wake_timeout, lease_ttl=lease_ttl, cmd_timeout=CMD_TIMEOUT_DEFAULT_S)
 
     def step(self, seconds):

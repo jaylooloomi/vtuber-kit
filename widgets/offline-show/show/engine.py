@@ -60,17 +60,41 @@ def default_wake(event_id):
     return True
 
 
+def default_notify(event_id):
+    """提醒（不要求接手）：讀取環境變數 OFFLINE_SHOW_NOTIFY_CMD（JSON 陣列）。沒設定就只記錄、回傳 False。
+    與喚醒不同：提醒不會讓導播接手，接收的程式只能看、不能 take。"""
+    raw = os.environ.get('OFFLINE_SHOW_NOTIFY_CMD', '').strip()
+    if not raw:
+        return False
+    try:
+        argv = json.loads(raw)
+        assert isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)
+    except (ValueError, AssertionError):
+        return False
+    env = dict(os.environ, OFFLINE_SHOW_EVENT_ID=event_id)
+    try:
+        subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, env=env, close_fds=True)
+    except OSError:
+        return False
+    return True
+
+
 class Show:
-    def __init__(self, script, clock=time.monotonic, wake=None, ask=None, log_path=None,
+    def __init__(self, script, clock=time.monotonic, wake=None, ask=None, log_path=None, notify=None,
                  lease_ttl=TTL_DEFAULT_S, cmd_timeout=CMD_TIMEOUT_DEFAULT_S, wake_timeout=None, voices=None, idle_rng=None):
         self.voices = voices or {}    # 文字 → {'file', 'sec'}：來自 rehearsal-local/voice/manifest.json
         self.s = script
         self.cues = {c['id']: c for c in script['cues']}
         self.order = [c['id'] for c in script['cues']]
+        starts = [c['id'] for c in script['cues'] if c.get('start_match')]
+        if len(starts) > 1:   # 第二段故障會回到第一個開賽點、計數互相清零；目前只支援一個開賽點，寫明原因擋下
+            raise ValueError(f'劇本有 {len(starts)} 個開賽點（{", ".join(starts)}），只能有一個：'
+                             '多段故障會回到第一個開賽點，各段的重開次數會被清零')
         self.sud = script.get('sudden', {})
         self.events = script.get('events', {})
         self.clock = clock
         self.wake_fn = wake or default_wake
+        self.notify_fn = notify or default_notify
         self.ask = ask
         self.log_path = Path(log_path) if log_path else None
         self.lock = threading.RLock()
@@ -617,12 +641,14 @@ class Show:
             self.page.update(hidden=True, since=now)
             self.page['n'] += 1
             self._log('page_hidden', n=self.page['n'])
-            # 直接通知外部（不經值班）：值班只在 waiting_director 才會醒；值班也會從 /api/state 的 page 看到背景
             eid = f"background-{self.page['n']}"
-            self.woken.add(eid)
-            ok = self.wake_fn(eid)
-            self._log('wake', event_id=eid, sent=bool(ok), method='external',
-                      note='播出頁在背景：通知導播，不切場景、不重開、不需要接手')
+            if self.phase == 'stopped':
+                self._log('page_hidden_quiet', n=self.page['n'], note='已停止，背景不再提醒導播')
+            else:
+                # 只提醒、不喚醒：提醒走 notify 指令（沒設定就只記錄），不會讓導播接手；值班從 /api/state 的 page 看到背景
+                ok = self.notify_fn(eid)
+                self._log('notify', event_id=eid, sent=bool(ok), method='notify',
+                          note='播出頁在背景：只提醒，不切場景、不重開、不接手')
         elif not hidden and self.page['hidden']:
             self.page.update(hidden=False, since=None)
             if self.match['active']:

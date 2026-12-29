@@ -15,6 +15,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / 'tests'))
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / 'tools'))
 from test_engine import EXAMPLE, Harness  # noqa: E402
 from show import engine as E  # noqa: E402
 
@@ -31,6 +32,60 @@ def reloads(h):
     return [d for d in h.directives() if d['kind'] == 'reload_game']
 
 
+class NotifyVsWakeTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        self.h.show.start()
+        self.h.alive = False
+        in_match(self.h)
+
+    def test_stopped_show_does_not_notify_on_background(self):
+        with self.h.show.lock:
+            self.h.show.phase = 'stopped'
+        self.h.show.game_event('hidden')
+        self.assertEqual(self.h.notices, [], '停止後切背景不提醒導播')
+        self.assertEqual(self.h.wakes, [])
+
+    def test_background_never_calls_wake_even_after_long_hidden(self):
+        self.h.show.game_event('hidden')
+        self.h.step(30)
+        self.assertEqual(self.h.wakes, [], '背景不會呼叫喚醒，控制權不變')
+        self.assertEqual(self.h.show.phase, 'running')
+
+
+class TwoStartPointsTests(unittest.TestCase):
+    def test_script_with_two_start_points_is_refused_with_reason(self):
+        import copy
+        data = copy.deepcopy(json.loads(EXAMPLE.read_text(encoding='utf-8')))
+        starts = [c for c in data['cues'] if c.get('start_match')]
+        if len(starts) == 1:
+            other = copy.deepcopy(starts[0]); other['id'] = 'extra-start'
+            data['cues'].append(other)
+        with self.assertRaises(ValueError) as cm:
+            E.Show(data, clock=lambda: 0.0)
+        self.assertIn('開賽點', str(cm.exception))
+
+
+class FakeDirectorGuardTests(unittest.TestCase):
+    def test_background_event_is_logged_and_never_taken_over(self):
+        import os
+        import fake_director as fd
+        calls = []
+        old_ctl, old_env = fd.ctl, os.environ.get('OFFLINE_SHOW_EVENT_ID')
+        fd.ctl = lambda *a, **k: calls.append(a) or {'status': 'done'}
+        os.environ['OFFLINE_SHOW_EVENT_ID'] = 'background-1'
+        try:
+            rc = fd.main()
+        finally:
+            fd.ctl = old_ctl
+            if old_env is None:
+                os.environ.pop('OFFLINE_SHOW_EVENT_ID', None)
+            else:
+                os.environ['OFFLINE_SHOW_EVENT_ID'] = old_env
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [], '背景提醒不 take、不 reload_game')
+
+
 class BackgroundTests(unittest.TestCase):
     def setUp(self):
         self.h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
@@ -44,13 +99,15 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(self.h.show.stall_n, 0)
         self.assertEqual(reloads(self.h), [])
         self.assertEqual(self.h.show.phase, 'running')
-        self.assertEqual(len(self.h.wakes), 1, '背景要通知導播一次')
+        self.assertEqual(len(self.h.notices), 1, '背景要提醒導播一次')
+        self.assertEqual(self.h.wakes, [], '背景提醒不呼叫喚醒')
 
     def test_background_notice_reaches_director_even_with_standby_watch(self):
         # 有值班（watch）時，背景通知仍要送到外部喚醒（值班只在 waiting_director 才會醒）
         self.h.show.watch = {'state': 'standby', 'last': self.h.clock(), 'event': None}
         self.h.show.game_event('hidden')
-        self.assertEqual(len(self.h.wakes), 1, '背景通知要直接送出')
+        self.assertEqual(len(self.h.notices), 1, '背景提醒要直接送出')
+        self.assertEqual(self.h.wakes, [], '背景提醒不呼叫喚醒')
         self.assertIsNone(self.h.show.wake_pending)
 
     def test_background_notifies_director_once(self):
@@ -58,7 +115,7 @@ class BackgroundTests(unittest.TestCase):
         self.h.step(30)
         self.h.show.game_event('hidden')   # 重複回報不再通知
         self.h.step(30)
-        self.assertEqual(len(self.h.wakes), 1)
+        self.assertEqual(len(self.h.notices), 1)
 
     def test_scene_unchanged_while_hidden(self):
         calls = []
@@ -220,7 +277,7 @@ class PageStateSyncTests(unittest.TestCase):
         self.h.show.heartbeat(hidden=True)
         self.h.show.heartbeat(hidden=True)
         self.assertTrue(self.h.show.page['hidden'])
-        self.assertEqual(len(self.h.wakes), 1, '同一段背景只通知一次')
+        self.assertEqual(len(self.h.notices), 1, '同一段背景只提醒一次')
 
     def test_heartbeat_visible_recovers_missed_visible_event(self):
         self.h.show.game_event('hidden')

@@ -67,7 +67,11 @@ def standby():
 def main():
     if '--standby' in sys.argv:
         return standby()
-    log(f'喚醒 event={os.environ.get("OFFLINE_SHOW_EVENT_ID", "?")}')
+    eid = os.environ.get('OFFLINE_SHOW_EVENT_ID', '?')
+    log(f'喚醒 event={eid}')
+    if eid.startswith('background-'):   # 背景提醒只記錄，不接手（防線：即使誤設成喚醒指令也不 take）
+        log('背景提醒，只記錄，不接手')
+        return 0
     time.sleep(3)   # 導播看一眼畫面的時間
     t = ctl('take', '--by', 'fake-director', '--ttl', '60')
     if t.get('status') != 'done':
