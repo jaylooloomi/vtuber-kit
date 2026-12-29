@@ -28,6 +28,8 @@ PAGE_RELOAD_MAX_S = 11       # 播出頁：說話 6 + 清字幕保險 1 + 載入
 RELOAD_WAIT_DEFAULT_S = 14   # 伺服器等播出頁的重開回執（腳本 game_stall.reload_timeout_s 沒寫時用這個）
 CMD_TIMEOUT_DEFAULT_S = 30   # 導播指令逾時（仍是 accepted 的指令，最後的保險）
 START_WAIT_S = 20            # 等遊戲 game_start 的時限：交還或重開後，播出頁最長 11 秒（含開賽延後）才會開賽，超過才當成卡住
+PAGE_LOAD_MAX_S = 30.0       # 換播出頁：舊頁讓位後沒有新頁、或新頁在前景這麼久還沒載入完成，就進入等導播
+PAGE_GONE = '播出頁已更換'     # 換頁時還沒有回執的重開，用這個原因回報失敗
 RELOAD_CAP = 2              # 同一段比賽自動重開的上限；第 3 次卡住停在備援並通知導播（導播 release 或下一段比賽才歸零）
 DEFAULT_LINE_S = 4.0
 VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
@@ -121,7 +123,11 @@ class Show:
         self.last_safe = self.order[0]
         self.scene = None
         self.match = {'active': False, 'last_event': 0.0, 'result': None}
-        self.page = {'hidden': False, 'since': None, 'n': 0}   # 播出頁是否在背景（web/player.js 回報 hidden／visible）
+        # 播出頁：是否在背景（hidden／since／n）、是否已載入、有沒有登記過、換過幾次
+        self.page = {'hidden': False, 'since': None, 'n': 0, 'loaded': False, 'seen': False, 'swaps': 0}
+        self.swap = None              # 等播出頁：{'n', 'claimed', 'wait_s'}；None＝沒有在等（見 page_change）
+        self.page_match = False       # 目前這一頁上有沒有進行中的比賽（收到 start 才算；結束、重開、換頁後沒有）
+        self._giveup_noted = None     # 等播出頁期間等導播的期限已到：記過的那個期限（同一個期限只記一筆）
         self.seg_reloads = 0          # 同一段比賽已自動重開的次數（RELOAD_CAP）
         self.seg_cue = None           # 目前這一段比賽的開賽 cue；重開跳回同一個 cue 不算新的一段
         self.held = None
@@ -180,6 +186,8 @@ class Show:
     # ---------- 輸出給播出頁 ----------
     def _send(self, kind, now, timeout=None, on_done=None, on_fail=None, **payload):
         self.seq += 1
+        if kind == 'reload_game':
+            self.page_match = False
         self.outbox.append({'seq': self.seq, 'kind': kind, **payload})
         if len(self.outbox) > 300:
             del self.outbox[:100]
@@ -197,6 +205,8 @@ class Show:
             w = self.waits.pop(seq, None)
             if w is None:
                 return {'ok': False, 'reason': '沒有等待中的回執'}
+            if w['kind'] == 'reload_game':
+                self.page_match = False   # 重開後是新的遊戲，還沒有比賽
             if status == 'done':
                 if w['on_done']: w['on_done'](now)
             else:
@@ -212,6 +222,7 @@ class Show:
             self.phase = 'running'
             self.cursor = 0
             self.show_time = 0.0
+            self._page_loaded(self.clock())   # 開始鈕只在載入完成後才出現，能按開始就是已載入
             self._log('start')
             return True
 
@@ -365,6 +376,97 @@ class Show:
         self.speaking_until = 0.0
         self.pending_game = None
 
+    # ---------- 換播出頁 ----------
+    def page_change(self, what, hidden=None):
+        """換播出頁的唯一入口；規則表見 README「換播出頁的規則」。伺服器在登記鎖內呼叫（鎖的順序：登記鎖 → self.lock）。
+        release：舊頁讓位。claim：新頁登記（hidden 是新頁目前是否在背景）。loaded：目前的頁面已載入完成（重複回報沒有作用）。"""
+        with self.lock:
+            now = self.clock()
+            if what == 'release':
+                self._swap_begin(now)
+            elif what == 'claim':
+                if not self.page['seen'] and self.phase == 'ready':   # 開演前的第一頁：不是換頁
+                    self.page['seen'] = True
+                    if hidden is not None:
+                        self._set_page_hidden(bool(hidden), now)
+                    return
+                if self.swap is None or self.swap['claimed']:         # 舊頁沒有讓位就消失：登記時才進入
+                    self._swap_begin(now)
+                self._swap_claim(now, hidden)
+            elif what == 'loaded':
+                self._page_loaded(now)
+
+    def _cancel_waits(self):
+        """舊頁不會再回執了：道具直接取消（不算道具失敗）；重開回報失敗，原因寫明換頁。"""
+        waits, self.waits = self.waits, {}
+        for w in waits.values():
+            if w['kind'] != 'fx' and w['on_fail']:
+                w['on_fail'](PAGE_GONE)
+
+    def _swap_begin(self, now):
+        """進入等播出頁，並把狀態整理成「新頁載入後可以直接接著走」的樣子。之後接手、交還、停止都照平常處理。"""
+        self.page.update(seen=True, loaded=False, swaps=self.page['swaps'] + 1)
+        self.swap = {'n': self.page['swaps'], 'claimed': False, 'wait_s': 0.0}
+        held, self.held = self.held, None         # 提問不再補答；卡住處理到此結束（新頁就是新的遊戲）
+        was = {'phase': self.phase, 'held': held['kind'] if held else None, 'match': self.match['active'],
+               'at': round(self.show_time, 2)}
+        if self.phase == 'held':
+            self.phase = 'running'
+        in_match = self.match['active'] or (held is not None and held['kind'] == 'stall')
+        if in_match:                              # 舊的一場隨舊頁消失
+            self.match = {'active': False, 'last_event': now, 'result': None}
+            if self.phase == 'running':
+                self._jump(self.order[self.start_cursor], now)
+        self.pending_game = None
+        self.page_match = False
+        self.speaking_until = 0.0                 # 被切斷的那句不補講，下一句不必等它
+        self._cancel_waits()
+        self._log('page_wait', n=self.swap['n'], back_to_start=in_match and self.phase == 'running', **was)
+
+    def _swap_claim(self, now, hidden):
+        """新頁登記：舊指令全部清掉，只給目前場景（已停止時加上停止指令）；序號繼續往上。"""
+        self.swap.update(claimed=True, wait_s=0.0)
+        self._cancel_waits()
+        self.outbox.clear()
+        if self.phase == 'stopped':
+            self._send('stop', now)
+        if self.scene is not None:
+            self._send('scene', now, scene=self.scene)
+        if hidden is not None:
+            self.page.update(hidden=False, since=None)   # 背景狀態以新頁為準：在背景就是新的一段
+            self._set_page_hidden(bool(hidden), now)
+        self._log('page_swap', n=self.swap['n'], phase=self.phase, scene=self.scene, at=round(self.show_time, 2),
+                  next=self.order[self.cursor] if self.cursor < len(self.order) else None)
+
+    def _page_loaded(self, now):
+        self.page['loaded'] = True
+        if self.swap is None:
+            return
+        self._log('page_ready', n=self.swap['n'], wait_s=round(self.swap['wait_s'], 1))
+        self.swap = None
+        if self.idle_on:
+            self.idle_next = now + self._idle_gap()   # 待機台詞接著輪播
+
+    def _tick_page_wait(self, now, dt):
+        """等播出頁期間：節目時間停住，什麼都不送。只看新頁有沒有在時限內載入完成。"""
+        sw = self.swap
+        if self.phase == 'running' and self.controller == 'program':
+            if sw['claimed'] and self.page['hidden']:      # 新頁在背景：不算載入時限，照背景的規則
+                if now - self.page['since'] > self.wake_timeout:
+                    self._page_hidden_timeout(now)
+                return
+            sw['wait_s'] += dt
+            if sw['wait_s'] > PAGE_LOAD_MAX_S:
+                self._log('event', kind='page_load_timeout', n=sw['n'], claimed=sw['claimed'])
+                self._await_director(now, {'event': f"page-{sw['n']}"})
+        elif self.phase == 'waiting_director' and now >= self._wake_deadline and self._giveup_noted != self._wake_deadline:
+            self._giveup_noted = self._wake_deadline       # 期限不延長；收尾台詞等新頁載入完成那一刻才送
+            self._log('giveup_due', wait_s=self.wake_timeout)
+
+    def _page_hidden_timeout(self, now):
+        self._log('event', kind='page_hidden_timeout', hidden_s=round(now - self.page['since'], 1))
+        self._await_director(now, {'event': f"hidden-{self.page['n']}"})
+
     # ---------- 時間推進 ----------
     def tick(self):
         """計時推進。單次例外只留紀錄；連續 TICK_HALT_N 次失敗就進安全畫面、喚醒導播一次，不默默停住。"""
@@ -395,6 +497,10 @@ class Show:
         self.last_tick = now
         self._expire_waits(now)
         self._expire_lease(now)
+        if self.swap is not None:
+            self._tick_page_wait(now, dt)
+            self._tick_watch(now)
+            return
         if self.phase == 'running':
             if not (self.page['hidden'] and self.match['active']):
                 # 比賽進行中、播出頁在背景：節目時間停住，回前景再繼續（倒數等句子才不會被跳過）。
@@ -404,8 +510,7 @@ class Show:
             if self.page['hidden'] and self.phase == 'running' and self.match['active']:
                 # 播出頁在背景：不算沉默、不重開；背景超過導播逾時（wake_timeout）才交給導播
                 if now - self.page['since'] > self.wake_timeout:
-                    self._log('event', kind='page_hidden_timeout', hidden_s=round(now - self.page['since'], 1))
-                    self._await_director(now, {'event': f"hidden-{self.page['n']}"})
+                    self._page_hidden_timeout(now)
             elif self.phase == 'running' and self.match['active']:
                 if not self.match.get('started', True):
                     if now - self.match.get('began', now) > START_WAIT_S:
@@ -444,10 +549,12 @@ class Show:
                 self._log('question', event_id=event_id, status='skipped', reason='重複事件，不再呼叫模型')
                 return self._receipt('viewer_question', 'skipped', '重複事件，不再呼叫模型')
             self.seen_events.add(event_id)
-            if self.controller == 'director' or self.phase in ('waiting_director', 'stopped', 'ready', 'ending') or self.held:
+            if self.controller == 'director' or self.phase in ('waiting_director', 'stopped', 'ready', 'ending') or self.held \
+                    or self.swap is not None:
+                what = '等播出頁' if self.swap is not None else self.phase
                 self.seen_events.discard(event_id)
-                self._log('question', event_id=event_id, status='skipped', reason=f'目前狀態 {self.phase}')
-                return self._receipt('viewer_question', 'skipped', f'目前狀態 {self.phase}，不處理提問')
+                self._log('question', event_id=event_id, status='skipped', reason=f'目前狀態 {what}')
+                return self._receipt('viewer_question', 'skipped', f'目前狀態 {what}，不處理提問')
             q = self.sud.get('viewer_question', {})
             timeout = q.get('timeout_s', 3)
             held = {'kind': 'question', 'event': event_id, 'stage': 'ack', 'until': now + q.get('ack_s', 2.5),
@@ -533,8 +640,7 @@ class Show:
             if h['stage'] == 'f1' and self.page['hidden']:
                 # 還沒送出重開就切到背景：背景期間不送重開，回前景再送；背景超過導播逾時就交給導播
                 if now - self.page['since'] > self.wake_timeout:
-                    self._log('event', kind='page_hidden_timeout', hidden_s=round(now - self.page['since'], 1))
-                    self._await_director(now, {'event': f"hidden-{self.page['n']}"})
+                    self._page_hidden_timeout(now)
                 return
             if h['stage'] == 'f1' and now >= h['until']:
                 h['stage'] = 'reload'
@@ -837,14 +943,26 @@ class Show:
         self._handover('director', 'program', str(payload.get('reason') or '導播交還')[:80], now)
         self.scene = None
         # 接回點：release 指定的 --to；否則是導播最後 goto_cue 的 cue；都沒有就回上一個安全 cue
-        self._jump(to or self.resume_cue or self.last_safe, now)
+        target, note = to or self.resume_cue or self.last_safe, ''
+        if self._needs_new_match(target):
+            note = f'（目前的頁面沒有進行中的比賽，{target} 在開賽點之後、結算之前，改從開賽點接回）'
+            target = self.order[self.start_cursor]
+        self._jump(target, now)
         self.resume_cue = None
         self.phase = 'running'
         self.held = None
         self.match = {'active': False, 'last_event': now, 'result': None}
-        rec.update(status='done', reason=f'從 {self.order[self.cursor]} 接回')
-        self._log('cmd', cmd_id=rec['cmd_id'], cmd='release', status='done', resume=self.order[self.cursor])
+        rec.update(status='done', reason=f'從 {self.order[self.cursor]} 接回{note}')
+        self._log('cmd', cmd_id=rec['cmd_id'], cmd='release', status='done', resume=self.order[self.cursor],
+                  **({'reason': rec['reason']} if note else {}))
         return self._public(rec)
+
+    def _needs_new_match(self, cid):
+        """接回點在開賽點之後、結算之前，但目前的頁面沒有進行中的比賽（換過頁或重開過）：從那裡接會永遠等不到賽果。"""
+        if self.page_match or not self.cues[self.order[self.start_cursor]].get('start_match'):
+            return False
+        settle = next((i for i, c in enumerate(self.order) if self.cues[c].get('needs') == 'match_result'), None)
+        return settle is not None and self.start_cursor < self.order.index(cid) < settle
 
     def _director_cmd(self, rec, payload, now):
         cmd = rec['cmd']
@@ -903,6 +1021,7 @@ class Show:
         self.pending_game = None
         self.resume_cue = None
         self.waits.clear()
+        self.page_match = False
         self.lease = None
         self.controller = 'program'
         self.match = {'active': False, 'last_event': now, 'result': None}
@@ -925,6 +1044,8 @@ class Show:
         with self.lock:
             now = self.clock()
             data = data or {}
+            if self.swap is not None and name not in ('hidden', 'visible', 'reloadGate'):
+                return {'ok': True, 'ignored': True}   # 等播出頁期間還沒有比賽，頁面的遊戲事件都不採用
             # 卡住的判斷只看「畫面有前進」（alive，見 web/gameprogress.js）：遊戲的其他事件（吃到、撞牆…）
             # 在畫面凍住、只有更新還在跑時也會出現，不能用來延長沉默時間
             if (self.match['active'] and name == 'alive') or name == 'matchEnd':
@@ -936,6 +1057,7 @@ class Show:
                 w = {0: 'p1', 1: 'p2'}.get(data.get('winner'), data.get('winner'))
                 margin = int(data.get('margin') or 0)
                 self.match['active'] = False
+                self.page_match = False
                 self.match['result'] = {'winner': w if w in ('p1', 'p2', 'draw') else 'draw', 'margin': margin}
                 self._log('match_end', winner=self.match['result']['winner'], margin=margin)
                 return {'ok': True}
@@ -949,6 +1071,7 @@ class Show:
                     self._start_stall(now)
                 return {'ok': True, 'fallback': True}
             if name == 'start':
+                self.page_match = self.phase != 'stopped'
                 if self.match['active']:
                     self.match['started'] = True   # 開賽後才開始算沉默時間
                 self.match['last_event'] = now
@@ -1019,7 +1142,9 @@ class Show:
                 'director_event': self.director_event if self.phase == 'waiting_director' else None,
                 'wake_pending': self.wake_pending['event'] if self.wake_pending else None,
                 'watch': ({'state': self.watch['state'], 'age_s': round(now - self.watch['last'], 1)} if self.watch else None),
-                'page': {'hidden': self.page['hidden'], 'n': self.page['n']},
+                # waiting：在等播出頁（節目時間停住）；loaded：目前的播出頁已載入完成（recover 重試前會看）
+                'page': {'hidden': self.page['hidden'], 'n': self.page['n'], 'loaded': self.page['loaded'],
+                         'waiting': self.swap is not None, 'swaps': self.page['swaps']},
             }
 
     def handovers_view(self):

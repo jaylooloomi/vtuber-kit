@@ -17,21 +17,24 @@
   }
   let G = null, W = null, matchOn = false, hookedFor = null;
   let stopped = false;          // 緊急停止：遊戲不再前進、所有聲音靜音；只有重新開頁才會解除
-  // 開賽等待與作廢（web/playstate.js）：重開還沒完成時先記下開賽，載入好才開；作廢規則見該檔
+  // 遊戲可以開賽了嗎（目前這份遊戲文件已載入並接好，見 setupGame）
+  const gameReady = () => !!(G && G.ui && G.bot0 && hookedFor === G);
+  // 開賽等待與作廢（web/playstate.js）：遊戲還沒載入好、或重開還沒完成時先記下開賽，可用了才開；作廢規則見該檔
   const PS = window.OfflinePlayState ? window.OfflinePlayState.create({
     setTimer: (f, ms) => setTimeout(f, ms), clearTimer: (id) => clearTimeout(id),
     begin: () => begin(),
-    blocked: () => !!pendingReload || holding(),
+    blocked: () => !gameReady() || !!pendingReload || holding(),
   }) : null;
 
   async function getJSON(p) { const r = await fetch(p, { cache: 'no-store' }); return r.json(); }
   // 每個頁面載入時產生一個代號；伺服器只採用目前播出頁帶來的代號（預覽頁與舊頁的請求會被拒絕）
   const PID = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Math.random().toString(36).slice(2) + Date.now().toString(36));
   let OWNER = false;   // 只有播出頁才送事件、收指令；預覽頁不送
-  let LOADED = false;  // 本次頁面載入是否已完成（遊戲、人物、語音都就緒，或走退路）；心跳帶上它
+  let LOADED = false;  // 本次頁面載入是否已完成（遊戲、人物、語音都就緒）；心跳帶上它
+  let sendNo = 0;      // 送出的順序：請求可能晚到，伺服器用它分辨哪一個背景狀態比較新
   function postRaw(p, body) {
     return fetch(p, { method: 'POST', headers: { 'X-Show-Control': '1', 'Content-Type': 'application/json' },
-      body: JSON.stringify(Object.assign({ pid: PID }, body)) }).then((r) => r.json()).catch(() => ({}));
+      body: JSON.stringify(Object.assign({ pid: PID, n: ++sendNo }, body)) }).then((r) => r.json()).catch(() => ({}));
   }
   let LOST = false;      // 播出頁失去資格（伺服器回 not_owner）後停止所有動作
   function post(p, body) {
@@ -151,12 +154,12 @@
 
   // ---- 遊戲（沿用 ai-host 的做法：電腦對電腦，小青由 bot0 控制） ----
   function slowHost() {
+    if (LOST) return;
     const w = $('host').contentWindow;
     if (!w || !w.Anime25D) return setTimeout(slowHost, 150);
     const raf = w.requestAnimationFrame.bind(w);
     w.requestAnimationFrame = (cb) => raf(() => raf(cb));
   }
-  slowHost();
 
   // 遊戲聲音：遊戲的 __vol 調整 iframe 裡每個 AudioContext 的總音量（ai-host 的 snake.html）。
   // 遊戲只在看得到時才出聲：備援、安全畫面與緊急停止時靜音；新的 AudioContext 在連接時立刻套用（包裝 connect）。
@@ -187,7 +190,9 @@
     gameGains: gameGains.map((n) => n.gain.value), voiceGain: SubAudio ? SubAudio.gainValue() : null, updates: progress() });
 
   function setupGame() {
+    if (LOST) return;
     W = $('game').contentWindow;
+    if (pendingReload && pendingReload.oldDoc && W && W.document === pendingReload.oldDoc) return setTimeout(setupGame, 150);   // 重開：新文件還沒來，不拿舊的回報完成
     calmMenu(W);                            // 每次載入（含重開換 src）都要重新加上
     guardGameAudio(W);
     const A = W.__APEX__;
@@ -329,7 +334,8 @@
 
   function reloadGame(s, failAt) {
     // failAt 是伺服器送指令當下的故障狀態；頁面的輪詢狀態可能還是舊的，只在沒有這個欄位時才用它
-    pendingReload = { seq: s, fail: failAt }; matchOn = false; revealSeq += 1;
+    const cur = $('game').contentWindow;
+    pendingReload = { seq: s, fail: failAt, oldDoc: cur && cur.document }; matchOn = false; revealSeq += 1;
     document.body.classList.remove('game-on');
     syncAudio();
     $('game').src = '/shared/snake.html?r=' + Date.now();
@@ -386,10 +392,20 @@
   }, 1000);
 
   // ---- 主持人表情與嘴型 ----
-  const CH = new BroadcastChannel('anime25d-camera');
+  // 頻道是同一個瀏覽器裡所有頁面共用的：只有播出頁啟動（startPlayer），失去資格就停止並關閉（lose）；預覽頁完全不送
+  let CH = null, faceTimer = null;
+  function startFace() {
+    if (faceTimer || LOST) return;
+    CH = new BroadcastChannel('anime25d-camera');
+    faceTimer = setInterval(sendFace, 40);
+  }
+  function stopFace() {
+    if (faceTimer) { clearInterval(faceTimer); faceTimer = null; }
+    if (CH) { CH.close(); CH = null; }
+  }
   // 眨眼：照 ai-host（live.html）的節奏，每 2 到 5.5 秒閉眼 0.13 秒；說話、待機、備援都一樣
   let blinkAt = -9, nextBlink = 0;
-  setInterval(() => {
+  function sendFace() {
     const t = now(), talk = t < talkUntil ? 1 : 0;
     if (t > nextBlink) { blinkAt = t; nextBlink = t + 2 + Math.random() * 3.5; }
     const bl = t - blinkAt < 0.13 ? 0 : 1;
@@ -401,7 +417,7 @@
       ay: Math.sin(t * 1.3) * 0.07 + mic * 0.16 - oops * 0.25, az: Math.sin(t * 0.6) * 0.12 + wow * 0.22 * Math.sin(t * 5) + oops * 0.22,
       eL: bl * (1 - joy * 0.25), eR: bl * (1 - joy * 0.25), mo: 0, ex: look * 0.9, ey: 0, br: wow * 0.9 + joy * 0.4 - oops * 0.35,
       mf: joy * 0.7 + 0.15 - oops * 0.4, mic, micw: Math.sin(t * 9) * 0.3 * mic } });
-  }, 40);
+  }
 
   // ---- 指令輪詢與回執 ----
   async function handle(d) {
@@ -448,8 +464,9 @@
       Object.assign(FAULT, s.fault || {});
       // 只有主持人與遊戲都載入完成，且還沒開演，才露出「開始演出」
       $('start').hidden = !(s.phase === 'ready' && G && hostReady() && voicesReady);
-      // 載入完成（遊戲、人物、語音都就緒，或走退路；不看 phase，節目進行中重新整理也要成立）：之後心跳帶上 loaded，伺服器改用前景 5 秒寬限。只會從假變真
-      if ((G && hostReady() && voicesReady) || document.body.dataset.scene === 'fallback') LOADED = true;
+      // 載入完成＝遊戲、人物、語音都就緒（語音缺檔也算處理完，見 preloadVoices）；只看真的就緒，不看場景。
+      // 一就緒馬上回報，之後每次心跳都帶上，只會從假變真：伺服器的寬限回到前景 5 秒；換頁時節目從這一刻接著走
+      if (!LOADED && G && hostReady() && voicesReady) { LOADED = true; beat(); }
       if (!$('start').hidden) warmShaders();   // 開始按鈕露出時（等待畫面蓋著）先預編
     } catch (e) { /* 忽略 */ }
     if (!LOST) setTimeout(pollState, 500);
@@ -512,6 +529,8 @@
     if (ov) ov.remove();
     $('game').src = '/shared/snake.html';
     $('host').src = '/shared/rig/index.html?obs=1&model=host.psd';
+    slowHost();
+    startFace();
     reportVisibility();
     beat();
     beatTimer = setInterval(beat, 1000);
@@ -538,6 +557,7 @@
     LOST = true;
     OWNER = false;
     if (beatTimer) clearInterval(beatTimer);
+    stopFace();
     doStop();   // 與緊急停止同一套：stopped、清掉排隊、切掉目前語音、語音增益設為 0（之後不再 resume、不再建立語音來源）
     try { const c = getCtx(); if (c && c.suspend) c.suspend(); } catch (e) { /* 忽略 */ }
     document.querySelectorAll('audio, video').forEach((el) => { try { el.pause(); } catch (e) { /* 忽略 */ } });

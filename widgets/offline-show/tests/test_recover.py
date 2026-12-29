@@ -158,5 +158,43 @@ class ReloadRetryTests(unittest.TestCase):
         self.assertEqual(f.sent.count('reload_game'), 1)
 
 
+class WaitPageBeforeRetryTests(unittest.TestCase):
+    """重開失敗是因為播出頁重新整理：重試前先等 /api/state 的 page.loaded（最多 30 秒），等待期間續期。"""
+
+    def _run(self, loaded_after, wait_status):
+        t = {'v': 0.0}
+        f = Fake({**FALLBACK, 'controller': 'director'}, wait_status=wait_status)
+        base = f.try_req
+
+        def try_req(method, path, body=None, timeout=5):
+            return {**base(method, path), 'page': {'loaded': t['v'] >= loaded_after}}
+        f.try_req = try_req
+        reload_at = []
+        send = f.send
+        f.send = lambda c, cmd_id=None, **kw: (reload_at.append(t['v']) if c == 'reload_game' else None, send(c, cmd_id, **kw))[1]
+        with mock.patch.object(C.time, 'time', lambda: t['v']), \
+                mock.patch.object(C.time, 'sleep', lambda s: t.__setitem__('v', t['v'] + s)):
+            rc, out, saved = run_recover(f, lease_held=True)
+        return rc, out, f, reload_at
+
+    def test_retry_waits_until_page_loaded(self):
+        rc, out, f, at = self._run(12, ['failed', 'done'])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(at), 2)
+        self.assertGreaterEqual(at[1], 12, '新頁載入完成前不可以重試')
+        self.assertIn('renew', f.sent, '等待期間要續期')
+        self.assertIn('"wait_page"', out)
+
+    def test_wait_is_limited_to_thirty_seconds(self):
+        rc, out, f, at = self._run(1e9, ['failed', 'failed'])
+        self.assertEqual(rc, 1)
+        self.assertAlmostEqual(at[1], 30, delta=1)
+
+    def test_no_wait_when_page_already_loaded(self):
+        rc, out, f, at = self._run(0, ['failed', 'done'])
+        self.assertEqual((rc, at), (0, [0.0, 0.0]))
+        self.assertNotIn('wait_page', out)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

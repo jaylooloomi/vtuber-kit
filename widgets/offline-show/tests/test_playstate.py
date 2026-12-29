@@ -99,10 +99,10 @@ class WiringTests(unittest.TestCase):
         self.assertIn("if (!OWNER) return Promise.resolve({});", self.js)   # 預覽頁不送事件
         self.assertIn("if (r && r.error === 'not_owner') lose();", self.js)  # 被換掉就停下
         self.assertIn("'/api/next?after=' + seq + '&pid=' + encodeURIComponent(PID)", self.js)
-        self.assertIn("Object.assign({ pid: PID }, body)", self.js)        # 每個請求都帶代號
+        self.assertIn("Object.assign({ pid: PID, n: ++sendNo }, body)", self.js)        # 每個請求都帶代號
         self.assertIn("postRaw('/api/page'", self.js)                      # 開頁登記
         self.assertIn('loaded: LOADED', self.js)                           # 心跳帶上已載入（寬限 30 秒→5 秒）
-        self.assertIn("if ((G && hostReady() && voicesReady) || document.body.dataset.scene === 'fallback') LOADED = true;", self.js)   # 已載入不看 phase（節目中重新整理也要成立），退路也算完成
+        self.assertIn("if (!LOADED && G && hostReady() && voicesReady) { LOADED = true; beat(); }", self.js)   # 已載入只看三者就緒：不看 phase，也不看場景（備援畫面不算）
         self.assertIn('function showPreview()', self.js)                   # 預覽頁只顯示說明
         self.assertIn("if (r.reason === 'preview') return false;", self.js)   # 原播出頁還活著才停止重試
         self.assertIn('function lose()', self.js)

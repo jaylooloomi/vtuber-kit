@@ -248,6 +248,13 @@ class WatchBackgroundTests(unittest.TestCase):
         self.assertEqual(len([x for x in lines if x.get('result') == 'page_background']), 2)
         self.assertEqual(rc, 2)
 
+    def test_hidden_while_waiting_director_or_stopped_never_says_no_takeover(self):
+        for phase, code in (('waiting_director', 0), ('stopped', 3)):
+            with self.subTest(phase=phase):
+                rc, lines = self._run([{'phase': phase, 'director_event': 'hidden-1', 'page': {'hidden': True, 'n': 1}}])
+                self.assertEqual([x['result'] for x in lines], [phase], '需要接手或已停止時，不可先印「不需要接手」')
+                self.assertEqual(rc, code)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -127,7 +127,7 @@ def cmd_watch(timeout):
         try_req('POST', '/api/watch', {'state': 'standby'})   # 值班登記（心跳）
         phase = st.get('phase')
         page = st.get('page') or {}
-        if page.get('hidden') and page.get('n') != bg_n:
+        if page.get('hidden') and page.get('n') != bg_n and phase not in ('waiting_director', 'stopped', 'ending'):
             # 播出頁進入背景：只回報一次（同一段背景），不結束、不需要接手；程式不重開、不切場景
             bg_n = page.get('n')
             print(json.dumps({'result': 'page_background', 'page_n': bg_n, 'phase': phase, 'scene': st.get('scene'),
@@ -166,6 +166,24 @@ def wait_cmd(cmd_id, timeout=30.0):
                 return x
         time.sleep(0.25)
     return {'status': 'timeout', 'reason': f'{timeout} 秒內沒有回執'}
+
+
+PAGE_LOAD_WAIT_S = 30.0   # recover 重試重開前，最多等播出頁載入完成這麼久
+
+
+def wait_page_loaded(timeout=PAGE_LOAD_WAIT_S):
+    """等播出頁載入完成（/api/state 的 page.loaded）。等待期間續期，lease 不會在途中過期。回傳是否已載入。"""
+    deadline, renew_at = time.time() + timeout, time.time() + 10
+    while True:
+        page = (try_req('GET', '/api/state') or {}).get('page') or {}
+        if page.get('loaded', True):
+            return True
+        if time.time() >= deadline:
+            return False
+        if time.time() >= renew_at:
+            send('renew')
+            renew_at = time.time() + 10
+        time.sleep(0.25)
 
 
 def cmd_recover(by, to, step_timeout=30.0):
@@ -220,6 +238,11 @@ def cmd_recover(by, to, step_timeout=30.0):
         cur = try_req('GET', '/api/state') or {}
         if cur.get('controller') != 'director':   # 已不持有控制權就不再試，讓人處理
             return finish(False, 'reload_game')
+        # 重新整理過播出頁時，重開會以「播出頁已更換」失敗：等新頁載入完成再重試
+        if not ((cur.get('page') or {}).get('loaded', True)):
+            t0 = time.time()
+            ok = wait_page_loaded()
+            record('wait_page', 'done' if ok else 'timeout', t0, reason='' if ok else f'播出頁 {PAGE_LOAD_WAIT_S:g} 秒內沒有載入完成，照樣重試一次')
     # 3) goto_cue：沒給 --to 就用比賽開始的 cue
     t0 = time.time()
     cue = to or (try_req('GET', '/api/state') or {}).get('start_cue')

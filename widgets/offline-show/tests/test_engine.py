@@ -203,10 +203,11 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(h.show.command(cmd('say', text='有 lease', lease=lease))['status'], 'done')
         second = h.show.command(cmd('take', by='other'))
         self.assertEqual(second['status'], 'failed')
-        rel = h.show.command(cmd('release', lease=lease, to='S4'))
+        # 接回點用比賽段落外的 S2：S4 在開賽點之後，頁面沒有比賽時會改從開賽點接回（test_page_swap.py）
+        rel = h.show.command(cmd('release', lease=lease, to='S2'))
         self.assertEqual(rel['status'], 'done')
         self.assertEqual(h.show.state()['controller'], 'program')
-        self.assertEqual(h.show.order[h.show.cursor], 'S4')
+        self.assertEqual(h.show.order[h.show.cursor], 'S2')
         hos = h.show.handovers_view()
         self.assertEqual([(x['from'], x['to']) for x in hos], [('program', 'director'), ('director', 'program')])
 

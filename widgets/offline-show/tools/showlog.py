@@ -3,7 +3,7 @@ import json
 
 
 def read_show_log(path):
-    """回傳 (紀錄清單, 壞行數)。空白行不算壞行；非 JSON 或不是物件的行都算壞行。"""
+    """回傳 (紀錄清單, 壞行數)。空白行不算壞行；非 JSON、不是物件、缺少 kind 的行都算壞行。"""
     recs, bad = [], 0
     with open(path, encoding='utf-8', errors='replace') as f:
         for line in f:
@@ -14,7 +14,8 @@ def read_show_log(path):
             except json.JSONDecodeError:
                 bad += 1
                 continue
-            if not isinstance(rec, dict):   # null、數字、陣列等不是紀錄物件，算壞行（後面的 .get 會崩）
+            # null、數字、陣列不是紀錄物件；{} 這種缺少 kind 的物件也不是引擎寫的紀錄：都算壞行（後面會用 x['kind']）
+            if not isinstance(rec, dict) or not isinstance(rec.get('kind'), str):
                 bad += 1
                 continue
             recs.append(rec)

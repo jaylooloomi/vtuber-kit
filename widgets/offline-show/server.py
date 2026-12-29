@@ -81,13 +81,16 @@ PAGE_LOADING_FG_S = 30.0 # 載入中的前景頁：人物與遊戲載入時主�
 PAGE_BG_STALE_S = 75.0   # 背景分頁的計時器可能被降到每分鐘一次，所以背景頁寬限 75 秒
 
 
+PAGE_DENIED_KEEP_S = 180.0  # 等待接手的頁面多久沒再來問就忘掉它（背景分頁最慢每分鐘問一次）
+
+
 def page_is_owner(srv, d):
     """目前的播出頁代號與請求帶的代號相同才算數。呼叫端需持有 srv.page_lock。"""
     return srv.page is not None and d.get('pid') == srv.page['pid']
 
 
 def page_claim(srv, d):
-    """播出頁登記（先到先得，整段在 srv.page_lock 內完成）。
+    """播出頁登記（先到先得，整段在 srv.page_lock 內完成，引擎的換頁也在同一把鎖內）。
     成功：沒有播出頁、原播出頁已讓位，或它逾時（前景已載入 5 秒、前景載入中 30 秒、背景 75 秒沒心跳）。
     被拒：記下這個新頁被拒的時間。之後若原播出頁送過心跳（代表還活著）回 preview，新頁停止重試；
     原播出頁一直沒有心跳就回 wait，新頁繼續重試到它逾時再接手。release=true 表示舊頁讓位（pagehide）。"""
@@ -100,6 +103,7 @@ def page_claim(srv, d):
         if d.get('release'):
             if cur is not None and cur['pid'] == pid:
                 srv.page = None
+                srv.show.page_change('release')
             return {'owner': False, 'released': True}
         if cur is not None and cur['pid'] == pid:
             return {'owner': True}
@@ -110,17 +114,48 @@ def page_claim(srv, d):
             else:
                 limit = PAGE_FG_STALE_S if cur.get('loaded') else PAGE_LOADING_FG_S
             if now - cur['last'] <= limit:
-                denied = srv.page_denied.get(pid)
-                if denied is None:
-                    srv.page_denied[pid] = {'at': now}
-                    return {'owner': False, 'reason': 'wait'}
-                if cur['last'] > denied['at']:
-                    return {'owner': False, 'reason': 'preview'}   # 原播出頁被拒後還送過心跳：還活著
-                return {'owner': False, 'reason': 'wait'}
+                return {'owner': False, 'reason': page_denied_reason(srv, pid, cur, now)}
         srv.page_denied.pop(pid, None)
-        srv.page = {'pid': pid, 'last': now, 'hidden': hidden, 'loaded': False}   # 每次頁面載入（含重新整理）都從載入中開始
-        srv.show.heartbeat(hidden=hidden)   # 換成新的播出頁：背景狀態以新頁為準
+        srv.page = {'pid': pid, 'last': now, 'hidden': hidden, 'loaded': False, 'n': page_no(d)}   # 每次頁面載入（含重新整理）都從載入中開始
+        srv.show.page_change('claim', hidden=hidden)   # 換頁規則在引擎；背景狀態以新頁為準
         return {'owner': True}
+
+
+def page_denied_reason(srv, pid, cur, now):
+    """被拒的頁面要繼續等（wait）還是停止重試當預覽（preview）。確定當預覽、或很久沒再來問的代號就清掉，不累積。"""
+    for k in [k for k, v in srv.page_denied.items() if now - v['seen'] > PAGE_DENIED_KEEP_S]:
+        del srv.page_denied[k]
+    denied = srv.page_denied.get(pid)
+    if denied is None:
+        srv.page_denied[pid] = {'at': now, 'seen': now}
+        return 'wait'
+    denied['seen'] = now
+    if cur['last'] > denied['at']:   # 原播出頁在這頁被拒後還送過心跳：還活著
+        del srv.page_denied[pid]
+        return 'preview'
+    return 'wait'
+
+
+def page_no(d):
+    """頁面送出請求的順序編號（web/player.js 每次送出加一）；沒帶或格式不對就是 None。"""
+    n = d.get('n')
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def page_update(srv, d, hidden=None, loaded=False):
+    """目前播出頁的狀態只在這裡更新：伺服器登記與引擎一起改（心跳與 hidden／visible 事件都走這裡）。
+    呼叫端需持有 srv.page_lock。比較早送出、卻比較晚到的請求不會蓋掉較新的背景狀態。"""
+    page, n = srv.page, page_no(d)
+    page['last'] = time.monotonic()
+    late = n is not None and page.get('n') is not None and n < page['n']
+    if n is not None and not late:
+        page['n'] = n
+    if hidden is not None and not late:
+        page['hidden'] = hidden
+        srv.show.heartbeat(hidden=hidden)
+    if loaded and not page.get('loaded'):   # 只會從載入中變成已載入，同一次載入不會變回去
+        page['loaded'] = True
+        srv.show.page_change('loaded')
 
 
 class Server:
@@ -146,9 +181,11 @@ class Server:
                          lease_ttl=lease_ttl, wake_timeout=wake_timeout, voices=voices)
         self.last_hb = None
         self.hb_gaps = []
-        self.page = None   # 目前的播出頁：{'pid', 'last', 'hidden'}；只有它的心跳與事件會被採用（先到先得）
-        self.page_lock = threading.Lock()   # 登記、代號檢查、心跳更新都在這把鎖內（多執行緒伺服器）
-        self.page_denied = {}               # 被拒登記的新頁代號 → {'at'}
+        self.page = None   # 目前的播出頁：{'pid', 'last', 'hidden', 'loaded', 'n'}；只有它的請求會被採用（先到先得）
+        # 登記、代號檢查、把請求套用到引擎都在這把鎖內，換頁不會插進「已檢查、還沒套用」的空檔。
+        # 順序固定：先 page_lock、再引擎的 show.lock；引擎不會回頭拿 page_lock。網路讀寫一律在鎖外
+        self.page_lock = threading.Lock()
+        self.page_denied = {}               # 被拒、還在等原播出頁離開的新頁代號 → {'at', 'seen'}
         self.nonlocal_peers = 0   # 來源不是 127.0.0.1 的請求數（應為 0）
         self.stop_flag = threading.Event()
 
@@ -159,6 +196,49 @@ class Server:
             except Exception as e:  # 不讓計時執行緒死掉
                 self.show._log('tick_error', err=type(e).__name__)
             time.sleep(0.1)
+
+
+def page_request(srv, p, d):
+    """目前播出頁送來的請求（PAGE_ROUTES）：套用到引擎，回傳 (狀態碼, 內容)。呼叫端已在 srv.page_lock 內確認過身分。"""
+    sh = srv.show
+    if p == '/api/ack':
+        try:
+            seq = int(d.get('seq', -1))
+        except (TypeError, ValueError):
+            return 400, {'error': 'seq'}
+        return 200, sh.ack(seq, str(d.get('status', '')), str(d.get('reason', ''))[:80])
+    if p == '/api/game':
+        name = str(d.get('name', ''))[:32]
+        if name in ('hidden', 'visible'):   # 可見性事件與心跳更新同一份狀態
+            page_update(srv, d, hidden=name == 'hidden')
+            return 200, {'ok': True}
+        return 200, sh.game_event(name, d.get('data') if isinstance(d.get('data'), dict) else {})
+    if p == '/api/heartbeat':
+        now = time.monotonic()
+        if srv.last_hb is not None and sh.state()['scene'] == 'safe' and now - srv.last_hb > 1.5:
+            srv.hb_gaps.append(round(now - srv.last_hb, 2))
+        srv.last_hb = now
+        page_update(srv, d, hidden=bool(d.get('hidden')) if 'hidden' in d else None, loaded=bool(d.get('loaded')))
+        return 200, {'ok': True}
+    if p == '/api/start':
+        started = sh.start()
+        if started:
+            srv.page['loaded'] = True   # 開始鈕只在載入完成後才出現（引擎的 start 也會記成已載入）
+        return 200, {'started': started}
+    # /api/voice：播出頁回報語音的實際開始、結束與被切掉的時間（瀏覽器時鐘，毫秒）
+    name = str(d.get('name', ''))[:80]
+    if not S.VOICE_RE.match(name):
+        return 400, {'error': 'voice'}
+    phase = str(d.get('phase', ''))[:8]
+    # play：叫播放；audible：估計實際出聲；sub：字幕出現；paint：字幕真的畫到螢幕的那一格；guard：語音播完的保險時間到（onended 沒來）；start：舊版（已不再送）
+    if phase not in ('play', 'audible', 'sub', 'paint', 'start', 'end', 'cut', 'guard', 'error', 'blocked'):
+        return 400, {'error': 'phase'}
+    try:
+        ms = int(d.get('ms') or 0)
+    except (TypeError, ValueError):
+        return 400, {'error': 'ms'}
+    sh._log('voice', name=name, phase=phase, client_ms=ms)
+    return 200, {'ok': True}
 
 
 def make_handler(srv):
@@ -224,12 +304,11 @@ def make_handler(srv):
             if p == '/api/voices':
                 return self._send(200, srv.voice_files)   # 只列出本機檔名，不連網
             if p == '/api/next':
+                after = int(q['after']) if q.get('after', '').isdigit() else 0
                 with srv.page_lock:
                     owner = page_is_owner(srv, {'pid': q.get('pid', '')})
-                if not owner:
-                    return self._send(409, {'error': 'not_owner'})   # 不是播出頁不給指令
-                after = int(q['after']) if q.get('after', '').isdigit() else 0
-                return self._send(200, srv.show.next_directives(after))
+                    out = (200, srv.show.next_directives(after)) if owner else (409, {'error': 'not_owner'})   # 不是播出頁不給指令
+                return self._send(*out)
             if p == '/api/log':
                 after = int(q['after']) if q.get('after', '').isdigit() else 0
                 return self._send(200, srv.show.log_view(after))
@@ -268,56 +347,15 @@ def make_handler(srv):
             if p == '/api/page':
                 return self._send(200, page_claim(srv, d))
             if p in PAGE_ROUTES:
-                with srv.page_lock:
-                    owner = page_is_owner(srv, d)
-                    if owner and p == '/api/heartbeat':
-                        srv.page['last'] = time.monotonic()
-                        if 'hidden' in d:
-                            srv.page['hidden'] = bool(d.get('hidden'))
-                        if d.get('loaded'):
-                            srv.page['loaded'] = True   # 只會從載入中變成已載入，同一次載入不會變回去
-                if not owner:
+                with srv.page_lock:   # 檢查身分與套用在同一把鎖內；回應在鎖外送
                     # 不是目前播出頁（預覽頁、舊頁、或沒帶代號）：一律不採用
-                    return self._send(409, {'error': 'not_owner'})
+                    out = page_request(srv, p, d) if page_is_owner(srv, d) else (409, {'error': 'not_owner'})
+                return self._send(*out)
             if p == '/api/watch':
                 # 值班 watch 的心跳／通知：只登記，不接手
                 return self._send(200, sh.watch_report(str(d.get('state', '')), (str(d.get('event') or '')[:64] or None)))
             if p == '/api/control':
                 return self._send(200, sh.command(d))
-            if p == '/api/ack':
-                try:
-                    seq = int(d.get('seq', -1))
-                except (TypeError, ValueError):
-                    return self._send(400, {'error': 'seq'})
-                return self._send(200, sh.ack(seq, str(d.get('status', '')), str(d.get('reason', ''))[:80]))
-            if p == '/api/game':
-                name = str(d.get('name', ''))[:32]
-                data = d.get('data') if isinstance(d.get('data'), dict) else {}
-                return self._send(200, sh.game_event(name, data))
-            if p == '/api/heartbeat':
-                now = time.monotonic()
-                if srv.last_hb is not None and sh.state()['scene'] == 'safe' and now - srv.last_hb > 1.5:
-                    srv.hb_gaps.append(round(now - srv.last_hb, 2))
-                srv.last_hb = now
-                if 'hidden' in d:
-                    sh.heartbeat(hidden=bool(d.get('hidden')))   # 心跳帶的背景狀態：以它為準
-                return self._send(200, {'ok': True})
-            if p == '/api/start':
-                return self._send(200, {'started': sh.start()})
-            if p == '/api/voice':
-                # 播出頁回報語音的實際開始、結束與被切掉的時間（瀏覽器時鐘，毫秒）
-                name = str(d.get('name', ''))[:80]
-                if not S.VOICE_RE.match(name):
-                    return self._send(400, {'error': 'voice'})
-                phase = str(d.get('phase', ''))[:8]
-                if phase not in ('play', 'audible', 'sub', 'paint', 'start', 'end', 'cut', 'guard', 'error', 'blocked'):   # play：叫播放；audible：估計實際出聲；sub：字幕出現；paint：字幕真的畫到螢幕的那一格；guard：語音播完的保險時間到（onended 沒來）；start：舊版（已不再送）
-                    return self._send(400, {'error': 'phase'})
-                try:
-                    ms = int(d.get('ms') or 0)
-                except (TypeError, ValueError):
-                    return self._send(400, {'error': 'ms'})
-                sh._log('voice', name=name, phase=phase, client_ms=ms)
-                return self._send(200, {'ok': True})
             if srv.sim and p == '/api/sim/question':
                 return self._send(200, sh.viewer_question(str(d.get('event_id', '')), str(d.get('text', ''))[:100]))
             if srv.sim and p == '/api/sim/fault':
