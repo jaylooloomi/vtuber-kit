@@ -94,6 +94,14 @@ class LogWriterTests(unittest.TestCase):
         f = SlowLog(); w = self.writer(f); w.put('a'); w.close(5); w.put('b'); self.assertEqual(w.close(5), 0)
         self.assertEqual((f.lines(), f.opens), (['a', 'b'], 2))
 
+    def test_half_line_left_by_the_last_run_does_not_break_the_next_record(self):
+        d = Path(tempfile.mkdtemp()); p = d / 'show.jsonl'; p.write_bytes(b'{"kind": "old"}\n{"kind": "ha')
+        w = self.writer(p); w.put('{"kind": "a"}'); w.put('{"kind": "b"}'); self.assertEqual(w.close(5), 0)
+        rows = p.read_text(encoding='utf-8').splitlines(); p.unlink(); d.rmdir()
+        self.assertEqual(rows, ['{"kind": "old"}', '{"kind": "ha', '{"kind": "a"}', '{"kind": "b"}'], '只壞上次那一行')
+        f = SlowLog(); f.data, f.break_every, f.chunk = b'half', 2, 3; w = self.writer(f, retry_s=0.001)      # 補換行之後才失敗：不會再補一次
+        w.put('one'); w.put('two'); self.assertEqual(w.close(5), 0); self.assertEqual(f.lines(), ['half', 'one', 'two'])
+
     def test_slow_write_is_shown_as_behind(self):
         f = SlowLog({'write': 0.6}); f.arm(); w = self.writer(f)
         with mock.patch('show.logfile.BEHIND_S', 0.2):
