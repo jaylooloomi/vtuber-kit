@@ -71,10 +71,10 @@ class Watch:
         if h.get('page') is not None and h['page']<10:
             if self.gone: LOG.write('頁面回來了')
             self.seen=True;self.silent=0;self.gone=False;return None
-        self.silent+=gap;closed=self.page is not None and self.page.poll() is not None
+        self.silent+=gap;code=self.page.poll() if self.page else None;closed=code is not None
         most=CLOSED if closed else SILENT if self.seen else LOAD
         if self.silent<most or self.gone: return None
-        return self.lost('頁面','視窗關了或當掉' if closed else f'{most} 秒沒有動靜')
+        return self.lost('頁面','視窗被關掉' if code==0 else f'瀏覽器當掉或被強制關掉（結束碼 {code}）' if closed else f'{most} 秒沒有動靜')
     def lost(self,which,why):
         LOG.write(which+'沒了',why)
         if which=='頁面' and not self.open_page: self.gone=True;return None

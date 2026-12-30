@@ -109,7 +109,8 @@ class W(Tmp):
     def n(s): return len(s.servers),len(s.pages)
     def test_page_opens_after_server_is_up(s): s.h=None;s.start();s.assertEqual(s.n(),(1,0));s.h={'page':None};s.run_for(4);s.assertEqual(s.n(),(1,1))
     def test_page_closed(s):
-        s.start();s.pages[0].code=0;s.h={'page':60};s.run_for(8);s.assertEqual(s.n(),(1,1),'要再確認一下');s.run_for(8);s.assertEqual(s.n(),(1,2));s.assertTrue(s.pages[0].closed);s.assertIn('頁面沒了',''.join(s.lines()));s.assertNotIn('伺服器沒了',''.join(s.lines()))
+        s.start();s.pages[0].code=0;s.h={'page':60};s.run_for(8);s.assertEqual(s.n(),(1,1),'要再確認一下');s.run_for(8);s.assertEqual(s.n(),(1,2));s.assertTrue(s.pages[0].closed);s.assertIn('[頁面沒了] 視窗被關掉',''.join(s.lines()));s.assertNotIn('伺服器沒了',''.join(s.lines()))
+    def test_page_crashed_is_told_apart(s): s.start();s.pages[0].code=3221225477;s.h={'page':60};s.run_for(16);s.assertEqual(s.n(),(1,2));s.assertIn('[頁面沒了] 瀏覽器當掉或被強制關掉（結束碼 3221225477）',''.join(s.lines()))
     def test_page_frozen(s): s.start();s.h={'page':60};s.run_for(80);s.assertEqual(s.n(),(1,1));s.run_for(20);s.assertEqual(s.n(),(1,2))
     def test_server_killed(s):
         s.start();s.servers[0].code=1;s.run_for(4);s.assertEqual(s.n(),(2,1),'只重開伺服器，頁面不動');s.assertFalse(s.pages[0].closed);t=''.join(s.lines());s.assertIn('伺服器沒了',t);s.assertNotIn('頁面沒了',t)
@@ -150,7 +151,9 @@ from pathlib import Path
 record.DIR=Path(sys.argv.pop(1));brain.Brain.warm=lambda self:None;server.YouTube.connect=lambda self,u:print('接了 YouTube',flush=True);server.main()'''
 class O(Tmp):
     """真的把伺服器開起來"""
-    def boot(s,port,*a,**env): return subprocess.Popen([sys.executable,'-c',FAKE,str(AI),str(s.dir),*a],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',env={**os.environ,'PORT':str(port),'PYTHONIOENCODING':'utf-8',**env},creationflags=getattr(subprocess,'CREATE_NEW_PROCESS_GROUP',0))
+    def boot(s,port,*a,**env):
+        p=s._boot(port,*a,**env);s.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait(10)));return p   # 測試失敗也不留下伺服器
+    def _boot(s,port,*a,**env): return subprocess.Popen([sys.executable,'-c',FAKE,str(AI),str(s.dir),*a],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',env={**os.environ,'PORT':str(port),'PYTHONIOENCODING':'utf-8',**env},creationflags=getattr(subprocess,'CREATE_NEW_PROCESS_GROUP',0))
     def port(s):
         with server.Httpd(('127.0.0.1',0),server.H) as h: return h.server_port
     def ready(s,p,port):
