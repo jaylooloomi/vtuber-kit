@@ -1,0 +1,39 @@
+{
+  "_說明": "合成範例腳本（非節目台詞，僅供 schema 與測試）。",
+  "show_id": "synthetic-demo",
+  "version": 1,
+  "cues": [
+    {"id": "S1", "time": 0, "line": "【合成】這是第一句。", "mood": "calm", "duration": 3, "safe": true},
+    {"id": "S2", "time": 4, "line": "【合成】這是第二句。", "mood": "joy", "pose": "wave", "prop": "heart", "sfx": "sfx_pop", "duration": 3},
+    {"id": "S3", "time": 8, "line": "【合成】準備開打。", "mood": "wow", "duration": 3, "start_match": true, "safe": true},
+    {"id": "S4", "time": 12, "line": "【合成】比賽進行中。", "mood": "calm", "duration": 3},
+    {"id": "S5", "time": 20, "line": "【合成】結果出爐。", "mood": "wow", "duration": 3, "needs": "match_result", "when": {"result": "p1"}},
+    {"id": "S6", "time": 20, "line": "【合成】另一種結果。", "mood": "oops", "duration": 3, "needs": "match_result", "when": {"result": "p2"}},
+    {"id": "S7", "time": 26, "line": "【合成】收尾。", "mood": "joy", "duration": 3, "safe": true, "end": true, "scene": "ending"}
+  ],
+  "events": {
+    "eat_streak": {"cooldown": 8, "lines": [{"line": "【合成】連吃。", "mood": "joy", "prop": "note"}]},
+    "blade_slash": {"cooldown": 8, "lines": [{"line": "【合成】砍斷。", "mood": "wow", "sfx": "sfx_slash"}]}
+  },
+  "sudden": {
+    "viewer_question": {
+      "ack": {"line": "【合成】接到留言。", "mood": "calm"},
+      "fallback": [{"line": "【合成】備援一。", "mood": "calm"}, {"line": "【合成】備援二。", "mood": "oops"}],
+      "timeout_s": 3, "ack_s": 2.5
+    },
+    "game_stall": {
+      "stall_s": 5,
+      "first": {"line": "【合成】遊戲好像卡住了。", "mood": "oops"},
+      "after_reload": {"line": "【合成】重開了。", "mood": "joy"},
+      "giveup": {"line": "【合成】今天到此。", "mood": "calm"},
+      "giveup_cue": "S7",
+      "reload_timeout_s": 14,
+      "wake_timeout_s": 120
+    },
+    "prop_fail": {
+      "timeout_s": 1.5,
+      "first": {"line": "【合成】道具沒反應一。", "mood": "oops"},
+      "second": {"line": "【合成】道具沒反應二。", "mood": "joy"}
+    }
+  }
+}

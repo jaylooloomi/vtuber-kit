@@ -1,0 +1,28 @@
+{
+  "_說明": "登記的資源 ID。腳本只能引用這裡列出的 ID；未知 ID 驗證失敗。file 為 null 代表目前沒有可商用的素材，播放時回執 skipped。",
+  "scenes": ["main", "safe", "fallback", "ending"],
+  "moods": ["calm", "joy", "wow", "oops"],
+  "poses": ["idle", "wave", "point", "shrug", "hands_together", "cover_mouth", "lean_forward", "sleep"],
+  "props": {
+    "heart":    {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "star":     {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "spark":    {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "note":     {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "drop":     {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "bolt":     {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "sleep":    {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "question": {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "confetti": {"status": "unavailable", "reason": "ai-host 畫面沒有特效模組"},
+    "sim_prop": {"status": "sim", "reason": "只給測試用，模擬道具沒有回執"}
+  },
+  "sfx": {
+    "sfx_pop":    {"file": null, "reason": "無素材"},
+    "sfx_start":  {"file": null, "reason": "無素材"},
+    "sfx_blade":  {"file": null, "reason": "無素材"},
+    "sfx_slash":  {"file": null, "reason": "無素材"},
+    "sfx_clang":  {"file": null, "reason": "無素材"},
+    "sfx_bonk":   {"file": null, "reason": "無素材"},
+    "sfx_end":    {"file": null, "reason": "無素材"},
+    "sfx_outro":  {"file": null, "reason": "無素材"}
+  }
+}

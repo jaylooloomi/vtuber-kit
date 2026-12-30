@@ -1,0 +1,26 @@
+<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>離線主播彩排（本機）</title>
+<link rel="stylesheet" href="player.css">
+<body data-scene="safe">
+<div id="title" aria-hidden="false"><p class="kicker">電腦對電腦 · 3D 貪食蛇</p><h2>小青 <span>vs</span> 小粉</h2><p class="sub" id="tsub">比賽即將開始</p></div>
+<iframe id="game" title="貪食蛇對戰" allow="autoplay"></iframe>
+<div id="side">
+  <iframe id="host" title="主持人"></iframe>
+  <div id="cap" aria-live="polite"></div>
+</div>
+<section id="safe" aria-label="安全畫面">
+  <h1>休息一下，節目馬上回來</h1>
+  <p id="clock">--:--:--.-</p>
+  <p class="hb">心跳 <span id="hbn">0</span></p>
+  <button id="start" type="button" hidden>開始演出</button>
+</section>
+<section id="ending" aria-label="結束畫面"><h1>今天先到這裡，謝謝收看</h1></section>
+<div id="fx" aria-hidden="true"></div>
+<script src="lead.js"></script>
+<script src="warmup.js"></script>
+<script src="subaudio.js"></script>
+<script src="reloadgate.js"></script>
+<script src="gameprogress.js"></script>
+<script src="playstate.js"></script>
+<script src="player.js"></script>
+</body></html>
