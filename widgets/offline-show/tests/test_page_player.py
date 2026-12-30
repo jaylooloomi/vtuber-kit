@@ -19,7 +19,7 @@ class PlayerScenarioTests(unittest.TestCase):
         self.assertTrue(p.stdout, p.stderr)
         res = json.loads(p.stdout)
         self.assertEqual({k: v for k, v in res.items() if v != 'ok'}, {})
-        self.assertEqual(len(res), 20)
+        self.assertEqual(len(res), 26)
         self.assertEqual(p.returncode, 0, p.stderr)
 
 

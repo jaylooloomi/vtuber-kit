@@ -120,6 +120,18 @@ async function inMatch(w, ms) {
   return { a, on, scene: async (d) => { w.send('scene', d); await w.run(500); } };
 }
 
+// 第 5 場比賽進行中、剩 10 秒，每句語音 2 秒
+async function counting() {
+  const w = world(); const names = { 甲: 'a.mp3', 乙: 'b.mp3', 丙: 'c.mp3', 丁: 'd.mp3', 倒: 'e.mp3' };
+  w.sound = Object.fromEntries(Object.values(names).map((n) => [n, 2])); w.voices = Object.values(names);
+  const a = openPage(w); await flush(); a.gameLoad(); a.hostLoad(); await w.run(1000);
+  w.send('scene', { scene: 'main' }); w.send('start_match', { match: 5 }); await w.run(2000);
+  const g = a.els.game.contentWindow.__APEX__.game; g.remaining = 10;
+  const v = (phase) => w.posts.filter((p) => p.path === '/api/voice' && p.phase === phase).map((p) => Object.keys(names).find((k) => names[k] === p.name));
+  return { w, a, g, order: () => v('play'), cut: () => v('cut').length, dropped: () => w.posts.filter((p) => p.name === 'countdownDropped').map((p) => p.data),
+    say: (t, extra) => w.send('subtitle', { text: t, duration: 2.2, voice: names[t], ...extra }) };
+}
+
 const cases = {
   '兩頁都開著：表情頻道只有播出頁在送，預覽頁完全不送': async () => {
     const w = world();
@@ -305,6 +317,47 @@ const cases = {
     assert.strictEqual(a.audio().gameAudible, true);
     await scene({ scene: 'main', title: 'soon', game: 'off' });
     assert(!on()); assert.strictEqual(a.audio().gameAudible, false); assert.strictEqual(a.els.tsub.textContent, '比賽即將開始');
+  },
+  '倒數：正在講的那句不切斷，講完先講倒數，再講其他排隊的': async () => {
+    const { w, say, order, cut, dropped } = await counting();
+    say('甲'); await w.run(500); say('乙'); say('丙'); await w.run(300); say('倒', { countdown: 5 });
+    await w.run(9000);
+    assert.deepStrictEqual(order(), ['甲', '倒', '乙', '丙']); assert.strictEqual(cut(), 0); assert.deepStrictEqual(dropped(), []);
+  },
+  '倒數：排隊滿了丟別的句子，不丟倒數': async () => {
+    const { w, say, order } = await counting();
+    say('甲'); await w.run(500); ['乙', '丙', '丁'].forEach((t) => say(t)); say('倒', { countdown: 5 }); await w.run(12000);
+    assert.deepStrictEqual(order(), ['甲', '倒', '丙', '丁']);
+  },
+  '倒數：輪到它時比賽已結束、換了一場、或晚太多，就不講並回報；後面的照講': async () => {
+    for (const [why, act, no] of [['over', (a) => a.finish(), 5], ['over', () => {}, 4], ['late', (a, g) => { g.remaining = 7; }, 5]]) {
+      const { w, a, g, say, order, dropped } = await counting();
+      say('甲'); await w.run(500); say('倒', { countdown: no }); say('乙'); await w.run(300); act(a, g); await w.run(6000);
+      assert.deepStrictEqual(order(), ['甲', '乙'], why); assert.deepStrictEqual(dropped(), [{ match: no, why }]);
+    }
+    const { w, g, say, order } = await counting(); g.remaining = 7.3; say('倒', { countdown: 5 }); await w.run(1000);
+    assert.deepStrictEqual(order(), ['倒'], '還來得及就要講');
+  },
+  '倒數：還在排隊就被清掉，回報一次': async () => {
+    const { w, say, order, dropped } = await counting();
+    say('甲'); await w.run(500); say('倒', { countdown: 5 }); await w.run(300); w.send('clear_subtitle'); await w.run(4000);
+    assert.deepStrictEqual(order(), ['甲']); assert.deepStrictEqual(dropped(), [{ match: 5, why: 'cut' }]);
+  },
+  '重開閘門開著時：排隊的字幕全部留著不出聲，放行後照順序講完，超過 3 句也不丟': async () => {
+    const { w, a, say, order } = await counting();
+    say('甲'); await w.run(500); w.send('reload_game', { fail: false }); await w.run(300);
+    ['乙', '丙', '丁', '倒', '乙'].forEach((t) => say(t)); await w.run(2600);
+    const gate = () => w.posts.filter((p) => p.name === 'reloadGate').map((p) => p.data.phase);
+    assert(gate().includes('loading') && !gate().includes('release'), '測試前提：甲講完了、閘門還開著 ' + gate());
+    assert.deepStrictEqual(order(), ['甲'], '閘門開著不可以出聲');
+    a.gameLoad(); await w.run(15000);
+    assert(gate().includes('release')); assert.deepStrictEqual(order(), ['甲', '乙', '丙', '丁', '倒', '乙']);
+  },
+  '每秒的 alive 帶著比賽剩幾秒': async () => {
+    const { w, a, g } = await counting(); g.remaining = 42.5;
+    const G = a.els.game.contentWindow.__APEX__; w.later(() => { G.game.update(0, 0.05); G.world.render(); }, 50, true);
+    await w.run(1500);
+    assert(w.posts.some((p) => p.name === 'alive' && p.data.left === 42.5 && p.match === 5));
   },
   '每個請求都帶遞增的順序編號': async () => {
     const w = world();

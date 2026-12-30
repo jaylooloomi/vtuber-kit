@@ -125,6 +125,7 @@ def cmd_watch(timeout):
     seen = False
     bg_n = None   # 已回報過的背景段（page.n）
     gone_n = None   # 已回報過的換頁（page.swaps）
+    log_bad, dropped = False, 0   # 紀錄檔正在寫不進去；已回報過的丟棄筆數
     lost_at = refused_at = None   # 從什麼時候開始連續讀不到、連續被拒
     while True:
         t_try = time.time()
@@ -162,6 +163,14 @@ def cmd_watch(timeout):
                               'waited_s': round(now - start, 1), 'at_unix': round(now, 3),
                               'note': '播出頁在背景：程式不重開、不切場景，不需要接手；watch 繼續等'},
                              ensure_ascii=False), flush=True)
+        lg = st.get('log') or {}
+        if lg and (bool(lg.get('ok')) == log_bad or (not log_bad and lg.get('dropped', 0) > dropped)):
+            # 紀錄寫不進檔案：開始與恢復各回報一次（中間不洗版）。節目照演，不需要接手，但事後的紀錄可能不完整
+            log_bad, dropped = not lg.get('ok'), lg.get('dropped', 0)
+            print(json.dumps({'result': 'log_trouble' if log_bad else 'log_ok', **{k: lg.get(k) for k in ('error', 'queued', 'behind_s', 'dropped')},
+                              'waited_s': round(now - start, 1), 'at_unix': round(now, 3),
+                              'note': '紀錄寫不進檔案，節目照演、不需要接手；請檢查硬碟空間與防毒' if log_bad
+                              else f'紀錄恢復寫入，總共丟了 {dropped} 筆' if dropped else '紀錄恢復寫入，沒有少'}, ensure_ascii=False), flush=True)
         if phase == 'waiting_director':
             ev = st.get('director_event')
             try_req('POST', '/api/watch', {'state': 'notified', 'event': ev})   # 通知已送出；之後 20 秒內要有人 take

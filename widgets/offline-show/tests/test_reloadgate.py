@@ -58,11 +58,10 @@ class ReloadGateWiringTests(unittest.TestCase):
 
     def test_subtitles_held_not_dropped_while_gate_open(self):
         self.assertIn('!holding()', self.js)
-        q = [line for line in self.js.splitlines() if 'function queueSub' in line][0]
-        self.assertIn('!holding()', q)
-        self.assertIn('subQueue.shift()', q)
-        drain = [line for line in self.js.splitlines() if 'function drainSubs' in line][0]
-        self.assertIn('!holding()', drain)
+        body = lambda name: self.js.split(f'  function {name}(')[1].split('\n  }\n')[0]      # 到這個函式結束為止
+        self.assertIn('if (subQueue.length > 3 && !holding()) subQueue.splice(', body('queueSub'))
+        self.assertEqual(body('queueSub').count('subQueue.splice('), 1, '只有這一處會丟掉排隊的字幕')
+        self.assertIn('while (subQueue.length && !curVoice && !holding())', body('drainSubs'))
 
     def test_gate_logs_phases_to_server(self):
         self.assertIn("name: 'reloadGate'", self.js)

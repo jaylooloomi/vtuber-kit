@@ -2,6 +2,7 @@
 
 - 檔案保持開著，用不緩衝的方式寫：每批寫完，別的程式馬上讀得到。
 - 開檔或寫入失敗：關掉檔案，隔 RETRY_S 秒重試。已經寫進去的位元組不會再寫一次，所以重試不會產生壞行或重複的行。
+- 上次結束時留下寫到一半的行：第一次開檔先補一個換行，壞的只有那一行，不會連新的第一筆一起壞掉。
 - 佇列有上限：滿了就丟掉新的並計數；有空位後，由呼叫端補一筆寫明丟了幾筆（take_dropped）。
 - close 會寫完再關，等待有上限；之後又有新紀錄時會自己重新開檔接著寫。
 """
@@ -29,6 +30,7 @@ class LogWriter:
         self._error = None                # 目前正在失敗的原因；恢復就清掉
         self._closing = self._abandon = False
         self._thread = None
+        self._tail_ok = False             # 第一次開檔時看過檔案末尾了（只有寫檔執行緒會動）
         self._rest, self._n = b'', 0      # 正在寫的這一批：還沒寫進去的位元組、共幾筆（只有寫檔執行緒會動）
 
     # ---- 節目這一邊：都不碰檔案 ----
@@ -61,12 +63,17 @@ class LogWriter:
             return {'ok': self._error is None and behind < BEHIND_S and not self._dropped, 'error': self._error,
                     'queued': len(self._q), 'behind_s': round(behind, 1), 'dropped': self._dropped_total}
 
+    def missing(self):
+        """檔案裡現在少了幾筆：還沒寫的，加上佇列滿時丟掉的。"""
+        with self._cv:
+            return len(self._q) + self._dropped_total
+
     def close(self, timeout=5.0):
-        """寫完再關，最多等 timeout 秒。回傳還有幾筆沒寫進檔案（0＝全部寫完）。"""
+        """寫完再關，最多等 timeout 秒。回傳檔案裡少了幾筆：還沒寫的，加上佇列滿時丟掉的（0＝一筆不少）。"""
         with self._cv:
             t = self._thread
             if t is None:
-                return len(self._q)
+                return len(self._q) + self._dropped_total
             self._closing = True
             self._cv.notify_all()
         t.join(timeout)
@@ -75,7 +82,7 @@ class LogWriter:
             if self._thread is t and t.is_alive():
                 self._abandon = True      # 磁碟一直不回應：不再等；那條執行緒之後自己結束
                 self._cv.notify_all()
-            return len(self._q)
+            return len(self._q) + self._dropped_total
 
     # ---- 寫檔執行緒 ----
     def _run(self):
@@ -92,7 +99,11 @@ class LogWriter:
                     self._rest, self._n = b''.join(batch), len(batch)
             try:
                 if f is None:
-                    f = self.path.open('ab', buffering=0)
+                    f = self.path.open('ab+', buffering=0)
+                    if not self._tail_ok:
+                        if f.seek(0, 2) and (f.seek(-1, 2), f.read(1))[1] != b'\n':
+                            self._rest = os.linesep.encode() + self._rest
+                        self._tail_ok = True
                 while self._rest:
                     k = f.write(self._rest)
                     if not k:

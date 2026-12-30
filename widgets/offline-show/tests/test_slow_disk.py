@@ -1,8 +1,11 @@
 """磁碟或外部程式再慢，節目都不能停：紀錄由背景執行緒寫（show/logfile.py）、喚醒與提醒指令在鎖外啟動、
 程式自己停住的時間不算成對方沒有動靜；關伺服器時紀錄要寫完。"""
+import contextlib
 import http.client
+import io
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -90,9 +93,29 @@ class LogWriterTests(unittest.TestCase):
         f = SlowLog({'write': 2.0}); f.arm(); w = self.writer(f); w.put('a'); w.put('b'); t = time.monotonic()
         self.assertGreater(w.close(0.3), 0); self.assertLess(time.monotonic() - t, 1.0)
 
+    def test_close_counts_everything_the_file_is_missing(self):
+        """佇列滿過：關的時候要連丟掉的一起算。沒寫完、寫完了、恢復過再寫完，三種都要對。"""
+        f = SlowLog({'write': 3.0}); f.arm(); w = self.writer(f, limit=5)
+        self.assertEqual([w.put(str(i)) for i in range(12)].count(False), 7)
+        self.assertEqual(w.close(0.2), 12, '5 筆還在排隊、7 筆丟掉')
+        f = SlowLog({'write': 0.3}); f.arm(); w = self.writer(f, limit=5)
+        for i in range(12): w.put(str(i))
+        self.assertEqual((w.close(5), len(f.lines())), (7, 5), '排隊的都寫完了，丟掉的還是少')
+        s = E.Show(script(), wake=lambda e: True); f = SlowLog({'write': 0.3}); f.arm(); s.log_path = f; s._log_file.limit = 20
+        for i in range(50): s._log('x', i=i)
+        self.assertEqual(s.close_log(5), len(s.events_log) - len(f.lines())); self.assertEqual(json.loads(f.lines()[-1])['n'], 30)
+
     def test_writing_after_close_opens_the_file_again(self):
         f = SlowLog(); w = self.writer(f); w.put('a'); w.close(5); w.put('b'); self.assertEqual(w.close(5), 0)
         self.assertEqual((f.lines(), f.opens), (['a', 'b'], 2))
+
+    def test_half_line_left_by_the_last_run_does_not_break_the_next_record(self):
+        d = Path(tempfile.mkdtemp()); p = d / 'show.jsonl'; p.write_bytes(b'{"kind": "old"}\n{"kind": "ha')
+        w = self.writer(p); w.put('{"kind": "a"}'); w.put('{"kind": "b"}'); self.assertEqual(w.close(5), 0)
+        rows = p.read_text(encoding='utf-8').splitlines(); p.unlink(); d.rmdir()
+        self.assertEqual(rows, ['{"kind": "old"}', '{"kind": "ha', '{"kind": "a"}', '{"kind": "b"}'], '只壞上次那一行')
+        f = SlowLog(); f.data, f.break_every, f.chunk = b'half', 2, 3; w = self.writer(f, retry_s=0.001)      # 補換行之後才失敗：不會再補一次
+        w.put('one'); w.put('two'); self.assertEqual(w.close(5), 0); self.assertEqual(f.lines(), ['half', 'one', 'two'])
 
     def test_slow_write_is_shown_as_behind(self):
         f = SlowLog({'write': 0.6}); f.arm(); w = self.writer(f)
@@ -372,6 +395,37 @@ class PauseTests(unittest.TestCase):
         self.assertEqual(s.wakes, [], '停住的時間不算導播沒接手')
         s.step(20); self.assertEqual(s.wakes, ['page-1'], '真的沒人接手還是要叫')
 
+    def shaky(self, s, ok, sec=8, limit=400):
+        """伺服器反覆停住 sec 秒、只醒 0.5 秒，直到 ok()；回傳實際過了幾秒。"""
+        t = s.clock.t
+        while not ok() and s.clock.t - t < limit:
+            s.stop_world(sec); s.step(0.5)
+        return s.clock.t - t
+
+    def test_endless_pauses_cannot_put_off_the_director_forever(self):
+        """補償有上限（60 秒，加上用完前的最後一次停頓）：背景 120 秒該叫導播，最晚約 120＋60＋24＋一次停頓。"""
+        for sec in (4, 8, 25):
+            with self.subTest(sec=sec):
+                s = self.playing(); s.page.set_hidden(True); s.step(0.2)
+                self.assertLessEqual(self.shaky(s, lambda: s.wakes, sec), 120 + E.PAUSE_CREDIT_S * 1.4 + 2 * sec)
+                self.assertEqual(s.wakes, ['hidden-1'])
+
+    def test_nobody_takes_over_during_pauses_still_wakes_the_director_before_the_end(self):
+        for sec in (4, 8, 25, 130):                           # 130：整段等待都停住，一醒來就到期限
+            with self.subTest(sec=sec):
+                s = self.playing(); w = s.show.watch_report; w('standby'); s.show._enter_wait(s.clock.t, 'page'); w('notified', 'page-1'); t0 = s.clock.t
+                self.assertEqual([x['method'] for x in s.logs('wake')], ['watch'], '測試前提：值班已通知')
+                self.shaky(s, lambda: s.logs('giveup'), sec); self.assertEqual(s.wakes, ['page-1'])
+                at = {k: [x['t'] for x in s.logs(k)][-1] for k in ('wake', 'giveup')}
+                self.assertLessEqual(at['wake'], at['giveup'])
+                if sec < 30: self.assertLessEqual(at['wake'] - t0, 60 + sec + 1, '實際時間過半就要叫，導播才有時間接手')
+
+    def test_pause_credit_comes_back_while_running_normally(self):
+        s = self.playing(12); s.show.pause_credit = 0.0; s.stop_world(3); s.step(0.2)
+        self.assertEqual((s.show.paused_s, s.logs('pause')[-1]['note'][:4]), (0.0, '停頓太多'))
+        s.step(8); s.stop_world(8); s.step(0.5); self.assertEqual((s.show.stall_n, round(s.show.paused_s)), (0, 7), '還有額度的那一次整段都補')
+        self.assertLess(s.show.pause_credit, -4, '超出的先欠著')
+
     def test_lease_and_total_limits_use_real_time(self):
         s = self.playing(); s.cmd('take', ttl=10); s.stop_world(12); s.step(0.1)
         self.assertEqual((s.show.controller, s.wakes), ('program', ['lease-1']))
@@ -429,6 +483,29 @@ class ShutdownTests(unittest.TestCase):
     def test_ctrl_break_finishes_the_log(self):
         p, seen, got, _ = self.run_server(lambda p: os.kill(p.pid, signal.CTRL_BREAK_EVENT), creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         self.assertEqual(p.returncode, 0, p.stderr.read()); self.assertEqual(got[:len(seen)], seen)
+
+    @unittest.skipUnless(sys.platform == 'win32', '關主控台視窗只有 Windows 有')
+    def test_closing_the_console_window_leaves_a_note_when_records_are_lost(self):
+        import ctypes
+        d = Path(tempfile.mkdtemp()); p = d / 'show.jsonl'; note = d / 'show.jsonl.lost.txt'; done = threading.Event()
+        httpd = mock.Mock(); srv = mock.Mock(); srv.show.log_path = p; srv.show.log_missing.return_value = 37
+        h = SRV._finish_on_console_close(httpd, done, srv); self.addCleanup(ctypes.windll.kernel32.SetConsoleCtrlHandler, h, 0)
+        with mock.patch.object(SRV, 'CONSOLE_CLOSE_S', 0.2), contextlib.redirect_stderr(io.StringIO()) as err:
+            t = time.monotonic(); self.assertEqual(h(2), 1); self.assertLess(time.monotonic() - t, 1.5)
+            self.assertIn('最多少了最後 37 筆', note.read_text(encoding='utf-8')); self.assertIn('37 筆', err.getvalue()); note.unlink()
+            done.set(); self.assertEqual(h(2), 1); self.assertFalse(note.exists(), '來得及寫完就不留'); self.assertEqual(h(0), 0, 'Ctrl+C 不歸這裡管')
+        self.assertLessEqual(SRV.CONSOLE_CLOSE_S + 0.6, 4.7, '系統約 5 秒後就直接結束程式'); d.rmdir()
+
+    def test_next_start_says_when_the_last_run_did_not_finish(self):
+        d = Path(tempfile.mkdtemp()); p = d / 'show.jsonl'; p.write_bytes(b'{"kind": "start"}\n{"kind": "ha'); out = []
+        for _ in range(2):
+            r = childproc.spawn([sys.executable, '-X', 'utf8', str(HERE / 'server.py'), '--port', str(free_port()), '--script',
+                                 str(HERE / 'examples' / 'synthetic-script.json'), '--log', str(p), '--fake-model', '--stop-on-stdin-close'],
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            out.append(r.communicate(timeout=30)[1].decode('utf-8')); self.assertEqual(r.returncode, 0, out[-1])
+        rows = p.read_text(encoding='utf-8').splitlines(); shutil.rmtree(d)
+        self.assertIn('上一次沒有正常收尾', out[0]); self.assertEqual(out[1], '', '這次有正常收尾，下一次就不提醒')
+        self.assertEqual(kinds(rows[2:]), ['log_unfinished', 'log_end', 'log_end'])
 
     def test_rehearse_and_tests_ask_the_server_to_finish(self):
         """Windows 的 terminate() 是直接砍掉：彩排工具要先關標準輸入，等伺服器自己結束。"""

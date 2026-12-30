@@ -52,6 +52,9 @@ class FakePage:
         self.blocked, self.waiting = False, []  # blocked：伺服器停住，頁面送出的請求都卡在外面（waiting），也收不到指令
         self.late_s, self.mail = 0.0, []        # late_s：倒數與賽果晚這麼多秒才到伺服器（mail：還在路上的）
         self.pick = None                        # 每一場開始時決定勝方與分差；None＝每場都用上面給的
+        self.heard = []                         # 真的開始出聲的台詞：(時刻, 內容, 指令)；頁面一次只講一句，其他的排隊
+        self.said_no = set()                    # 哪幾場的倒數真的出聲了
+        self.counts = []                        # 每一場到了剩十秒的比賽：{'no', 'ten', 'end'}
         self.ok_s = 0.0                         # 這一場正常前進了多久（凍住、背景、新的一場都從零重算）
         self._fresh()
 
@@ -72,6 +75,7 @@ class FakePage:
         self.match, self.begun, self.shown, self.scene, self.title = None, False, False, 'safe', None
         self.start_at, self.wanted, self.reload, self.alive_at = None, False, None, 0.0
         self.no = None                          # 最近一次開賽指令帶的場次編號（舊版沒有這個欄位）
+        self.queue, self.talk_until = [], 0.0   # 排隊等著講的句子、正在講的那句到什麼時候
         self.mail, self.waiting = [], []        # 舊頁的請求不會再被採用
 
     def open(self):
@@ -119,6 +123,12 @@ class FakePage:
                 self.shown = False
             elif d.get('game') and d['scene'] == 'main' and self.begun:
                 self.shown = True
+        elif k == 'subtitle' and not self.stopped:       # 照 player.js 的 queueSub：倒數排到最前面
+            self.queue.insert(0 if d.get('countdown') else len(self.queue), d)
+            if len(self.queue) > 3:
+                self.queue.pop(1 if self.queue[0].get('countdown') else 0)
+        elif k == 'clear_subtitle':
+            self._cut()
         elif k == 'start_match' and not self.stopped:
             self.no = d.get('match')
             if self.reload or not self.loaded:
@@ -132,8 +142,33 @@ class FakePage:
             self.start_at, self.wanted = None, False
         elif k == 'stop':
             self.stopped, self.start_at, self.wanted = True, None, False
+            self._cut()
         elif k == 'fx':
             self._call(self.show.ack, d['seq'], 'done')
+
+    def _cut(self):
+        q, self.queue, self.talk_until = self.queue, [], 0.0
+        for d in q:
+            if d.get('countdown'):
+                self._drop(d, 'cut')
+
+    def _drop(self, d, why):
+        self._call(self.show.game_event, 'countdownDropped', {'match': d['countdown'], 'why': why})
+
+    def left(self):
+        return self.length - self.match['t'] if self.match else 0.0
+
+    def _speak(self, now):
+        """照 player.js 的 drainSubs：上一句講完才講下一句；倒數輪到時才判斷來不來得及。"""
+        while self.queue and now >= self.talk_until:
+            d = self.queue.pop(0)
+            if d.get('countdown') and (not self.match or self.match['no'] != d['countdown'] or self.left() < self.ten_left - 2.8):
+                self._drop(d, 'late' if self.match and self.match['no'] == d['countdown'] else 'over')
+                continue
+            self.talk_until = now + d['duration']
+            self.heard.append((now, d['text'][4:-1], d))
+            if d['text'][4:-1] in ('T1', 'T2') and self.match:
+                self.said_no.add(self.match['no'])
 
     def step(self, dt):
         now = self.clock()
@@ -157,6 +192,7 @@ class FakePage:
         if self.start_at is not None and now >= self.start_at:
             self.start_at = None
             self._begin()
+        self._speak(now)
         m = self.match
         if not m or self.frozen or self.hidden or self.stopped:
             self.ok_s = 0.0
@@ -165,13 +201,15 @@ class FakePage:
             self.ok_s += 0 if self.blocked else dt
             if not m['ten'] and m['t'] >= self.length - self.ten_left:
                 m['ten'] = True
+                self.counts.append({'no': m['no'], 'ten': now, 'end': None})
                 self._event('tenSeconds', {'tie': self.tie})
             if m['t'] >= self.length:
+                self.counts[-1]['end'] = now
                 self._event('matchEnd', {'winner': self.winner, 'margin': self.margin})
                 self.match = None
             elif now - self.alive_at >= 1.0:
                 self.alive_at = now
-                self._call(self.show.game_event, 'alive', **({} if m['no'] is None else {'match': m['no']}))
+                self._call(self.show.game_event, 'alive', {'left': self.left()}, **({} if m['no'] is None else {'match': m['no']}))
 
 
 class Stage:

@@ -43,7 +43,7 @@ def play(engine, seed, data=None, swap=False):
         s.step(0.1)
         if s.show.phase == 'ending' and s.clock.t - s.page.got[-1][0] > 3:
             break
-    return {'phase': s.show.phase, 'got': [[round(t - 1000, 1), {k: v for k, v in d.items() if k != 'seq'}] for t, d in s.page.got]}
+    return {'phase': s.show.phase, 'todo': sorted(todo.values()), 'ten': [round(c['ten'] - 1000, 1) for c in s.page.counts], 'got': [[round(t - 1000, 1), {k: v for k, v in d.items() if k != 'seq'}] for t, d in s.page.got]}
 
 
 def runs(engine, a, n, data=None, swap=False):

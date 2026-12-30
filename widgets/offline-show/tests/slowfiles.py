@@ -51,6 +51,13 @@ class _File:
         self.log.data += raw
         return len(raw) if self.binary else len(b)
 
+    def seek(self, k, whence=0):          # 只給「檔案末尾是不是寫到一半的行」用：讀的位置，寫一律接在最後
+        self.at = k + (len(self.log.data) if whence == 2 else 0)
+        return self.at
+
+    def read(self, n):
+        return self.log.data[self.at:self.at + n]
+
     def flush(self):
         self.log._do('flush')
 

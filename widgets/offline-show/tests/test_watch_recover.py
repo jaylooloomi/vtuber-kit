@@ -249,6 +249,15 @@ class WatchBackgroundTests(unittest.TestCase):
         self.assertEqual([(x['result'], x.get('swaps')) for x in lines], [('page_gone', 1), ('page_gone', 2), ('ended', None)])
         self.assertEqual((lines[0]['note'], rc), ('播出頁已離開，等新頁', 2))
 
+    def test_log_write_trouble_is_reported_at_the_start_and_when_it_recovers(self):
+        st = lambda ok, dropped=0: {'phase': 'running', 'page': {}, 'log': {'ok': ok, 'error': None if ok else 'OSError', 'queued': 3, 'behind_s': 0, 'dropped': dropped}}
+        end = {'phase': 'ending', 'page': {}, 'log': st(True, 9)['log']}
+        rc, lines = self._run([st(True), st(False), st(False, 2), st(False, 5), st(True, 5), st(True, 5), st(True, 9), end])
+        self.assertEqual([(x['result'], x.get('dropped')) for x in lines], [('log_trouble', 0), ('log_ok', 5), ('log_ok', 9), ('ended', None)])
+        self.assertEqual(lines[0]['error'], 'OSError'); self.assertIn('不需要接手', lines[0]['note']); self.assertIn('總共丟了 5 筆', lines[1]['note'])
+        wait = {'phase': 'waiting_director', 'director_event': 'stall-1', 'log': st(False)['log']}
+        self.assertEqual([x['result'] for x in self._run([wait])[1]], ['log_trouble', 'waiting_director'], '同時需要接手也要講')
+
     def test_page_gone_is_quiet_when_director_is_needed_or_stopped(self):
         for phase in ('waiting_director', 'stopped', 'ending'):
             rc, lines = self._run([{'phase': phase, 'director_event': 'page-1', 'page': {'waiting': True, 'swaps': 1}}])
