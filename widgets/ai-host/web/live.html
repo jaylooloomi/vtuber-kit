@@ -32,7 +32,7 @@ button[aria-pressed=true]{background:#ff7a1a;color:#2b1600;border-color:#ff7a1a}
 <dialog id="yd"><form method="dialog"><label for="yu">貼上 YouTube 直播網址</label><input id="yu" autocomplete="off"><p id="ys" role="status"></p><button value="ok">接上</button><button value="off">中斷</button><button value="">關閉</button></form></dialog><div id="bub"></div><form id="talk"><input id="nm" aria-label="觀眾名字" maxlength="16" value="阿明"><input id="tx" aria-label="留言" maxlength="100" placeholder="假裝你是觀眾，留個言" autocomplete="off"><button>送出</button></form>
 <div id="bar"><button data-v="xiaoyi" aria-pressed="true">曉伊</button><button data-v="xiaoxiao" aria-pressed="false">曉曉</button><button id="yt" aria-pressed="false">YouTube</button><button id="me" aria-pressed="false">我來玩</button></div></div>
 <button id="go" disabled>主持人載入中…</button>
-<script src="commentary.js"></script><script src="host-loader.js"></script>
+<script src="commentary.js"></script><script src="start-gate.js"></script>
 <script>
 const $=i=>document.getElementById(i),now=()=>performance.now()/1000,C=new Commentator(),ch=new BroadcastChannel('anime25d-camera');
 let voice='xiaoyi',human=false,G,W,ctx,an,buf,cur=null,last=0,started=false,again=0,level=0,mood='calm',moodAt=0,look=0,blink=3,blinkAt=0;
@@ -46,23 +46,21 @@ async function speak(q){const me=cur={p:q.p,src:null},t0=now();try{const b=await
 function bubble(c){const b=$('bub');b.replaceChildren();if(c){const n=document.createElement('b');n.textContent=c.name;b.append(n,c.text)}b.style.visibility=c?'visible':'hidden'}
 function cut(){if(cur&&cur.src){cur.src.onended=null;try{cur.src.stop()}catch{}}cur=null}
 function begin(){const u=G.ui;u.store.players='bot';u.players='bot';u.botDiff=Math.random()<.5?'medium':'hard';u.h.onStart(u.mode,'standard',true,u.botDiff);G.bot0.reset(u.botDiff);stats.matches++;again=0}
-// 主持人畫出來、遊戲也載好，才能開始。autostart=1 走同一道門：兩邊都好了自己按開始，不會自己接 YouTube，也不會推流
-const AUTO=new URLSearchParams(location.search).get('autostart')==='1';let gameReady=false,starting=false,autoTried=false;
-const loader=window.hostLoader=new HostLoader({fallback:DEFAULT_HOST,probe:()=>probeRig($('host')),log:m=>console.error(m),
- place:c=>{const e=$('host'),n=e.cloneNode();n.removeAttribute('src');e.replaceWith(n);showHost(c);gate()}});   // 換新的 iframe，舊的那份馬上停止載入
-hostPick.then(c=>loader.begin(c));
-function gate(){const s=loader.state,w=$('wait'),go=$('go');AI.look=loader.host?loader.host.look:'';
- w.className=s==='loading'?'busy':s==='ready'?'note':'';w.hidden=s==='ready'&&!loader.swapped;
- w.textContent=s==='failed'?'主持人現在沒辦法上場。請重新整理頁面再試一次。':s==='ready'?'原本的主持人暫時不能上場，先由橘髮主持人代班。':loader.swapped?'換一位主持人上場，請稍等…':'主持人準備中，請稍等…';
- if(!go||starting)return;const ok=s==='ready'&&gameReady;go.disabled=!ok;go.textContent=ok?'開始直播測試':s==='failed'?'主持人載入失敗，不能開始':s==='ready'?'遊戲載入中…':'主持人載入中…';
- if(ok&&AUTO&&!autoTried){autoTried=true;start(true)}}
-{let t0=now();const id=setInterval(()=>{const t=now(),dt=document.visibilityState==='visible'?Math.min(.5,t-t0):0;t0=t;loader.step(dt);if(loader.state!=='loading'){clearInterval(id);gate()}},100)}
-async function start(auto){if(started||starting||loader.state!=='ready'||!gameReady)return;starting=true;
- ctx??=new AudioContext();const on=ctx.resume();await(auto?Promise.race([on,new Promise(r=>setTimeout(r,1500))]):on);
- if(ctx.state!=='running'){starting=false;gate();$('go').textContent='瀏覽器擋住聲音，按一下開始';return}   // 沒人按過頁面時，一般瀏覽器不准自動出聲
- an=ctx.createAnalyser();an.fftSize=1024;buf=new Float32Array(1024);an.connect(ctx.destination);$('go').remove();started=true;last=now();begin();warm();fetch('comments?after=0').then(r=>r.json()).then(l=>{AI.seen=l.length?l[l.length-1].id:0}).catch(()=>{}).finally(poll);setTimeout(()=>$('wait').hidden=true,8000)}
-function setup(){W=$('game').contentWindow;const A=W.__APEX__;if(!A||!W.document.querySelector('#hud')){return setTimeout(setup,150)}
- G=A;const g=A.game;A.bot0=new g.bot.constructor(0,'medium');const up=g.bot.update.bind(g.bot);
+// 開始前的門檻在 start-gate.js，這裡只接上畫面。autostart=1 走同一道門，不會自己接 YouTube，也不會推流
+const oops=m=>console.error(m),seen=new ForegroundClock(now,()=>document.visibilityState==='visible');let actor=null,swapped=false,reloaded=false;
+function fresh(id,src){const e=$(id),n=e.cloneNode();n.removeAttribute('src');e.replaceWith(n);if(src)n.src=src}   // 換新的 iframe，舊的那份馬上停止載入
+const host=new Loader({name:'主持人',clock:()=>seen.read(),log:m=>oops(m+'（'+actor.model+'）'),probe:()=>probeRig($('host')),
+ retry(){if(actor.model===DEFAULT_HOST.model)return false;actor=DEFAULT_HOST;swapped=true;fresh('host');showHost(actor);return true}});
+const game=new Loader({name:'遊戲',clock:()=>seen.read(),log:oops,probe:()=>probeGame($('game')),onReady(r){if(G!==r.api)setup(r.api)},
+ retry(){if(reloaded)return false;reloaded=true;fresh('game','snake.html');return true}});
+const gate=window.startGate=new StartGate({host,game,log:oops,run,auto:new URLSearchParams(location.search).get('autostart')==='1',swapped:()=>swapped,
+ audio:{running:()=>ctx?.state==='running',async resume(){ctx??=new AudioContext();await Promise.race([ctx.resume(),new Promise(r=>setTimeout(r,5000))]);return ctx.state==='running'}},
+ paint(v){AI.look=actor?actor.look:'';const w=$('wait'),go=$('go'),put=(e,t)=>{if(e.textContent!==t)e.textContent=t};w.className=v.side;w.hidden=!v.say;put(w,v.say);go.disabled=!v.can;put(go,v.go)}});
+hostPick.then(c=>{actor=c;swapped=!!c.missed;host.begin()});game.begin();
+document.addEventListener('visibilitychange',()=>seen.read());
+const watch=setInterval(()=>gate.started?clearInterval(watch):gate.check(),100);
+function run(){an=ctx.createAnalyser();an.fftSize=1024;buf=new Float32Array(1024);an.connect(ctx.destination);begin();$('go').remove();started=true;last=now();warm();fetch('comments?after=0').then(r=>r.json()).then(l=>{AI.seen=l.length?l[l.length-1].id:0}).catch(()=>{}).finally(poll);setTimeout(()=>$('wait').hidden=true,8000)}
+function setup(A){W=$('game').contentWindow;G=A;const g=A.game;A.bot0=new g.bot.constructor(0,'medium');const up=g.bot.update.bind(g.bot);
  g.bot.update=(x,dt)=>{up(x,dt);if(!human)A.bot0.update(x,dt)};
  const ev=g.onEvent;g.onEvent=(t,d)=>{ev(t,d);try{C.event(t,d||{},g,now());if(t==='start')AI.facts=[];if(FACT[t])(AI.facts??=[]).push(FACT[t](d));if(t==='matchEnd'){again=now()+13;AI.ready=null;setTimeout(()=>think('recap'),300)}}catch(e){console.error(e)}};
  g.pause=()=>{};
@@ -71,10 +69,8 @@ function setup(){W=$('game').contentWindow;const A=W.__APEX__;if(!A||!W.document
  A.lite=on=>{const w=A.world;w._r??=w.render.bind(w);w.render=on?()=>w.renderer.render(w.scene,A.cameraRig.camera):w._r};
  A.lite(new URLSearchParams(location.search).get('fx')!=='1');A.ui.showPause=()=>{};const ap=A.ui.applyPlayerMode.bind(A.ui),T=(q,t)=>{const e=W.document.querySelector(q);if(e)e.textContent=t};
  A.ui.applyPlayerMode=()=>{ap();T('.vs-badge .p1-c',human?'你':'小青');T('#vs-p2-tag','小粉');T('#p1-label',human?'你（小青）':'小青');T('#p2-score-label','小粉');T('.p1-energy .label','小青加速');T('#p2-energy-label','小粉加速');T('#p2-blade-label','⚔ 刀光')};
- for(let i=0;i<4&&A.cameraRig.mode!=='tactical';i++)A.ui.h.onCameraToggle();
- gameReady=true;gate()}
-$('game').addEventListener('load',setup);if($('game').contentDocument?.readyState==='complete')setup();
-$('go').onclick=()=>{ctx?.resume();start()};
+ for(let i=0;i<4&&A.cameraRig.mode!=='tactical';i++)A.ui.h.onCameraToggle();}
+$('go').onclick=()=>{ctx?.resume();gate.start()};
 const post=(p,d)=>fetch(p,{method:'POST',headers:{'X-Live':'1','Content-Type':'application/json'},body:JSON.stringify(d)}).then(r=>r.ok?r.json():{});
 function state(){const g=G.game,[a,b]=g.players;return `小青${a.score}分${a.cells.length}節，小粉${b.score}分${b.cells.length}節，`+(g.status==='playing'?`剩${Math.ceil(g.remaining)}秒`:'這局打完了')+(human?'。小青現在由真人觀眾操控':'')+'。剛發生：'+(AI.facts||[]).slice(-5).join('、')}
 const FACT={bladeSlash:d=>`${nm(d.attackerId)}砍掉${nm(d.victimId)}${d.cutCount}節`,bladeHeadCut:d=>`${nm(d.attackerId)}正面砍倒${nm(d.victimId)}`,crash:d=>nm(d.playerId)+({wall:'撞牆',self:'咬到自己',rival:'撞到對手',hazard:'撞水晶',headOn:'跟對手頭對頭撞上'}[d.cause]||'撞毀'),matchEnd:d=>d.winner==='draw'?'平手':nm(d.winner)+'贏了'},nm=i=>['小青','小粉'][i];

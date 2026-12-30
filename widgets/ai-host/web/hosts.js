@@ -9,9 +9,9 @@ function findHost(list,h){
  const c=list.find(c=>c.id===h||(c.alias||[]).includes(h));
  return c?{model:`../characters/${c.id}/${c.psd}`,fit:c.fit||'',settings:LISTED_SETTINGS,look:c.look||''}:DEFAULT_HOST}
 const rigUrl=c=>'model='+encodeURIComponent(c.model)+(c.settings?'&settings='+encodeURIComponent(c.settings):'');
-// missed：清單讀不到（或 10 秒沒回應），被迫改用橘髮
+// missed：清單讀不到（或 40 秒沒回應；電腦忙的時候頁面會卡十幾秒，太短會誤判），被迫改用橘髮
 async function pickHost(h){
  if(!h)return DEFAULT_HOST;
- try{const r=await fetch('characters/list.json',{signal:globalThis.AbortSignal?.timeout?.(10000)});if(!r.ok)throw Error('HTTP '+r.status);return findHost(await r.json(),h)}
+ try{const r=await fetch('characters/list.json',{signal:globalThis.AbortSignal?.timeout?.(40000)});if(!r.ok)throw Error('HTTP '+r.status);return findHost(await r.json(),h)}
  catch(e){console.error('角色清單讀不到，改用預設角色',e);return {...DEFAULT_HOST,missed:true}}}
 function showHost(c){const e=document.getElementById('host');e.className=c.fit;e.src='rig/index.html?obs=1&'+rigUrl(c)}
