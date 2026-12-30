@@ -86,6 +86,7 @@ PAGE_BG_STALE_S = 75.0   # 背景分頁的計時器可能被降到每分鐘一�
 
 PAGE_DENIED_KEEP_S = 180.0  # 等待接手的頁面多久沒再來問就忘掉它（背景分頁最慢每分鐘問一次）
 LOG_CLOSE_S = 15.0          # 關伺服器時，最多等紀錄檔寫完這麼久
+CONSOLE_CLOSE_S = 4.0       # 關掉主控台視窗時最多等這麼久；系統約 5 秒後就會直接結束程式，留一點時間寫說明檔
 REFUSE_DRAIN_BYTES, REFUSE_DRAIN_S = 65536, 1.0   # 拒絕請求後最多再讀掉多少內容、多少秒才關連線
 
 
@@ -209,6 +210,7 @@ class Server:
         self.show.end_questions('伺服器關閉')
         if self.session is not None:
             self.session.close()
+        self.show._log('log_end')            # 正常收尾的記號：下次啟動時沒看到，就表示最後可能少了幾筆
         return self.show.close_log(timeout)
 
 
@@ -414,7 +416,26 @@ def _stop_when_stdin_closes(httpd):
     httpd.shutdown()
 
 
-def _finish_on_console_close(httpd, done):
+def note_lost_log(log_path, left):
+    """視窗關掉時紀錄來不及寫完：印出來，並在紀錄檔旁邊留一個說明檔（視窗已經沒了，印出來的看不到）。"""
+    msg = f'警告：關掉視窗時紀錄還沒寫完，{log_path.name} 最多少了最後 {left} 筆'
+    print(msg, file=sys.stderr, flush=True)
+    with open(f'{log_path}.lost.txt', 'a', encoding='utf-8') as f:
+        f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + msg + '\n')
+
+
+def unfinished_log(log_path):
+    """上一次執行有沒有正常收尾：正常關閉的最後會有一筆 log_end。回傳 True＝檔案裡有紀錄、但最後一筆不是 log_end。"""
+    try:
+        with open(log_path, 'rb') as f:
+            f.seek(max(0, f.seek(0, 2) - 4096))
+            rows = f.read().splitlines()
+    except OSError:
+        return False
+    return bool(rows) and b'"kind": "log_end"' not in rows[-1]
+
+
+def _finish_on_console_close(httpd, done, srv):
     """關掉主控台視窗、登出、關機（Windows）：系統只等處理函式回來就結束程式，所以在這裡等收尾完成（系統上限約 5 秒）。"""
     import ctypes
 
@@ -422,8 +443,11 @@ def _finish_on_console_close(httpd, done):
     def handler(event):
         if event not in (2, 5, 6):       # Ctrl+C、Ctrl+Break 走 Python 的 signal
             return 0
-        httpd.shutdown()
-        done.wait(4.5)
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+        if not done.wait(CONSOLE_CLOSE_S):       # 來不及：留下說明再走。說明檔也可能寫得很慢，另開一條執行緒，不佔用剩下的時間
+            t = threading.Thread(target=note_lost_log, args=(srv.show.log_path, srv.show.log_missing()), daemon=True)
+            t.start()
+            t.join(0.6)
         return 1
     ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, 1)
     return handler                       # 呼叫端要留著，否則會被回收
@@ -446,11 +470,15 @@ def main():
     # 行程層級稽核：只在伺服器行程裝上，計數對外連線、DNS 與子行程
     sys.addaudithook(_audit)
     Path(a.log).parent.mkdir(parents=True, exist_ok=True)
+    cut = unfinished_log(a.log)
     srv, httpd = build(a.port, a.script, a.log, sim=a.sim, fake_model=a.fake_model, wake_timeout=a.wake_timeout,
                        model_session=a.model_session, voice=a.voice)
+    if cut:
+        srv.show._log('log_unfinished', note='上一次執行沒有正常收尾，這之前最後可能少了幾筆')
+        print(f'警告：{Path(a.log).name} 上一次沒有正常收尾，最後可能少了幾筆（這次接在後面寫）', file=sys.stderr, flush=True)
     # Ctrl+C 之外，Ctrl+Break、關掉主控台視窗（Windows）與 SIGTERM（其他系統）也走同一套收尾
     done = threading.Event()
-    keep = _finish_on_console_close(httpd, done) if sys.platform == 'win32' else None  # noqa: F841
+    keep = _finish_on_console_close(httpd, done, srv) if sys.platform == 'win32' else None  # noqa: F841
     for name in ('SIGBREAK', 'SIGTERM'):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), signal.default_int_handler)

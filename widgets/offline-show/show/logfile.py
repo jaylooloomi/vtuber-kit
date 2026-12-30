@@ -63,6 +63,11 @@ class LogWriter:
             return {'ok': self._error is None and behind < BEHIND_S and not self._dropped, 'error': self._error,
                     'queued': len(self._q), 'behind_s': round(behind, 1), 'dropped': self._dropped_total}
 
+    def missing(self):
+        """檔案裡現在少了幾筆：還沒寫的，加上佇列滿時丟掉的。"""
+        with self._cv:
+            return len(self._q) + self._dropped_total
+
     def close(self, timeout=5.0):
         """寫完再關，最多等 timeout 秒。回傳檔案裡少了幾筆：還沒寫的，加上佇列滿時丟掉的（0＝一筆不少）。"""
         with self._cv:

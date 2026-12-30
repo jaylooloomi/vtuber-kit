@@ -1,8 +1,11 @@
 """磁碟或外部程式再慢，節目都不能停：紀錄由背景執行緒寫（show/logfile.py）、喚醒與提醒指令在鎖外啟動、
 程式自己停住的時間不算成對方沒有動靜；關伺服器時紀錄要寫完。"""
+import contextlib
 import http.client
+import io
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -449,6 +452,29 @@ class ShutdownTests(unittest.TestCase):
     def test_ctrl_break_finishes_the_log(self):
         p, seen, got, _ = self.run_server(lambda p: os.kill(p.pid, signal.CTRL_BREAK_EVENT), creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         self.assertEqual(p.returncode, 0, p.stderr.read()); self.assertEqual(got[:len(seen)], seen)
+
+    @unittest.skipUnless(sys.platform == 'win32', '關主控台視窗只有 Windows 有')
+    def test_closing_the_console_window_leaves_a_note_when_records_are_lost(self):
+        import ctypes
+        d = Path(tempfile.mkdtemp()); p = d / 'show.jsonl'; note = d / 'show.jsonl.lost.txt'; done = threading.Event()
+        httpd = mock.Mock(); srv = mock.Mock(); srv.show.log_path = p; srv.show.log_missing.return_value = 37
+        h = SRV._finish_on_console_close(httpd, done, srv); self.addCleanup(ctypes.windll.kernel32.SetConsoleCtrlHandler, h, 0)
+        with mock.patch.object(SRV, 'CONSOLE_CLOSE_S', 0.2), contextlib.redirect_stderr(io.StringIO()) as err:
+            t = time.monotonic(); self.assertEqual(h(2), 1); self.assertLess(time.monotonic() - t, 1.5)
+            self.assertIn('最多少了最後 37 筆', note.read_text(encoding='utf-8')); self.assertIn('37 筆', err.getvalue()); note.unlink()
+            done.set(); self.assertEqual(h(2), 1); self.assertFalse(note.exists(), '來得及寫完就不留'); self.assertEqual(h(0), 0, 'Ctrl+C 不歸這裡管')
+        self.assertLessEqual(SRV.CONSOLE_CLOSE_S + 0.6, 4.7, '系統約 5 秒後就直接結束程式'); d.rmdir()
+
+    def test_next_start_says_when_the_last_run_did_not_finish(self):
+        d = Path(tempfile.mkdtemp()); p = d / 'show.jsonl'; p.write_bytes(b'{"kind": "start"}\n{"kind": "ha'); out = []
+        for _ in range(2):
+            r = childproc.spawn([sys.executable, '-X', 'utf8', str(HERE / 'server.py'), '--port', str(free_port()), '--script',
+                                 str(HERE / 'examples' / 'synthetic-script.json'), '--log', str(p), '--fake-model', '--stop-on-stdin-close'],
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            out.append(r.communicate(timeout=30)[1].decode('utf-8')); self.assertEqual(r.returncode, 0, out[-1])
+        rows = p.read_text(encoding='utf-8').splitlines(); shutil.rmtree(d)
+        self.assertIn('上一次沒有正常收尾', out[0]); self.assertEqual(out[1], '', '這次有正常收尾，下一次就不提醒')
+        self.assertEqual(kinds(rows[2:]), ['log_unfinished', 'log_end', 'log_end'])
 
     def test_rehearse_and_tests_ask_the_server_to_finish(self):
         """Windows 的 terminate() 是直接砍掉：彩排工具要先關標準輸入，等伺服器自己結束。"""
