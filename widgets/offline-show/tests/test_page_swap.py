@@ -564,7 +564,7 @@ class ServerPageStateTests(unittest.TestCase):
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def tearDown(self):
-        self.httpd.shutdown(); self.httpd.server_close(); self.log.unlink(missing_ok=True)
+        self.httpd.shutdown(); self.httpd.server_close(); self.srv.close(); self.log.unlink(missing_ok=True)
 
     def req(self, method, path, body=None):
         c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=8)

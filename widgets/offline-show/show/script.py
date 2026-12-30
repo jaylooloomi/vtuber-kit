@@ -121,6 +121,12 @@ def validate(data):
     need = [c.get('id') for c in cues if isinstance(c, dict) and c.get('needs') == 'match_result']
     if need and not any(isinstance(c, dict) and c.get('start_match') for c in cues):
         errors.append(f'沒有開賽點（start_match），卻有需要賽果的 cue（{need[0]}）：永遠等不到賽果')
+    rows = [c for c in cues if isinstance(c, dict)]
+    first = next((i for i, c in enumerate(rows) if c.get('start_match')), -1)
+    for c in rows[:first + 1]:   # 演到這裡比賽還沒開始（開賽那一句自己也是），等不到賽果或比賽事件
+        for key, what in (('needs', '賽果'), ('on_game', '比賽事件')):
+            if c.get(key):
+                errors.append(f'cue {c.get("id")}: 等{what}（{key}）的句子要放在開賽點 {rows[first].get("id")} 之後，比賽開始前永遠等不到')
     times = [c.get('time') for c in cues if isinstance(c, dict) and isinstance(c.get('time'), (int, float))]
     if times != sorted(times):
         errors.append('cues 的 time 必須依序遞增（分支用 when 條件，不靠亂序）')

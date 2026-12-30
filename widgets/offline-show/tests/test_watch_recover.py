@@ -117,8 +117,8 @@ class WatchRecoverE2E(unittest.TestCase):
         cls.lease = cls.tmp / 'lease.json'
         cls.env = dict(os.environ, OFFLINE_SHOW_PORT=str(cls.port), OFFLINE_SHOW_LEASE_FILE=str(cls.lease))
         cls.srv = childproc.spawn([sys.executable, str(SERVER), '--port', str(cls.port), '--script', str(EXAMPLE),
-                                    '--log', str(cls.tmp / 'show.jsonl'), '--sim', '--fake-model'],
-                                   cwd=str(HERE), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                    '--log', str(cls.tmp / 'show.jsonl'), '--sim', '--fake-model', '--stop-on-stdin-close'],
+                                   cwd=str(HERE), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         cls.addClassCleanup(childproc.stop, cls.srv, cls.tmp)   # 後面任何一步失敗也會關（tearDownClass 不會）
         for _ in range(100):
             try:
@@ -260,6 +260,87 @@ class WatchBackgroundTests(unittest.TestCase):
                 rc, lines = self._run([{'phase': phase, 'director_event': 'hidden-1', 'page': {'hidden': True, 'n': 1}}])
                 self.assertEqual([x['result'] for x in lines], [phase], '需要接手或已停止時，不可先印「不需要接手」')
                 self.assertEqual(rc, code)
+
+
+class WatchRetryTests(unittest.TestCase):
+    """讀不到狀態時：重試到連續 15 秒（連線被拒 5 秒）才結束；中間恢復就繼續值班，這段時間開始的等待照樣通知。"""
+
+    UP = {'phase': 'running', 'page': {}}
+    WAIT = {'phase': 'waiting_director', 'director_event': 'stall-1', 'page': {}}
+
+    def watch(self, at, cost=0.0, refused=lambda t: False, timeout=600):
+        """at(t)：第 t 秒讀到的狀態，None＝讀不到。cost：讀不到時每次花幾秒。回傳 (結束碼, 輸出, 結束時是第幾秒)。"""
+        now = [1000.0]
+
+        def fake(method, path, body=None, timeout=5):
+            if path != '/api/state':
+                return {'ok': True}
+            t = now[0] - 1000; st = at(t)
+            if st is None:
+                now[0] += cost; CTL._last_try['refused'] = refused(t)
+            return st
+        out = io.StringIO()
+        with mock.patch.object(CTL, 'try_req', fake), mock.patch.object(CTL, 'related_records', lambda: []), \
+                mock.patch.object(CTL.time, 'time', lambda: now[0]), \
+                mock.patch.object(CTL.time, 'sleep', lambda s: now.__setitem__(0, now[0] + s)), contextlib.redirect_stdout(out):
+            code = CTL.cmd_watch(timeout)
+        return code, json.loads(out.getvalue()), now[0] - 1000
+
+    def test_recovers_and_reports_the_wait_that_began_meanwhile(self):
+        for cost in (0.0, 5.0):
+            code, out, _ = self.watch(lambda t: self.UP if t < 3 else None if t < 14 else self.WAIT, cost)
+            self.assertEqual((code, out['event_id']), (0, 'stall-1'), cost)
+
+    def test_gives_up_after_fifteen_seconds_in_a_row(self):
+        code, out, t = self.watch(lambda t: self.UP if t < 3 else None, 5.0)
+        self.assertEqual((code, out['result']), (5, 'unreachable')); self.assertTrue(18 <= t <= 24, t)
+
+    def test_each_recovery_starts_over(self):
+        code, _, t = self.watch(lambda t: (self.UP if t % 14 < 1 else None) if t < 100 else self.WAIT)
+        self.assertEqual(code, 0); self.assertGreaterEqual(t, 100)
+
+    def test_refused_connection_ends_sooner(self):
+        code, out, t = self.watch(lambda t: self.UP if t < 3 else None, refused=lambda t: True)
+        self.assertEqual(code, 5); self.assertIn('被拒', out['reason']); self.assertTrue(8 <= t <= 9, t)
+        code, _, _ = self.watch(lambda t: self.UP if t < 3 else None if t < 7 else self.WAIT, refused=lambda t: True)
+        self.assertEqual(code, 0, '短短被拒幾秒又恢復，繼續值班')
+        code, _, _ = self.watch(lambda t: self.UP if t < 3 else None if t < 14 else self.WAIT, refused=lambda t: int(t) % 4 != 0)
+        self.assertEqual(code, 0, '有回應過就不是一直被拒，照 15 秒算')
+
+    def test_overall_timeout_still_applies(self):
+        self.assertEqual(self.watch(lambda t: self.UP if t < 3 else None, timeout=10)[0], 4)
+
+    def test_real_server_that_hangs_or_disappears(self):
+        """真的連線：一個伺服器 7 秒不回應又恢復，另一個直接關掉。"""
+        import http.server
+        import threading
+
+        def serve():
+            box = {'st': self.UP, 'hang': threading.Event(), 'n': 0}; box['hang'].set()
+
+            class H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+
+                def do_GET(self):
+                    box['n'] += 1; box['hang'].wait(30); raw = json.dumps(box['st'] if self.path == '/api/state' else []).encode()
+                    try:
+                        self.send_response(200); self.send_header('Content-Length', str(len(raw))); self.end_headers(); self.wfile.write(raw)
+                    except OSError:
+                        pass
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers['Content-Length'])); self.do_GET()
+            box['srv'] = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H); threading.Thread(target=box['srv'].serve_forever, daemon=True).start()
+            box['p'] = childproc.spawn([sys.executable, str(CONTROL), 'watch', '--timeout', '100'], cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, encoding='utf-8', env=dict(os.environ, OFFLINE_SHOW_PORT=str(box['srv'].server_address[1])))
+            self.addCleanup(childproc.stop, box['p']); return box
+        a, b = serve(), serve(); end = time.time() + 30
+        while min(a['n'], b['n']) < 2 and time.time() < end: time.sleep(0.05)
+        t = time.time(); a['hang'].clear(); a['st'] = self.WAIT; b['srv'].shutdown(); b['srv'].server_close()
+        time.sleep(7); self.assertIsNone(a['p'].poll(), '一次讀不到不可以結束'); a['hang'].set()
+        out, err = a['p'].communicate(timeout=20); self.assertEqual((a['p'].returncode, json.loads(out)['event_id']), (0, 'stall-1'), err)
+        out, err = b['p'].communicate(timeout=20); self.assertEqual(b['p'].returncode, 5, err); self.assertIn('被拒', json.loads(out)['reason'])
+        self.assertLess(time.time() - t, 14, '伺服器不在了，不用等 15 秒'); a['srv'].shutdown(); a['srv'].server_close()
 
 
 if __name__ == '__main__':

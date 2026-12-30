@@ -8,6 +8,7 @@
 import argparse
 import json
 import os
+import signal
 import socket
 import sys
 import tempfile
@@ -77,12 +78,14 @@ def _audit(event, args):
 
 
 PAGE_ROUTES = ('/api/game', '/api/heartbeat', '/api/start', '/api/voice', '/api/ack')
+# 這三個期限用引擎的 fair_now() 計時：伺服器自己停住的時間不算（那段時間心跳都卡在外面等）
 PAGE_FG_STALE_S = 5.0    # 前景頁（已載入）5 秒沒心跳就視為離開
 PAGE_LOADING_FG_S = 30.0 # 載入中的前景頁：人物與遊戲載入時主執行緒會忙碌，寬限 30 秒（載入完成後回到 5 秒）
 PAGE_BG_STALE_S = 75.0   # 背景分頁的計時器可能被降到每分鐘一次，所以背景頁寬限 75 秒
 
 
 PAGE_DENIED_KEEP_S = 180.0  # 等待接手的頁面多久沒再來問就忘掉它（背景分頁最慢每分鐘問一次）
+LOG_CLOSE_S = 15.0          # 關伺服器時，最多等紀錄檔寫完這麼久
 REFUSE_DRAIN_BYTES, REFUSE_DRAIN_S = 65536, 1.0   # 拒絕請求後最多再讀掉多少內容、多少秒才關連線
 
 
@@ -100,7 +103,7 @@ def page_claim(srv, d):
     if not pid:
         return {'owner': False, 'reason': 'no_pid'}
     with srv.page_lock:
-        now = time.monotonic()
+        now = srv.show.fair_now()
         cur = srv.page
         if d.get('release'):
             if cur is not None and cur['pid'] == pid:
@@ -150,7 +153,7 @@ def page_update(srv, d, hidden=None, loaded=False):
     page, n = srv.page, page_no(d)
     late = n is not None and page.get('n') is not None and n < page['n']
     if not late:
-        page['last'] = time.monotonic()
+        page['last'] = srv.show.fair_now()
         if n is not None:
             page['n'] = n
     if hidden is not None and not late:
@@ -200,6 +203,13 @@ class Server:
                 self.show._log('tick_error', err=type(e).__name__)
             time.sleep(0.1)
 
+    def close(self, timeout=LOG_CLOSE_S):
+        """收尾：停止計時、結束模型程序、把紀錄寫完再關檔。每一步都有時間上限。回傳還有幾筆紀錄沒寫進檔案。"""
+        self.stop_flag.set()
+        if self.session is not None:
+            self.session.close()
+        return self.show.close_log(timeout)
+
 
 def page_request(srv, p, d):
     """目前播出頁送來的請求（PAGE_ROUTES）：套用到引擎，回傳 (狀態碼, 內容)。呼叫端已在 srv.page_lock 內確認過身分。"""
@@ -215,7 +225,7 @@ def page_request(srv, p, d):
         if name in ('hidden', 'visible'):   # 可見性事件與心跳更新同一份狀態
             page_update(srv, d, hidden=name == 'hidden')
             return 200, {'ok': True}
-        return 200, sh.game_event(name, d.get('data') if isinstance(d.get('data'), dict) else {})
+        return 200, sh.game_event(name, d.get('data') if isinstance(d.get('data'), dict) else {}, match=d.get('match'))
     if p == '/api/heartbeat':
         now = time.monotonic()
         if srv.last_hb is not None and sh.state()['scene'] == 'safe' and now - srv.last_hb > 1.5:
@@ -393,6 +403,31 @@ def build(port, script_path, log_path, sim=False, fake_model=False, wake_timeout
     return srv, httpd
 
 
+def _stop_when_stdin_closes(httpd):
+    """開這個伺服器的程式關掉它的標準輸入（或自己結束）就收尾離開。Windows 的 terminate() 是直接砍掉，伺服器沒有機會收尾。"""
+    try:
+        while os.read(0, 1024):      # 不用 sys.stdin：結束時還有執行緒卡在它的緩衝區，直譯器會報錯
+            pass
+    except OSError:
+        pass
+    httpd.shutdown()
+
+
+def _finish_on_console_close(httpd, done):
+    """關掉主控台視窗、登出、關機（Windows）：系統只等處理函式回來就結束程式，所以在這裡等收尾完成（系統上限約 5 秒）。"""
+    import ctypes
+
+    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+    def handler(event):
+        if event not in (2, 5, 6):       # Ctrl+C、Ctrl+Break 走 Python 的 signal
+            return 0
+        httpd.shutdown()
+        done.wait(4.5)
+        return 1
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, 1)
+    return handler                       # 呼叫端要留著，否則會被回收
+
+
 def main():
     ap = argparse.ArgumentParser(description='離線主播伺服器（只聽 127.0.0.1）')
     ap.add_argument('--port', type=int, default=int(os.environ.get('OFFLINE_SHOW_PORT', '8777')))
@@ -404,22 +439,33 @@ def main():
                     help='啟動常駐的真模型程序，供觀眾提問用（不帶這個旗標就不會啟動任何模型程序）')
     ap.add_argument('--wake-timeout', type=float, default=None)
     ap.add_argument('--voice', action='store_true', help='使用 rehearsal-local/voice-ready/manifest.json 的離線語音（字幕時間跟語音長度）')
+    ap.add_argument('--stop-on-stdin-close', action='store_true',
+                    help='標準輸入被關掉就收尾離開（彩排工具與測試用：先請伺服器把紀錄寫完，再等它結束）')
     a = ap.parse_args()
     # 行程層級稽核：只在伺服器行程裝上，計數對外連線、DNS 與子行程
     sys.addaudithook(_audit)
     Path(a.log).parent.mkdir(parents=True, exist_ok=True)
     srv, httpd = build(a.port, a.script, a.log, sim=a.sim, fake_model=a.fake_model, wake_timeout=a.wake_timeout,
                        model_session=a.model_session, voice=a.voice)
+    # Ctrl+C 之外，Ctrl+Break、關掉主控台視窗（Windows）與 SIGTERM（其他系統）也走同一套收尾
+    done = threading.Event()
+    keep = _finish_on_console_close(httpd, done) if sys.platform == 'win32' else None  # noqa: F841
+    for name in ('SIGBREAK', 'SIGTERM'):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.default_int_handler)
     threading.Thread(target=srv.tick_loop, daemon=True).start()
+    if a.stop_on_stdin_close:
+        threading.Thread(target=_stop_when_stdin_closes, args=(httpd,), daemon=True).start()
     print(f'http://127.0.0.1:{a.port}/  sim={a.sim} fake_model={a.fake_model} model_session={a.model_session}', flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        srv.stop_flag.set()
-        if srv.session is not None:
-            srv.session.close()
+        left = srv.close()
+        if left:
+            print(f'警告：紀錄檔 {LOG_CLOSE_S:g} 秒內沒寫完，少了 {left} 筆', file=sys.stderr, flush=True)
+        done.set()
 
 
 if __name__ == '__main__':

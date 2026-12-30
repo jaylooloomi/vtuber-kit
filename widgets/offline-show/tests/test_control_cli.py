@@ -37,8 +37,8 @@ class ControlCliEndToEnd(unittest.TestCase):
         cls.lease = cls.tmp / 'lease.json'
         cls.env = dict(os.environ, OFFLINE_SHOW_PORT=str(cls.port), OFFLINE_SHOW_LEASE_FILE=str(cls.lease))
         cls.srv = childproc.spawn([sys.executable, str(SERVER), '--port', str(cls.port), '--script', str(EXAMPLE),
-                                    '--log', str(cls.tmp / 'show.jsonl'), '--sim', '--fake-model'],
-                                   cwd=str(HERE), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                    '--log', str(cls.tmp / 'show.jsonl'), '--sim', '--fake-model', '--stop-on-stdin-close'],
+                                   cwd=str(HERE), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         cls.addClassCleanup(childproc.stop, cls.srv, cls.tmp)   # 後面任何一步失敗也會關（tearDownClass 不會）
         for _ in range(100):
             try:

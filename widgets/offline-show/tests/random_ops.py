@@ -1,20 +1,27 @@
 """隨機操作測試的本體。`python random_ops.py <offline-show 資料夾> <起始種子> <幾組>` 可指定任何一版引擎；
 test_random_ops.py 跑固定的一批。每一組：固定種子、隨機混合導播指令與播出頁的各種狀況，每一步檢查恆真條件；
-操作停下後再走 10 分鐘，必須到片尾、停止，或在等導播而且這一次等待有喚醒過。"""
+操作停下後再走 10 分鐘，必須到片尾、停止，或在等導播而且這一次等待有喚醒過。
+也混入：寫紀錄檔變慢、伺服器整個停住一段時間、同一頁重打時上一場的倒數或賽果晚到。每一場的勝方與分差各自隨機。"""
 import json
 import random
 import sys
+import threading
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fakepage import Stage, script  # noqa: E402
+from slowfiles import SlowLog  # noqa: E402
 
 DATA = script()
 IDS = [c['id'] for c in DATA['cues']]
 START = IDS.index('M0')
 SETTLE = [c['id'] for c in DATA['cues'] if c.get('needs')]
 LAST_SETTLE = IDS.index(SETTLE[-1])
+
+
+def show_ok(s):
+    return s.show.controller == 'director' and s.show.phase == 'director'
 
 
 class Broken(Exception):
@@ -26,6 +33,10 @@ class Run:
         r = self.r = random.Random(seed)
         self.s = Stage(engine, DATA, dt=0.25, winner=r.choice([0, 1, 2]), margin=r.choice([5, 60]), tie=r.random() < 0.3)
         self.s.show.idle_rng = random.Random(seed)
+        self.s.page.pick = lambda: (r.choice([0, 1, 2]), r.choice([5, 60]))
+        self.s.tick_first = lambda: r.random() < 0.5
+        self.log = self.s.show.log_path = SlowLog(sleep=self.slept)
+        self.stalls = 0
         self.trace, self.boom, self.phase = [], 0, 'ready'
         self.nwait, self.stage = 0, 'none'
         self.over_open = False          # 賽果已出，之後沒有導播明確要重打
@@ -43,6 +54,13 @@ class Run:
                 raise RuntimeError('隨機測試')
             inner(now)
         self.s.show._tick_inner = maybe
+
+    def slept(self, sec):
+        """紀錄檔的某個動作要花 sec 秒：卡住的是哪一條執行緒，就是誰停住。節目自己在寫就是整個伺服器停住；背景執行緒在寫，節目照走。"""
+        if threading.current_thread() is threading.main_thread():
+            self.s.stop_world(sec)
+        else:
+            time.sleep(0.001)
 
     def note(self, *a):
         self.trace.append((round(self.s.clock.t - 1000, 2),) + a)
@@ -72,6 +90,10 @@ class Run:
         if stage is not None and show.controller == 'program' and show.phase == 'running' \
                 and START < show.cursor <= LAST_SETTLE and stage not in ('starting', 'playing', 'over'):
             self.fail(f'在比賽段落但比賽狀態是 {stage}')
+        n = sum(1 for x in show.events_log if x['kind'] == 'game_stall')
+        if n > self.stalls and s.page.match and s.page.ok_s > 2:      # 遊戲正常前進超過 2 秒（扣掉伺服器停住的時間）
+            self.fail('比賽好好的，卻判定卡住')
+        self.stalls = n
         got, self.i = s.page.got[self.i:], len(s.page.got)
         for t, d in got:
             if d['kind'] == 'start_match':
@@ -88,6 +110,8 @@ class Run:
                         self.fail(f'賽果是 {s.page.winner}/{s.page.margin}，卻講了 {cid}')
                     if s.page.match and not s.page.reload:
                         self.fail(f'比賽還在進行就講結算 {cid}')
+                if cid in ('T1', 'T2') and s.page.match and not s.page.match['ten']:
+                    self.fail('這一場還沒到最後十秒就講倒數')
                 if cid in ('T1', 'T2') and self.over_open and self.handed:
                     self.fail('比賽已結束才講倒數')
             elif d['kind'] == 'scene' and d.get('game') == 'live' and 'playing' not in (stage, self.stage):   # 送出當時或收到時
@@ -120,7 +144,8 @@ class Run:
     def op(self):
         r, s = self.r, self.s
         director = s.show.controller == 'director'
-        acts = ['page', 'nopage', 'hide', 'freeze', 'question', 'boom', 'eat', 'badreload'] + ['calm'] * 3
+        acts = ['page', 'nopage', 'hide', 'freeze', 'question', 'boom', 'eat', 'badreload', 'slowlog', 'slowlog', 'pause', 'pause'] + ['calm'] * 3
+        acts += ['replay'] * 3 if s.page.match and not s.page.reload else []
         acts += (['release'] * 6 + ['goto', 'reload', 'scene', 'say', 'restart', 'expire']) if director else ['take'] * 7
         if r.random() < 0.01:
             acts = ['stop']
@@ -162,6 +187,19 @@ class Run:
             self.note(a); s.show.viewer_question(f'q{len(self.trace)}', '隨機')
         elif a == 'boom':
             self.boom = r.choice([1, 3, 5, 9, 40]); self.note(a, self.boom)
+        elif a == 'slowlog':
+            self.log.slow = {r.choice(['open', 'write', 'flush']): r.choice([1.5, 4, 8, 20])}; self.note(a, dict(self.log.slow)); self.log.arm()
+        elif a == 'pause':
+            sec = r.choice([0.75, 1.5, 4, 8, 20]); self.note(a, sec); s.stop_world(sec)
+        elif a == 'replay':                          # 同一頁重打：舊的一場快到最後十秒或快結束，它的事件可能晚到
+            if not director:
+                s.cmd('take', by='t', ttl=120)
+            left = r.choice([10.5, 11, 0.5, 1]); m = s.page.match
+            while m and s.page.match is m and m['t'] < s.page.length - left and not s.page.frozen and not s.page.hidden and show_ok(s):
+                self.step(0.25)
+            s.page.late_s = r.choice([0, 0, 1.5, 3]); self.step(r.choice([0, 0.25, 1]))
+            self.explicit('M0'); self.goto = None; self.note(a, left, s.page.late_s, s.cmd('release', to='M0')['reason'])
+            self.handed = False
         elif a == 'eat':
             s.show.game_event('eat_streak', {'a': 'x', 'b': 'y'})
         elif a == 'badreload':
@@ -187,6 +225,10 @@ class Run:
             miss = self.expected() - self.emitted
             if miss:
                 self.fail(f'漏講結算句 {sorted(miss)}')
+        if hasattr(show, 'close_log') and show.close_log(10):
+            self.fail('紀錄沒有寫完')
+        if [json.loads(x) for x in self.log.lines()] != show.events_log:
+            self.fail('紀錄檔和記憶體裡的順序或內容不同')
         return show.phase
 
 

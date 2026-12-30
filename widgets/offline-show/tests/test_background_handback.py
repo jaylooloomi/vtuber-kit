@@ -335,13 +335,9 @@ class StartWaitTests(unittest.TestCase):
 
 
 class LogLockTests(unittest.TestCase):
-    def test_log_writes_hold_one_lock(self):
-        import tempfile
-        d = tempfile.mkdtemp()
+    def test_log_order_has_its_own_lock(self):
         h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
-        h.show.log_path = Path(d) / 'show.jsonl'
-        self.assertTrue(hasattr(h.show, '_file_lock'), '寫檔要有自己的鎖')
-        self.assertIsInstance(h.show._file_lock, type(threading.Lock()))
+        self.assertIsInstance(h.show._log_lock, type(threading.Lock()), '決定先後的鎖和節目的鎖分開')
 
     def test_concurrent_writes_produce_no_bad_lines(self):
         import tempfile
@@ -359,6 +355,7 @@ class LogLockTests(unittest.TestCase):
             t.start()
         for t in ts:
             t.join()
+        self.assertEqual(h.show.close_log(20), 0)      # 檔案由背景執行緒寫：寫完再讀
         lines = h.show.log_path.read_text(encoding='utf-8').splitlines()
         bad = 0
         for line in lines:

@@ -16,6 +16,7 @@
     catch (e) { return false; }
   }
   let G = null, W = null, matchOn = false, hookedFor = null;
+  let matchNo = 0;     // 這份遊戲文件正在跑第幾場（開賽指令帶來的編號）；還沒開賽是 0。每個比賽事件都帶上發生當時的編號
   let begun = false;   // 目前這個遊戲文件開過賽（賽後仍是 true；重開就是 false）
   let stopped = false;          // 緊急停止：遊戲不再前進、所有聲音靜音；只有重新開頁才會解除
   // 遊戲可以開賽了嗎（目前這份遊戲文件已載入並接好，見 setupGame）
@@ -23,7 +24,7 @@
   // 開賽等待與作廢（web/playstate.js）：遊戲還沒載入好、或重開還沒完成時先記下開賽，可用了才開；作廢規則見該檔
   const PS = window.OfflinePlayState ? window.OfflinePlayState.create({
     setTimer: (f, ms) => setTimeout(f, ms), clearTimer: (id) => clearTimeout(id),
-    begin: () => begin(),
+    begin: (no) => begin(no),
     blocked: () => !gameReady() || !!pendingReload || holding(),
   }) : null;
 
@@ -296,7 +297,7 @@
           return;
         }
       } else if (now() - t0 > MENU_WAIT_MAX_S) {
-        post('/api/game', { name: 'revealTimeout', data: {} });
+        postMatch('revealTimeout', {});
         return;
       }
       requestAnimationFrame(wait);
@@ -315,12 +316,15 @@
   }
 
   // 開賽：重開還沒完成時先記下來，等新遊戲載入、閘門放行後才開（不在舊遊戲上開始）
-  function requestStart() {
+  function requestStart(no) {
     if (stopped) return;
-    if (PS) PS.request();   // 重開或閘門還擋著就等；作廢規則在 web/playstate.js
+    if (PS) PS.request(no);   // 重開或閘門還擋著就等；作廢規則在 web/playstate.js
   }
-  function begin() {
+  // 比賽事件：帶上發生當時是第幾場，伺服器只採用目前這一場的（同一頁重打時，上一場的倒數或賽果可能晚到）
+  function postMatch(name, data) { return post('/api/game', { name, data, match: matchNo }); }
+  function begin(no) {
     if (stopped) return;
+    matchNo = no;
     if (warmCtl) warmCtl.cancel();   // 開賽後不再暖機
     const u = G.ui;
     u.store.players = 'bot'; u.players = 'bot';
@@ -331,7 +335,7 @@
     everStarted = true; title = null; setTitleSub();
     revealWhenPainted();                      // 比賽開始後才露出遊戲畫面（先在等待畫面底下開始）
     leadState = { leader: null };
-    post('/api/game', { name: 'start', data: {} });
+    postMatch('start', {});
   }
 
   // 領先易主：遊戲不發事件，這裡比較雙方分數（遲滯見 web/lead.js）
@@ -344,14 +348,14 @@
     leadState = r.state;
     if (r.event) {
       const N = ['小青', '小粉'];
-      post('/api/game', { name: 'leadChange', data: { a: N[r.event.newLeader], b: N[r.event.oldLeader] } });
+      postMatch('leadChange', { a: N[r.event.newLeader], b: N[r.event.oldLeader] });
     }
   }, 250);
 
   function reloadGame(s, failAt) {
     // failAt 是伺服器送指令當下的故障狀態；頁面的輪詢狀態可能還是舊的，只在沒有這個欄位時才用它
     const cur = $('game').contentWindow;
-    pendingReload = { seq: s, fail: failAt, oldDoc: cur && cur.document }; matchOn = begun = false; revealSeq += 1;
+    pendingReload = { seq: s, fail: failAt, oldDoc: cur && cur.document }; matchOn = begun = false; matchNo = 0; revealSeq += 1;
     document.body.classList.remove('game-on');
     syncAudio();
     $('game').src = '/shared/snake.html?r=' + Date.now();
@@ -361,14 +365,14 @@
     if (FAULT.game_freeze) return;
     if (t === 'tenSeconds') {   // 比賽剩最後十秒：同分與否由這裡判斷，送給伺服器決定用哪一句
       const p = G.game.players;
-      return post('/api/game', { name: 'tenSeconds', data: { tie: (p[0].score || 0) === (p[1].score || 0) } });
+      return postMatch('tenSeconds', { tie: (p[0].score || 0) === (p[1].score || 0) });
     }
     if (t === 'matchEnd') {
       matchOn = false;
       const p = G.game.players;
       const winner = d.winner === 0 ? 'p1' : d.winner === 1 ? 'p2' : 'draw';
       const margin = Math.abs((p[0].score || 0) - (p[1].score || 0));
-      return post('/api/game', { name: 'matchEnd', data: { winner, margin } });
+      return postMatch('matchEnd', { winner, margin });
     }
     const N = ['小青', '小粉'], nm = (i) => N[i] || '';
     let name = t, names = {};
@@ -389,7 +393,7 @@
     } else if (!['start', 'bladeClash'].includes(t)) {
       return;
     }
-    post('/api/game', { name, data: names });
+    postMatch(name, names);
   }
 
   // 每秒送一次「還活著」，但只在遊戲更新有前進時送：遊戲丟例外或凍住時，伺服器會看到沉默超過 5 秒。
@@ -404,7 +408,7 @@
   setInterval(() => {
     if (!matchOn || !G || stopped || progress() === aliveSent) return;
     aliveSent = progress();
-    post('/api/game', { name: 'alive', data: {} });
+    postMatch('alive', {});
   }, 1000);
 
   // ---- 主持人表情與嘴型 ----
@@ -448,7 +452,7 @@
         break;
       }
       // 延後 0.7 秒才開始比賽：讓 B4 的台詞先開口，避免遊戲開場的重負載拖慢語音起播
-      case 'start_match': requestStart(); break;
+      case 'start_match': requestStart(d.match); break;
       case 'reload_game': if (stopped) break; if (PS) PS.newReload(); if (RG) RG.start(d.seq, d.fail); else reloadGame(d.seq, d.fail); break;
       case 'stop': doStop(); break;
       case 'takeover': if (PS) PS.cancel(); break;   // 導播接手：等待中的開賽作廢

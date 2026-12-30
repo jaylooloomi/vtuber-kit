@@ -6,10 +6,11 @@
 (function () {
   'use strict';
 
-  // deps.setTimer(f, ms) → id；deps.clearTimer(id)；deps.begin()：真正開賽；deps.blocked()：重開或閘門還擋著
+  // deps.setTimer(f, ms) → id；deps.clearTimer(id)；deps.begin(no)：真正開賽，no 是那次開賽指令帶的場次編號；deps.blocked()：重開或閘門還擋著
   function create(deps) {
     let wanted = false;     // 等待中的開賽
     let timer = null;       // 已排好的 700 毫秒計時
+    let no;                 // 最近一次開賽指令的場次編號
     let epoch = 0;          // 每次作廢就加一；計時器只認自己排好時的那一代
     let closed = false;     // 緊急停止後不再開賽（只有重新開頁才解除，頁面本身不會重新開）
     let dead = false;       // 重開失敗（伺服器回報或頁面模擬失敗）：在下一次 reload_game 之前不開賽；重開逾時伺服器不通知頁面，由等待中的開賽與 takeover 處理
@@ -25,15 +26,16 @@
         if (my !== epoch || closed) return;   // 已經作廢
         if (deps.blocked()) { wanted = true; return; }   // 重開又開始了：等放行再說
         wanted = false;
-        deps.begin();
+        deps.begin(no);
       }, 700);
     }
     function usable() { return !closed && !dead; }
 
     return {
       // 收到 start_match
-      request() {
+      request(n) {
         if (!usable()) return;
+        no = n;
         if (deps.blocked()) { wanted = true; return; }
         schedule();
       },

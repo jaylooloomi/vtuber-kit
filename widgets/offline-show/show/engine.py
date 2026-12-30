@@ -6,6 +6,8 @@
 - 所有 HTTP 或 CLI 指令都先過白名單，產生唯一回執，同 cmd_id 只執行一次。
 - 比賽進行到哪裡只有一個狀態（Show.stage），只由 _set_stage 改；規則表見 README「比賽狀態與交還」。
 - 每次進入等導播只喚醒一次（_enter_wait 是唯一入口）；喚醒指令以參數陣列執行，不經 shell，參數裡不放觀眾留言。
+- 握著 self.lock 時不做任何可能很慢的事：紀錄檔由背景執行緒寫（show/logfile.py），喚醒與提醒指令在自己的執行緒啟動（_launch）。
+- 程式自己停住的時間不算成對方沒有動靜：這類判斷一律用 _fair，不直接用 clock()。
 """
 import json
 import os
@@ -20,6 +22,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import script as S
+from .logfile import LogWriter
 
 REG = S.REGISTRY
 WHITELIST = {'take', 'renew', 'release', 'goto_cue', 'say', 'scene', 'reload_game', 'restart_show', 'stop'}
@@ -36,6 +39,8 @@ RELOAD_CAP = 2              # 同一段比賽自動重開的上限；第 3 次�
 DEFAULT_LINE_S = 4.0
 VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
 VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
+TICK_GAP_S = 1.0  # 兩次計時最多隔這麼久；更久就是程式自己停住了，多出來的時間不算成對方沒有動靜（見 _fair）
+LAUNCH_WAIT_S = 0.2   # 啟動喚醒或提醒指令時最多等結果這麼久；平常幾毫秒就好，更慢就不等，結果出來再補紀錄
 TICK_HALT_N = 5   # 計時連續失敗這麼多次就進安全畫面
 PLACEHOLDER = {'line': '（未設定台詞）', 'mood': 'calm'}   # 腳本漏寫突發事件台詞時才會出現
 EVENT_COOLDOWN_S = 8.0
@@ -100,9 +105,13 @@ class Show:
         self.wake_fn = wake or default_wake
         self.notify_fn = notify or default_notify
         self.ask = ask
-        self.log_path = Path(log_path) if log_path else None
         self.lock = threading.RLock()
-        self._file_lock = threading.Lock()   # show.jsonl 只在這裡寫，請求執行緒與引擎執行緒寫入不交錯
+        self._log_lock = threading.Lock()    # 決定紀錄的先後：events_log 與寫檔佇列在這裡一起放。裡面不做任何檔案動作
+        self._log_file = None
+        self.log_path = log_path             # 見下面的 property；之後改指到別的檔案也可以
+        self.tick_at = None                  # 上次計時的時刻
+        self.paused_s = 0.0                  # 程式自己停住、不計入「對方多久沒動靜」的累計秒數
+        self._paused_was = 0.0               # 上一次計時當時的 paused_s
         self._tick_errors = 0
         self._tick_err = None        # 正在連續發生的計時錯誤（同一種只記第一筆與判定那一筆）
         self._game_start_logged = False
@@ -128,8 +137,10 @@ class Show:
         # 這一場比賽：none 還沒開過／starting 已送開賽、未收到 start／playing 進行中／over 已分出勝負（有賽果）／lost 已作廢。只由 _set_stage 改
         self.stage = 'none'
         self.result = None            # 賽果；只有 over 時有值
-        self.last_event = 0.0         # 沉默計時的起點（最近一次 start 或 alive）
-        self.began = 0.0              # 等開賽計時的起點
+        self.last_event = 0.0         # 沉默計時的起點（最近一次 start 或 alive；_fair 時鐘）
+        self.began = 0.0              # 等開賽計時的起點（_fair 時鐘）
+        self.match_n = 0              # 第幾場：每次送 start_match 加一，頁面的比賽事件帶回同一個編號才採用
+        self._old_seen = set()        # 不是這一場的事件：同一場同一種只留一筆紀錄
         self._late_start = False      # 接手當下開賽已送出：晚到的 start 仍是這一場（重開、換頁、交還、停止後就不是了）
         self.follow = False           # 交還到進行中的比賽：台詞跟著比賽走（tenSeconds、matchEnd），到下一場或下次接手為止
         self.played = set()           # 這一場已播過的 cue（開賽時清掉）；結算句不重播、交還時找還沒播過的，都看它
@@ -142,6 +153,7 @@ class Show:
         self.seg_reloads = 0          # 同一段比賽已自動重開的次數（RELOAD_CAP）
         self.seg_cue = None           # 目前這一段比賽的開賽 cue；重開跳回同一個 cue 不算新的一段
         self.held = None
+        self._game_wait = None        # 正在等遊戲事件的 cue 與開始等的時候的 paused_s
         self.pending_game = None      # 等待中的遊戲觸發事件（例如 tenSeconds），由 on_game 的 cue 取用
         self.resume_cue = None        # goto_cue 設定的接回點；release 沒指定 --to 時用它
         self.budget = {'calls': 0, 'max': 1}
@@ -178,17 +190,66 @@ class Show:
 
     # ---------- 紀錄 ----------
     def _log(self, ev, **kv):
-        now = self.clock()
-        rec = {'t': round(now, 3), 'wall': time.strftime('%Y-%m-%dT%H:%M:%S'), 'kind': ev, **kv}
+        with self._log_lock:
+            self._log_lost()
+            return self._log_add(ev, **kv)
+
+    def _log_add(self, ev, **kv):
+        """呼叫端需持有 _log_lock。檔案由背景執行緒寫，這裡只排進佇列。"""
+        rec = {'t': round(self.clock(), 3), 'wall': time.strftime('%Y-%m-%dT%H:%M:%S'), 'kind': ev, **kv}
         self.events_log.append(rec)
         if len(self.events_log) > 5000:
             del self.events_log[:1000]
-        if self.log_path:
-            line = json.dumps(rec, ensure_ascii=False) + '\n'
-            with self._file_lock:
-                with self.log_path.open('a', encoding='utf-8') as f:
-                    f.write(line)
+        if self._log_file:
+            self._log_file.put(json.dumps(rec, ensure_ascii=False))
         return rec
+
+    def _log_lost(self):
+        """寫檔太慢、佇列滿過：有空位後補一筆寫明檔案裡少了幾筆。呼叫端需持有 _log_lock。"""
+        n = self._log_file.take_dropped() if self._log_file else 0
+        if n:
+            self._log_add('log_dropped', n=n, note='寫檔太慢，這之前有紀錄沒寫進檔案')
+
+    def _log_room(self):
+        with self._log_lock:
+            self._log_lost()
+
+    @property
+    def log_path(self):
+        return self._log_file.path if self._log_file else None
+
+    @log_path.setter
+    def log_path(self, path):
+        with self._log_lock:
+            old = self._log_file
+            self._log_file = LogWriter(Path(path) if isinstance(path, str) else path, on_room=self._log_room) if path else None
+        if old:
+            old.close()
+
+    def close_log(self, timeout=5.0):
+        """把還沒寫的紀錄寫完、關掉檔案，最多等 timeout 秒；回傳還有幾筆沒寫。不可以在持有 self.lock 時呼叫。"""
+        return self._log_file.close(timeout) if self._log_file else 0
+
+    # ---------- 程式自己停住的時間 ----------
+    def _fair(self, now):
+        """判斷「對方多久沒有動靜」用的時鐘：兩次計時之間超過 TICK_GAP_S 的部分不走。
+        程式停住時，頁面與值班的回報都卡在外面等，那段時間不能算成對方沒有動靜。
+        每次停頓最多只扣到剩 TICK_GAP_S，所以停頓再多次，時鐘仍會往前走，真的卡住一定偵測得到。"""
+        gap = now - self.tick_at if self.tick_at is not None else 0.0
+        return now - self.paused_s - max(0.0, gap - TICK_GAP_S)
+
+    def fair_now(self):
+        """給伺服器判斷播出頁多久沒心跳。"""
+        with self.lock:
+            return self._fair(self.clock())
+
+    def _count_pause(self, now):
+        self._paused_was = self.paused_s
+        gap = now - self.tick_at if self.tick_at is not None else 0.0
+        self.tick_at = now
+        if gap > TICK_GAP_S:
+            self.paused_s += gap - TICK_GAP_S
+            self._log('pause', gap_s=round(gap, 1), note='程式自己停住了，多出來的時間不算成對方沒有動靜')
 
     def _find_start_cursor(self):
         for i, cid in enumerate(self.order):
@@ -212,9 +273,9 @@ class Show:
         self.result = result if stage == 'over' else None
         self._late_start = why == 'take'
         if stage in ('starting', 'playing'):
-            self.last_event = now
+            self.last_event = self._fair(now)
         if stage == 'starting':
-            self.began = now
+            self.began = self._fair(now)
             self.played = set()
         if stage not in ('playing', 'over'):
             self.follow = False
@@ -241,7 +302,7 @@ class Show:
         if len(self.outbox) > 300:
             del self.outbox[:100]
         if timeout is not None:
-            self.waits[self.seq] = {'deadline': now + timeout, 'on_done': on_done, 'on_fail': on_fail, 'kind': kind}
+            self.waits[self.seq] = {'deadline': self._fair(now) + timeout, 'on_done': on_done, 'on_fail': on_fail, 'kind': kind}
         return self.seq
 
     def next_directives(self, after):
@@ -358,8 +419,9 @@ class Show:
                 self.seg_cue = cid
                 self.seg_reloads = 0
             self._game_start_logged = False   # 新的一場：下一次 start 才記一筆
-            self._send('start_match', now)
-            self._log('match_start', cue=cid)
+            self.match_n += 1
+            self._send('start_match', now, match=self.match_n)
+            self._log('match_start', cue=cid, match=self.match_n)
         self.played.add(cid)
         self._scene(cue.get('scene', 'main'), now)
         if cue.get('line') is not None:
@@ -420,7 +482,10 @@ class Show:
         ev = self.pending_game
         if ev is None or ev['name'] != cue['on_game']:
             # 交還到進行中的比賽：以比賽為準，一直等到事件（比賽卡住由沉默監看處理）
-            if self.show_time > cue['time'] + cue.get('by', S.DEFAULT_BY_S) and not (self.follow and self.stage == 'playing'):
+            if self._game_wait is None or self._game_wait[0] != cid:
+                self._game_wait = (cid, self._paused_was)
+            paused = self.paused_s - self._game_wait[1]      # 等的期間程式自己停住的時間不算：事件可能就卡在外面等
+            if self.show_time - paused > cue['time'] + cue.get('by', S.DEFAULT_BY_S) and not (self.follow and self.stage == 'playing'):
                 self.cursor += 1
                 self._log('cue_skipped', cue=cid, reason='等不到遊戲事件')
                 return True
@@ -456,7 +521,7 @@ class Show:
         self.cursor = self.order.index(cid)
         self.show_time = self.cues[cid]['time']
         self.speaking_until = 0.0
-        self.pending_game = None
+        self.pending_game = self._game_wait = None
 
     # ---------- 換播出頁 ----------
     def page_change(self, what, hidden=None):
@@ -533,10 +598,10 @@ class Show:
         if self.phase == 'running' and self.controller == 'program':
             off = now - self.air_at                        # 距離上次正常播出：反覆換頁時每一頁都重新給時限，這個不會重給
             if sw['claimed'] and self.page['hidden']:      # 新頁在背景：不算載入時限，照背景的規則
-                if max(now - self.page['since'], off) > self.wake_timeout:
+                if max(self._fair(now) - self.page['since'], off) > self.wake_timeout:
                     self._page_hidden_timeout(now)
                 return
-            sw['wait_s'] += dt
+            sw['wait_s'] += min(dt, TICK_GAP_S)
             if sw['wait_s'] > PAGE_LOAD_MAX_S or off > self.wake_timeout:
                 self._log('event', kind='page_load_timeout', n=sw['n'], claimed=sw['claimed'], off_air_s=round(off, 1))
                 self._enter_wait(now, 'page')
@@ -545,15 +610,17 @@ class Show:
             self._log('giveup_due', wait_s=self.wake_timeout)
 
     def _page_hidden_timeout(self, now):
-        self._log('event', kind='page_hidden_timeout', hidden_s=round(now - self.page['since'], 1))
+        self._log('event', kind='page_hidden_timeout', hidden_s=round(self._fair(now) - self.page['since'], 1))
         self._enter_wait(now, 'hidden')
 
     # ---------- 時間推進 ----------
     def tick(self):
         """計時推進。單次例外只留紀錄；連續 TICK_HALT_N 次失敗就進安全畫面、等導播，不默默停住。"""
         with self.lock:
+            now = self.clock()
+            self._count_pause(now)
             try:
-                self._tick_inner(self.clock())
+                self._tick_inner(now)
                 self._tick_errors, self._tick_err = 0, None
             except Exception as e:
                 name = type(e).__name__
@@ -594,13 +661,13 @@ class Show:
             self._emit_due(now)
             if self.page['hidden'] and self.phase == 'running' and self._match_on():
                 # 播出頁在背景：不算沉默、不重開；背景超過導播逾時（wake_timeout）才交給導播
-                if now - self.page['since'] > self.wake_timeout:
+                if self._fair(now) - self.page['since'] > self.wake_timeout:
                     self._page_hidden_timeout(now)
             elif self.phase == 'running' and self.stage == 'starting':
-                if now - self.began > START_WAIT_S:
+                if self._fair(now) - self.began > START_WAIT_S:
                     self._start_stall(now)
             elif self.phase == 'running' and self.stage == 'playing':
-                if now - self.last_event > self.sud.get('game_stall', {}).get('stall_s', 5):
+                if self._fair(now) - self.last_event > self.sud.get('game_stall', {}).get('stall_s', 5):
                     self._start_stall(now)
         if self._on_air():
             self.air_at = now
@@ -624,9 +691,9 @@ class Show:
         if self.controller == 'director' or self.phase != 'waiting_director':
             self.wake_pending = None   # 導播已接手，或事件已結束
             return
-        w = self.watch
-        gone = w is None or (w['state'] == 'standby' and now - w['last'] > WATCH_STALE_S)
-        if gone or now - wp['since'] >= WATCH_TAKE_S:
+        w, fair = self.watch, self._fair(now)
+        gone = w is None or (w['state'] == 'standby' and fair - w['last'] > WATCH_STALE_S)
+        if gone or fair - wp['since'] >= WATCH_TAKE_S:
             self._external_wake(wp['event'], now)
 
     # ---------- 突發事件：觀眾提問 ----------
@@ -648,7 +715,7 @@ class Show:
             q = self.sud.get('viewer_question', {})
             timeout = q.get('timeout_s', 3)
             held = {'kind': 'question', 'event': event_id, 'stage': 'ack', 'until': now + q.get('ack_s', 2.5),
-                    'deadline': now + timeout, 'answer': None, 'answer_done': False, 'ref': None}
+                    'deadline': self._fair(now) + timeout, 'answer': None, 'answer_done': False, 'ref': None}
             self.held = held
             self.phase = 'held'
             ack = q.get('ack', PLACEHOLDER)
@@ -672,13 +739,14 @@ class Show:
                 ans = self.ask(text, timeout)
             except Exception as e:  # 逾時、斷線、壞掉都走備援
                 self._log('model_error', event_id=held['event'], err=type(e).__name__)
+            back = self.clock()
             sec = round(time.monotonic() - t0, 2)
             self._log('model_done', event_id=held['event'], sec=sec, ok=ans is not None, limit_s=timeout)
             with self.lock:
                 if self.held is held:
                     held['answer'] = ans
                     held['answer_done'] = True
-                    held['answer_at'] = self.clock()     # 3 秒限時以「回來的時間」判斷，不是以接話句播完的時間
+                    held['answer_at'] = self._fair(back)     # 3 秒限時以「回來的時間」判斷，不是以接話句播完的時間
         threading.Thread(target=run, daemon=True).start()
 
     def _fallback_line(self, kind, key):
@@ -712,7 +780,7 @@ class Show:
         if h['kind'] == 'question':
             if h['stage'] == 'ack' and now >= h['until']:
                 h['stage'] = 'answer'
-            if h['stage'] == 'answer' and (h['answer_done'] or now >= h['deadline']):
+            if h['stage'] == 'answer' and (h['answer_done'] or self._fair(now) >= h['deadline']):
                 on_time = h['answer_done'] and h.get('answer_at', float('inf')) <= h['deadline']
                 ans = h['answer'] if on_time else None
                 if ans is None:
@@ -730,7 +798,7 @@ class Show:
         elif h['kind'] == 'stall':
             if h['stage'] == 'f1' and self.page['hidden']:
                 # 還沒送出重開就切到背景：背景期間不送重開，回前景再送；背景超過導播逾時就交給導播
-                if now - self.page['since'] > self.wake_timeout:
+                if self._fair(now) - self.page['since'] > self.wake_timeout:
                     self._page_hidden_timeout(now)
                 return
             if h['stage'] == 'f1' and now >= h['until']:
@@ -826,27 +894,51 @@ class Show:
 
     def _watch_present(self, now):
         w = self.watch
-        return bool(w and w['state'] == 'standby' and now - w['last'] <= WATCH_STALE_S)
+        return bool(w and w['state'] == 'standby' and self._fair(now) - w['last'] <= WATCH_STALE_S)
 
     def _wake(self, event_id, now):
         """只由 _enter_wait 呼叫，一次等待一次。有人值班就交給值班（watch 結束＝通知導播）；沒人值班就直接叫外部喚醒。"""
         if self._watch_present(now):
-            self.wake_pending = {'event': event_id, 'since': now}
+            self.wake_pending = {'event': event_id, 'since': self._fair(now)}
             self._log('wake', event_id=event_id, sent=True, method='watch',
                       note='值班中，等導播接手；20 秒內沒人接手才叫外部喚醒')
             return
         self._external_wake(event_id, now)
 
     def _external_wake(self, event_id, now):
-        ok = self.wake_fn(event_id)
         self.wake_pending = None
-        self._log('wake', event_id=event_id, sent=bool(ok), method='external',
-                  note='' if ok else '未設定喚醒指令，照備援流程走')
+        self._launch(self.wake_fn, event_id, lambda ok: self._log(
+            'wake', event_id=event_id, sent=ok, method='external', note='' if ok else '未設定喚醒指令，照備援流程走'))
+
+    def _launch(self, fn, event_id, record):
+        """啟動外部指令（喚醒、提醒）：每次一條執行緒，啟動再慢也不會佔住節目的鎖。結果由 record(有沒有送出) 記錄，只記一次。
+        平常幾毫秒就有結果，等到了就在這裡記，紀錄順序和直接呼叫相同；超過 LAUNCH_WAIT_S 不等，由那條執行緒之後補記。"""
+        lk, done, st = threading.Lock(), threading.Event(), {'ok': None, 'left': False}   # left：這裡不等了，由那條執行緒記錄
+
+        def run():
+            try:
+                ok = bool(fn(event_id))
+            except Exception as e:  # noqa: BLE001  喚醒失敗就照備援流程走，不可以影響節目
+                ok = False
+                self._log('launch_error', event_id=event_id, err=type(e).__name__)
+            with lk:
+                st['ok'], left = ok, st['left']
+            done.set()
+            if left:
+                record(ok)
+        threading.Thread(target=run, daemon=True).start()
+        done.wait(LAUNCH_WAIT_S)
+        with lk:
+            st['left'] = st['ok'] is None
+        if st['left']:
+            self._log('launch_slow', event_id=event_id, note='外部指令還沒啟動完，節目不等它')
+        else:
+            record(st['ok'])
 
     def _set_page_hidden(self, hidden, now):
         """播出頁背景狀態的唯一入口（頁面事件與心跳都走這裡）。背景開始：通知導播一次；回到前景：沉默與開賽等待都從零重算。"""
         if hidden and not self.page['hidden']:
-            self.page.update(hidden=True, since=now)
+            self.page.update(hidden=True, since=self._fair(now))
             self.page['n'] += 1
             self._log('page_hidden', n=self.page['n'])
             eid = f"background-{self.page['n']}"
@@ -854,13 +946,12 @@ class Show:
                 self._log('page_hidden_quiet', n=self.page['n'], note='已停止，背景不再提醒導播')
             else:
                 # 只提醒、不喚醒：提醒走 notify 指令（沒設定就只記錄），不會讓導播接手；值班從 /api/state 的 page 看到背景
-                ok = self.notify_fn(eid)
-                self._log('notify', event_id=eid, sent=bool(ok), method='notify',
-                          note='播出頁在背景：只提醒，不切場景、不重開、不接手')
+                self._launch(self.notify_fn, eid, lambda ok: self._log(
+                    'notify', event_id=eid, sent=ok, method='notify', note='播出頁在背景：只提醒，不切場景、不重開、不接手'))
         elif not hidden and self.page['hidden']:
             self.page.update(hidden=False, since=None)
             if self._match_on():
-                self.last_event = self.began = now   # 沉默與等開賽的計時都從回到前景重算
+                self.last_event = self.began = self._fair(now)   # 沉默與等開賽的計時都從回到前景重算
             self._log('page_visible', n=self.page['n'])
 
     def heartbeat(self, hidden=None):
@@ -876,7 +967,7 @@ class Show:
         with self.lock:
             if state not in ('standby', 'notified'):
                 return {'ok': False, 'reason': 'state'}
-            self.watch = {'state': state, 'last': self.clock(), 'event': event}
+            self.watch = {'state': state, 'last': self._fair(self.clock()), 'event': event}
             return {'ok': True}
 
     def _giveup(self, now):
@@ -913,13 +1004,14 @@ class Show:
 
     # ---------- 等待與逾時 ----------
     def _expire_waits(self, now):
-        for seq in [s for s, w in self.waits.items() if now >= w['deadline']]:
+        fair = self._fair(now)        # 回執可能正卡在外面等：程式自己停住的時間不算
+        for seq in [s for s, w in self.waits.items() if fair >= w['deadline']]:
             w = self.waits.pop(seq)
             self._log('timeout', seq=seq, kind=w['kind'])
             if w['on_fail']:
                 w['on_fail']('逾時')
         for c in self.commands.values():
-            if c['status'] == 'accepted' and now - c['_t'] >= self.cmd_timeout:
+            if c['status'] == 'accepted' and fair - c['_t'] >= self.cmd_timeout:
                 c['status'] = 'failed'
                 c['reason'] = '逾時'
                 self._log('cmd', cmd_id=c['cmd_id'], status='failed', reason='逾時')
@@ -961,7 +1053,7 @@ class Show:
             if cmd_id in self.commands:
                 self._log('cmd', cmd_id=cmd_id, cmd=cmd, status='skipped', reason='重複指令')
                 return {**self._public(self.commands[cmd_id]), 'status': 'skipped', 'reason': '重複指令'}
-            rec = {'cmd_id': cmd_id, 'cmd': cmd, 'status': 'accepted', 'reason': '', '_t': now}
+            rec = {'cmd_id': cmd_id, 'cmd': cmd, 'status': 'accepted', 'reason': '', '_t': self._fair(now)}
             self.commands[cmd_id] = rec
             if cmd == 'stop':
                 self._stop(now, payload.get('by'))
@@ -1044,10 +1136,10 @@ class Show:
         self.phase = 'running'
         self.held = None
         # 計時一律從交還重算：沉默、背景 120 秒、等新頁 30 秒、距離上次正常播出、連續計時失敗
-        self.last_event = self.air_at = now
+        self.last_event, self.air_at = self._fair(now), now
         self._tick_errors, self._tick_err = 0, None
         if self.page['hidden']:
-            self.page['since'] = now
+            self.page['since'] = self._fair(now)
         if self.swap is not None:
             self.swap['wait_s'] = 0.0
         self.scene = None
@@ -1076,10 +1168,18 @@ class Show:
                 return i, ''
             self._lose_match(now, 'release')
             return self.start_cursor, f'（目前的頁面沒有進行中的比賽，{name} 在開賽點之後、片尾之前，改從開賽點接回）'
+        note = self._again_note() if i <= self.start_cursor else ''
         if self.stage == 'over' and i <= self.start_cursor:  # 導播明確要重打：賽果作廢
             self._set_stage('lost', now, 'release')
         self._lose_match(now, 'release')                     # 開賽點或之前、片尾：進行中的那一場放棄
-        return i, ''
+        return i, note
+
+    def _again_note(self):
+        """交還到開賽點或之前：目前這一場（進行中、剛開賽就被接手、或已有賽果）會放棄重打，回執要寫明。早就作廢的不用再說。"""
+        start = self.order[self.start_cursor]
+        if not self.cues[start].get('start_match') or not (self.stage in ('starting', 'playing', 'over') or self._late_start):
+            return ''
+        return f'（這一場會放棄{"，賽果作廢" if self.stage == "over" else ""}，從 {start} 重新開賽）'
 
     def _director_cmd(self, rec, payload, now):
         cmd = rec['cmd']
@@ -1132,6 +1232,8 @@ class Show:
             self.played = set()
             self.seg_cue, self.seg_reloads = None, 0
             self.phase = 'director'
+            name, self.scene = self.scene or 'main', None
+            self._scene(name, now)        # 場景不變，但馬上收起舊比賽、關掉遊戲聲（game='off'），不等交還
             rec.update(status='done', reason=f'回到開頭（仍由導播控制，release 沒有指定位置就從第一句 {self.order[0]} 開始）')
         self._log('cmd', cmd_id=rec['cmd_id'], cmd=cmd, status=rec['status'], reason=rec['reason'])
         return self._public(rec)
@@ -1162,16 +1264,19 @@ class Show:
         'leadChange': 'lead_change',   # 播出頁比較分數算出來的（遊戲本身不發這個事件）
     }
 
-    def game_event(self, name, data=None):
+    def game_event(self, name, data=None, match=None):
+        """match：事件發生時頁面在跑第幾場（player.js 每個比賽事件都帶）。不是目前這一場的不採用；沒帶編號就照比賽狀態判斷。"""
         with self.lock:
             now = self.clock()
             data = data or {}
             if self.swap is not None and name not in ('hidden', 'visible', 'reloadGate'):
                 return {'ok': True, 'ignored': True}   # 等播出頁期間還沒有比賽，頁面的遊戲事件都不採用
+            if match is not None and match != self.match_n and name not in ('hidden', 'visible', 'reloadGate'):
+                return self._game_old(name, match)     # 同一頁重打：上一場的倒數、賽果可能這時才到
             # 卡住的判斷只看「畫面有前進」（alive，見 web/gameprogress.js）：遊戲的其他事件（吃到、撞牆…）
             # 在畫面凍住、只有更新還在跑時也會出現，不能用來延長沉默時間
             if self._match_on() and name == 'alive':
-                self.last_event = now
+                self.last_event = self._fair(now)
             if name in ('hidden', 'visible'):   # 播出頁切換背景／前景（頁面事件；心跳也會帶同樣的狀態，見 heartbeat）
                 self._set_page_hidden(name == 'hidden', now)
                 return {'ok': True}
@@ -1247,6 +1352,13 @@ class Show:
         self._log('game_ignored', event=name, stage=self.stage)
         return {'ok': True, 'ignored': True}
 
+    def _game_old(self, name, match):
+        key = (match if isinstance(match, int) else None, name)
+        if key not in self._old_seen:
+            self._old_seen.add(key)
+            self._log('game_ignored', event=name, stage=self.stage, match=key[0], now=self.match_n, reason='不是目前這一場')
+        return {'ok': True, 'ignored': True}
+
     # ---------- 模擬注入（只給測試與彩排，由 server 的 --sim 旗標開放）----------
     def set_fault(self, **kv):
         with self.lock:
@@ -1268,13 +1380,14 @@ class Show:
                 'lease': ({'holder': self.lease['holder'], 'expires_in': round(self.lease['expires'] - now, 1)} if self.lease else None),
                 'budget': dict(self.budget),
                 'match': {'stage': self.stage, 'active': self._match_on(), 'result': self.result,
-                          'silent_s': round(now - self.last_event, 1) if self._match_on() else None},
+                          'silent_s': round(self._fair(now) - self.last_event, 1) if self._match_on() else None},
                 'disabled_props': sorted(self.disabled_props),
                 'fault': dict(self.fault),
+                'log': self._log_file.status() if self._log_file else None,   # ok=False：紀錄檔寫不進去或跟不上；節目照演
                 'start_cue': self.order[self.start_cursor],
                 'director_event': self.director_event,
                 'wake_pending': self.wake_pending['event'] if self.wake_pending else None,
-                'watch': ({'state': self.watch['state'], 'age_s': round(now - self.watch['last'], 1)} if self.watch else None),
+                'watch': ({'state': self.watch['state'], 'age_s': round(self._fair(now) - self.watch['last'], 1)} if self.watch else None),
                 # waiting：在等播出頁（節目時間停住）；loaded：目前的播出頁已載入完成（recover 重試前會看）
                 'page': {'hidden': self.page['hidden'], 'n': self.page['n'], 'loaded': self.page['loaded'],
                          'waiting': self.swap is not None, 'swaps': self.page['swaps']},

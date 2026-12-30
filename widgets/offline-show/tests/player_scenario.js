@@ -270,6 +270,42 @@ const cases = {
     await scene({ scene: 'main', title: 'over', game: 'result' }); assert(!on(), '新的遊戲文件只有選單');
     assert.strictEqual(a.els.tsub.textContent, '比賽結束');
   },
+  '場次編號：同一頁重打，換場前後的比賽事件各帶自己那一場的編號': async () => {
+    const w = world(); const a = openPage(w); await flush(); a.gameLoad(); a.hostLoad(); await w.run(1000);
+    const G = () => a.els.game.contentWindow.__APEX__, P = () => G().game.players;
+    const play = w.later(() => { G().game.update(0, 0.05); G().world.render(); }, 50, true);
+    const sent = (from) => w.posts.filter((p) => p.path === '/api/game' && p.t >= from && !['hidden', 'visible', 'reloadGate'].includes(p.name));
+    const all = () => { G().game.onEvent('tenSeconds', {}); G().game.onEvent('eat', { playerId: 0, combo: 9 }); };
+    w.send('scene', { scene: 'main' }); w.send('start_match', { match: 7 }); await w.run(2500); all();
+    P()[0].score = 500; await w.run(1200); P()[1].score = 2000; await w.run(1200);
+    const first = sent(0);
+    for (const n of ['start', 'alive', 'tenSeconds', 'eat_streak', 'leadChange']) assert(first.some((p) => p.name === n), '沒有送 ' + n);
+    assert(first.every((p) => p.match === 7), JSON.stringify(first.map((p) => [p.name, p.match])));
+    // 重打：新的開賽指令已到、還在等 700 毫秒，舊的一場還在跑
+    w.send('start_match', { match: 8 }); await w.run(400); assert.strictEqual(a.begun, 1);
+    const t = w.t; all(); G().game.onEvent('matchEnd', { winner: 0 }); await flush();
+    assert.deepStrictEqual(sent(t).filter((p) => p.name !== 'alive').map((p) => [p.name, p.match]), [['tenSeconds', 7], ['eat_streak', 7], ['matchEnd', 7]]);
+    await w.run(600); assert.strictEqual(a.begun, 2);
+    const t2 = a.begunAt; await w.run(1500); all(); G().game.onEvent('matchEnd', { winner: 1 }); await flush();
+    const second = sent(t2); assert(second.some((p) => p.name === 'alive') && second.some((p) => p.name === 'matchEnd'));
+    assert(second.every((p) => p.match === 8), JSON.stringify(second.map((p) => [p.name, p.match])));
+    w.clear(play);
+  },
+  '場次編號：重開等待中的開賽、露出逾時都帶新的一場；換了遊戲文件、還沒開賽是 0': async () => {
+    const w = world(); const { a } = await inMatch(w);
+    w.send('reload_game', { fail: false }); w.send('start_match', { match: 3 }); await w.run(600);
+    const t = w.t; a.gameLoad(); a.els.game.contentWindow.__APEX__.game.onEvent('tenSeconds', {}); await flush();
+    assert.deepStrictEqual(w.posts.filter((p) => p.t >= t && p.name === 'tenSeconds').map((p) => p.match), [0]);
+    a.els.game.contentWindow.document.getElementById = (id) => (id === 'menu' ? { classList: { contains: () => false } } : null);
+    await w.run(6000);
+    assert.deepStrictEqual(w.posts.filter((p) => p.t >= t && ['start', 'revealTimeout'].includes(p.name)).map((p) => [p.name, p.match]), [['start', 3], ['revealTimeout', 3]]);
+  },
+  '從頭開始：伺服器說不露出，舊比賽馬上收起、遊戲沒有聲音': async () => {
+    const w = world(); const { a, on, scene } = await inMatch(w);
+    assert.strictEqual(a.audio().gameAudible, true);
+    await scene({ scene: 'main', title: 'soon', game: 'off' });
+    assert(!on()); assert.strictEqual(a.audio().gameAudible, false); assert.strictEqual(a.els.tsub.textContent, '比賽即將開始');
+  },
   '每個請求都帶遞增的順序編號': async () => {
     const w = world();
     openPage(w); await flush(); await w.run(3000);

@@ -49,6 +49,12 @@ def spawn(cmd, **kw):
 
 def stop(proc, tmp=None):
     """關掉自己開的子行程；tmp 是這次測試自己建的暫存資料夾。"""
+    if proc.stdin:            # server.py --stop-on-stdin-close：先請它收尾（紀錄寫完），再等它結束
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            pass
     if proc.poll() is None:
         proc.terminate()
         try:

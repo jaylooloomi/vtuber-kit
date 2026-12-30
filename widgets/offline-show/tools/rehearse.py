@@ -36,6 +36,7 @@ END_HOLD_S = 1.0                                  # 節目結束後再錄這麼�
 END_PHASES = ('end', 'cut', 'guard', 'error', 'blocked')   # guard：語音播完的保險時間到（onended 沒來），與 cut 一樣以紀錄時間計長度
 CAPTURE_FPS = 50        # 成品 mp4 的固定影格率（錄影的影格時間照原樣補進這個格子，約 20 毫秒一格）
 CAPTURE_TOL_S = 1.0     # 成品長度與實際錄影時間相差超過這麼多，就不可信，不產出 mp4
+SERVER_STOP_S = 25     # 請伺服器收尾後最多等這麼久（伺服器自己最多等紀錄寫完 15 秒）
 LEAD_S = 0.3            # 開演前保留這麼久（之前的部分裁掉）
 CODEC_MIME = {'vp8': 'video/webm;codecs=vp8,opus', 'h264': 'video/mp4;codecs=avc1.42E01E,mp4a.40.2'}
 
@@ -323,7 +324,7 @@ def run(a):
     out.mkdir(parents=True, exist_ok=True)
     log = out / 'show.jsonl'
     log.unlink(missing_ok=True)
-    cmd = [sys.executable, str(HERE / 'server.py'), '--port', str(port), '--script', a.script, '--log', str(log), '--voice']
+    cmd = [sys.executable, str(HERE / 'server.py'), '--port', str(port), '--script', a.script, '--log', str(log), '--voice', '--stop-on-stdin-close']
     if a.sim: cmd.append('--sim')
     if a.fake_model: cmd.append('--fake-model')
     if a.model_session: cmd.append('--model-session')   # 只有 (b) 才啟動常駐真模型；(a) 不帶
@@ -332,7 +333,7 @@ def run(a):
         env['OFFLINE_SHOW_WAKE_CMD'] = a.wake_cmd           # (c-dry) 假導播：JSON 陣列，不經 shell
         env['OFFLINE_SHOW_DIRECTOR_LOG'] = str(out / 'fake-director.log')
     (out / 'lease.json').unlink(missing_ok=True)
-    srv = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    srv = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for _ in range(100):
         try:
             api(port, 'GET', '/api/state'); break
@@ -574,11 +575,14 @@ def run(a):
             webm.unlink()   # 環境不合格：未錄影，不留空的錄影檔
         if standby_proc is not None and standby_proc.poll() is None:
             standby_proc.terminate()
-        srv.terminate()
+        srv.stdin.close()          # 請伺服器把紀錄寫完再離開；terminate() 在 Windows 是直接砍掉，還沒寫的會遺失
         try:
-            srv.wait(timeout=5)
+            srv.wait(timeout=SERVER_STOP_S)
         except subprocess.TimeoutExpired:
             srv.kill()
+            srv.wait(timeout=5)
+            result['server_killed'] = True
+        result['server_exit'] = srv.returncode
         time.sleep(0.2)
     # 開錄前就不合格時還沒有任何紀錄（show.jsonl 不存在）：照空紀錄處理，結果仍寫入 result.json
     logs, bad_lines = read_show_log(log) if log.exists() else ([], 0)

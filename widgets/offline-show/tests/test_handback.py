@@ -1,5 +1,6 @@
 """導播交還控制權（規則表見 README「比賽狀態與交還」）：表上每一格至少一項；交還後再壞掉、換頁、逾時；
 台詞跟上比賽；結算依保留的賽果接回；場景指令要不要露出遊戲。假時鐘、假播出頁（fakepage.py），不開瀏覽器。"""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -49,6 +50,17 @@ def start_count(s):
 class ScriptOk(unittest.TestCase):
     def test_synthetic_script_is_valid(self):
         self.assertEqual(S.validate(script()), [])
+
+    def test_lines_that_wait_for_the_match_must_come_after_the_start_point(self):
+        """開賽點之前（含開賽那句自己）等賽果或比賽事件：比賽還沒開始，永遠等不到。訊息要說是哪一句。"""
+        for i, key, val, what in ((1, 'needs', 'match_result', '賽果'), (2, 'needs', 'match_result', '賽果'),
+                                  (0, 'on_game', 'tenSeconds', '比賽事件'), (2, 'on_game', 'tenSeconds', '比賽事件')):
+            with self.subTest(i=i, key=key):
+                d = script(); d['cues'][i][key] = val; cid = d['cues'][i]['id']
+                bad = [e for e in S.validate(d) if '開賽點 M0 之後' in e]
+                self.assertEqual(len(bad), 1, S.validate(d)); self.assertIn(f'cue {cid}: 等{what}', bad[0])
+        for f in (HERE / 'examples').glob('*.json'):
+            self.assertEqual(S.validate(json.loads(f.read_text(encoding='utf-8'))), [], f.name)
 
     def test_result_lines_need_a_start_point(self):
         d = script()
@@ -191,11 +203,23 @@ class ReleaseTable(unittest.TestCase):
                 with self.subTest(to=to, stage=name):
                     s = make(); s.cmd('take') if s.show.controller != 'director' else None
                     n = start_count(s); t = s.clock.t
-                    self.assertEqual(self.release(s, to)['reason'], f'從 {to} 接回')
+                    note = {'playing': '（這一場會放棄，從 M0 重新開賽）', 'over': '（這一場會放棄，賽果作廢，從 M0 重新開賽）'}.get(name, '')
+                    self.assertEqual(self.release(s, to)['reason'], f'從 {to} 接回{note}')
                     self.assertEqual((s.show.stage, s.show.result), ('none' if name == 'none' else 'lost', None))
                     s.until(lambda: s.show.phase == 'ending')
                     self.assertEqual(start_count(s), n + 1)
                     self.assertEqual(s.said(t).count('RR'), 1)
+
+    def test_receipt_says_the_match_is_given_up_when_the_safe_line_is_before_the_start(self):
+        """比賽已在進行，但安全句還在開賽前：沒指定位置交還也會重打，回執要說。"""
+        s = playing(10); self.assertEqual(s.show.last_safe, 'A1'); s.cmd('take'); s.step(1)
+        self.assertEqual(self.release(s)['reason'], '從 A1 接回（這一場會放棄，從 M0 重新開賽）')
+        self.assertEqual(s.logs('cmd')[-1]['reason'], '從 A1 接回（這一場會放棄，從 M0 重新開賽）')
+        s.until(lambda: s.show.phase == 'ending'); self.assertEqual(start_count(s), 2)
+
+    def test_receipt_when_taken_right_at_the_start(self):
+        s = starting(); s.cmd('take')
+        self.assertEqual(self.release(s, 'A2')['reason'], '從 A2 接回（這一場會放棄，從 M0 重新開賽）')
 
     def test_replayed_match_tells_its_settlement_again(self):
         s = over(); s.until(lambda: 'R1b' in s.said()); s.cmd('take'); t = s.clock.t + 0.01; self.release(s, 'M0')
@@ -210,6 +234,17 @@ class ReleaseTable(unittest.TestCase):
     def test_not_started_yet_stays_none(self):
         s = new(1); s.cmd('take'); self.release(s)
         self.assertEqual(s.show.stage, 'none')
+
+    def test_restart_show_hides_the_old_match_at_once(self):
+        """不等交還：馬上收起舊比賽畫面、關掉遊戲聲（頁面收到 game='off'）。"""
+        for name, make in (('playing', playing), ('over', over)):
+            with self.subTest(stage=name):
+                s = make(); s.cmd('take'); s.cmd('scene', scene='main'); s.step(1); self.assertTrue(s.page.shown)
+                t = s.clock.t; s.cmd('restart_show'); s.step(0.2)
+                self.assertFalse(s.page.shown); self.assertEqual(s.show.controller, 'director')
+                self.assertEqual([(d['scene'], d['game'], d['title']) for d in s.got('scene', t)], [('main', 'off', 'soon')])
+                s.step(20); self.assertFalse(s.page.shown, '交還前也不會再露出')
+                self.release(s); s.until(lambda: s.show.phase == 'ending'); self.assertEqual(start_count(s), 2)
 
     def test_restart_show_begins_from_the_first_line(self):
         s = over(); s.step(6); s.cmd('take'); s.show.seg_reloads = 2

@@ -17,6 +17,7 @@
   python control.py sim-fault --game-freeze --reload-fail     # 清除：sim-fault --clear
 """
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -82,11 +83,16 @@ def send(cmd, cmd_id=None, **fields):
 
 # ---------- 值班：watch 與 recover ----------
 WATCH_EXIT = {'waiting_director': 0, 'ended': 2, 'stopped': 3, 'timeout': 4, 'unreachable': 5}
+WATCH_LOST_S = 15.0        # 連上過之後連續讀不到狀態這麼久才結束；中間恢復就繼續值班
+WATCH_REFUSED_S = 5.0      # 一直是連線被拒（那個埠沒有程式在聽，伺服器真的不在）就不用等那麼久
 WATCH_CONNECT_S = float(os.environ.get('OFFLINE_SHOW_WATCH_CONNECT_S') or 120)   # 伺服器尚未啟動時最多等這麼久（測試可縮短）
 RELATED = ('event', 'wake', 'reload', 'reload_game', 'cmd', 'handover', 'giveup', 'question',
            'match_end', 'ending', 'stop', 'scene')
 KEEP_FIELDS = ('t', 'kind', 'event_id', 'event', 'status', 'reason', 'cmd', 'result', 'method', 'sent', 'scene', 'cue',
                'kind_detail', 'note', 'count')
+
+
+_last_try = {'refused': False}   # 最近一次 try_req 失敗是不是連線被拒
 
 
 def try_req(method, path, body=None, timeout=5):
@@ -99,7 +105,8 @@ def try_req(method, path, body=None, timeout=5):
             r.add_header('Content-Type', 'application/json; charset=utf-8')
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             return json.loads(resp.read().decode('utf-8'))
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+        _last_try['refused'] = isinstance(getattr(e, 'reason', e), ConnectionRefusedError)
         return None
 
 
@@ -118,14 +125,26 @@ def cmd_watch(timeout):
     seen = False
     bg_n = None   # 已回報過的背景段（page.n）
     gone_n = None   # 已回報過的換頁（page.swaps）
+    lost_at = refused_at = None   # 從什麼時候開始連續讀不到、連續被拒
     while True:
+        t_try = time.time()
         st = try_req('GET', '/api/state')
         now = time.time()
         if st is None:
             if not seen and now - start < WATCH_CONNECT_S:
                 time.sleep(0.5); continue
-            return _watch_exit('unreachable', f'伺服器連不上（{"已連上過" if seen else "等了 120 秒仍未啟動"}）')
-        seen = True
+            if not seen:
+                return _watch_exit('unreachable', f'伺服器連不上（等了 {WATCH_CONNECT_S:g} 秒仍未啟動）')
+            lost_at = t_try if lost_at is None else lost_at
+            refused_at = (t_try if refused_at is None else refused_at) if _last_try['refused'] else None
+            if refused_at is not None and now - refused_at >= WATCH_REFUSED_S:
+                return _watch_exit('unreachable', f'伺服器連不上（已連上過，連線被拒 {now - refused_at:.0f} 秒，程式不在了）')
+            if now - lost_at >= WATCH_LOST_S:
+                return _watch_exit('unreachable', f'伺服器連不上（已連上過，連續 {now - lost_at:.0f} 秒讀不到狀態）')
+            if now - start >= timeout:
+                return _watch_exit('timeout', f'逾時（{timeout} 秒內沒有需要導播的事件；最後讀不到狀態）')
+            time.sleep(0.5); continue
+        seen, lost_at, refused_at = True, None, None
         try_req('POST', '/api/watch', {'state': 'standby'})   # 值班登記（心跳）
         phase = st.get('phase')
         page = st.get('page') or {}

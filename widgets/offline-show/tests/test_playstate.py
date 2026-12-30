@@ -135,7 +135,7 @@ class WiringTests(unittest.TestCase):
     def test_start_handled_by_playstate(self):
         self.assertNotIn('startWanted', self.js)
         self.assertNotIn('maybeStart', self.js)
-        self.assertIn('PS.request()', self.js)
+        self.assertIn('PS.request(no)', self.js)
         self.assertIn('PS.ready()', self.js)
 
     def test_cancel_points_wired(self):

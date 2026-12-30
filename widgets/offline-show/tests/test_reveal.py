@@ -24,7 +24,7 @@ class RevealWiringTests(unittest.TestCase):
         self.css = (HERE / 'web' / 'player.css').read_text(encoding='utf-8')
 
     def test_begin_does_not_reveal_directly(self):
-        begin = block(self.js, '  function begin() {')
+        begin = block(self.js, '  function begin(no) {')
         self.assertNotIn("classList.add('game-on')", begin)
         self.assertIn('revealWhenPainted();', begin)
 
@@ -38,7 +38,7 @@ class RevealWiringTests(unittest.TestCase):
 
     def test_timeout_posts_event_and_never_reveals_menu(self):
         body = block(self.js, 'function revealWhenPainted')
-        self.assertIn("name: 'revealTimeout'", body)
+        self.assertIn("postMatch('revealTimeout'", body)
         self.assertIn('MENU_WAIT_MAX_S', body)
         timeout = body[body.index('MENU_WAIT_MAX_S'):]
         timeout = timeout[:timeout.index('requestAnimationFrame(wait)')]

@@ -49,12 +49,30 @@ class FakePage:
         self.frozen = self.hidden = False
         self.reload_ok, self.reload_s, self.reload_ack = True, 2.0, True
         self.starts = 0
+        self.blocked, self.waiting = False, []  # blocked：伺服器停住，頁面送出的請求都卡在外面（waiting），也收不到指令
+        self.late_s, self.mail = 0.0, []        # late_s：倒數與賽果晚這麼多秒才到伺服器（mail：還在路上的）
+        self.pick = None                        # 每一場開始時決定勝方與分差；None＝每場都用上面給的
+        self.ok_s = 0.0                         # 這一場正常前進了多久（凍住、背景、新的一場都從零重算）
         self._fresh()
+
+    def _call(self, fn, *a, **kw):
+        if self.blocked:
+            self.waiting.append((fn, a, kw))
+        else:
+            fn(*a, **kw)
+
+    def deliver(self):
+        """伺服器恢復了：卡在外面的請求依序送達。"""
+        q, self.waiting = self.waiting, []
+        for fn, a, kw in q:
+            fn(*a, **kw)
 
     def _fresh(self):
         self.after, self.loaded, self.load_at, self.stopped = 0, True, None, False
         self.match, self.begun, self.shown, self.scene, self.title = None, False, False, 'safe', None
         self.start_at, self.wanted, self.reload, self.alive_at = None, False, None, 0.0
+        self.no = None                          # 最近一次開賽指令帶的場次編號（舊版沒有這個欄位）
+        self.mail, self.waiting = [], []        # 舊頁的請求不會再被採用
 
     def open(self):
         self.show.page_change('claim', hidden=False); self.show.page_change('loaded')
@@ -74,11 +92,19 @@ class FakePage:
         self.show.game_event('hidden' if on else 'visible')
 
     def _event(self, name, data=None):
+        no = (self.match or {}).get('no')
         self.sent.append((self.clock(), name))
-        self.show.game_event(name, data or {})
+        a, kw = (name, data or {}), ({} if no is None else {'match': no})
+        if self.late_s and name in ('tenSeconds', 'matchEnd'):
+            self.mail.append((self.clock() + self.late_s, a, kw)); self.late_s = 0.0
+        else:
+            self._call(self.show.game_event, *a, **kw)
 
     def _begin(self):
-        self.match, self.begun, self.shown, self.title = {'t': 0.0, 'ten': False}, True, self.scene != 'fallback', None
+        if self.pick:
+            self.winner, self.margin = self.pick()
+        self.ok_s = 0.0
+        self.match, self.begun, self.shown, self.title = {'t': 0.0, 'ten': False, 'no': self.no}, True, self.scene != 'fallback', None
         self.starts += 1
         self._event('start')
 
@@ -94,6 +120,7 @@ class FakePage:
             elif d.get('game') and d['scene'] == 'main' and self.begun:
                 self.shown = True
         elif k == 'start_match' and not self.stopped:
+            self.no = d.get('match')
             if self.reload or not self.loaded:
                 self.wanted = True
             else:
@@ -106,21 +133,23 @@ class FakePage:
         elif k == 'stop':
             self.stopped, self.start_at, self.wanted = True, None, False
         elif k == 'fx':
-            self.show.ack(d['seq'], 'done')
+            self._call(self.show.ack, d['seq'], 'done')
 
     def step(self, dt):
         now = self.clock()
         if self.load_at is not None and now >= self.load_at:
             self.loaded, self.load_at = True, None
-            self.show.page_change('loaded')
-        for d in self.show.next_directives(self.after):
+            self._call(self.show.page_change, 'loaded')
+        for x in [x for x in self.mail if now >= x[0]]:
+            self.mail.remove(x); self._call(self.show.game_event, *x[1], **x[2])
+        for d in [] if self.blocked else self.show.next_directives(self.after):
             self.after = max(self.after, d['seq'])
             self._handle(d)
         if self.reload and now >= self.reload['at']:
             r, self.reload = self.reload, None
             self.match, self.begun, self.shown = None, False, False       # 換了一份新的遊戲文件
             if r['ack']:
-                self.show.ack(r['seq'], 'done' if r['ok'] else 'failed', '' if r['ok'] else '模擬')
+                self._call(self.show.ack, r['seq'], 'done' if r['ok'] else 'failed', '' if r['ok'] else '模擬')
             if self.wanted and r['ok']:
                 self.wanted, self.start_at = False, now + 0.7
         if self.loaded and self.wanted and not self.reload:
@@ -129,17 +158,20 @@ class FakePage:
             self.start_at = None
             self._begin()
         m = self.match
-        if m and not self.frozen and not self.hidden and not self.stopped:
+        if not m or self.frozen or self.hidden or self.stopped:
+            self.ok_s = 0.0
+        else:
             m['t'] += dt
+            self.ok_s += 0 if self.blocked else dt
             if not m['ten'] and m['t'] >= self.length - self.ten_left:
                 m['ten'] = True
                 self._event('tenSeconds', {'tie': self.tie})
             if m['t'] >= self.length:
-                self.match = None
                 self._event('matchEnd', {'winner': self.winner, 'margin': self.margin})
+                self.match = None
             elif now - self.alive_at >= 1.0:
                 self.alive_at = now
-                self.show.game_event('alive')
+                self._call(self.show.game_event, 'alive', **({} if m['no'] is None else {'match': m['no']}))
 
 
 class Stage:
@@ -152,6 +184,7 @@ class Stage:
                                 notify=lambda e: (self.notices.append(e), True)[1])
         self.page = FakePage(self.show, self.clock, **page)
         self.lease, self._n = None, itertools.count()
+        self.tick_first = lambda: True          # 停住之後，計時和卡在外面的請求誰先處理
         self.page.open()
 
     def cmd(self, name, **kw):
@@ -165,10 +198,22 @@ class Stage:
     def step(self, seconds, each=None):
         for _ in range(int(round(seconds / self.dt))):
             self.clock.t += self.dt
+            if self.page.blocked:                # 剛從停住恢復
+                self.page.blocked = False
+                if self.tick_first():
+                    self.show.tick()
+                self.page.deliver()
             self.page.step(self.dt)
             self.show.tick()
             if each:
                 each()
+
+    def stop_world(self, seconds):
+        """伺服器整個停住 seconds 秒：不計時、不收請求；瀏覽器照常往前走。下一次 step 才恢復。"""
+        self.page.blocked = True
+        for _ in range(int(round(seconds / self.dt))):
+            self.clock.t += self.dt
+            self.page.step(self.dt)
 
     def until(self, ok, limit=300):
         t0 = self.clock.t

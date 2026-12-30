@@ -51,6 +51,7 @@ class HttpTests(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.srv.close()
         self.log.unlink(missing_ok=True)
 
     def req(self, method, path, body=None, headers=None, host=None):
@@ -103,7 +104,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(st, 200)
         # 另開一個非 sim 的伺服器：模擬端點必須 404
         port = free_port()
-        _, httpd = SRV.build(port, str(EXAMPLE), str(self.log), sim=False, fake_model=True)
+        srv, httpd = SRV.build(port, str(EXAMPLE), str(self.log), sim=False, fake_model=True)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         try:
             c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
@@ -114,6 +115,7 @@ class HttpTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+            srv.close()
 
     def test_takeover_flow_over_http(self):
         st, raw = self.ctl({'cmd': 'take', 'cmd_id': 't1', 'by': 'director'})
@@ -178,6 +180,7 @@ class VoiceListTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+            srv.close()
             log.unlink(missing_ok=True)
 
     def test_voice_list_empty_without_voice_flag(self):
@@ -195,7 +198,20 @@ class VoiceListTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+            srv.close()
             log.unlink(missing_ok=True)
+
+
+class MatchNumberHttpTests(unittest.TestCase):
+    def test_match_number_reaches_the_engine(self):
+        """比賽事件的場次編號從請求一路帶到引擎：不是目前這一場的不採用。"""
+        srv, httpd = SRV.build(free_port(), str(EXAMPLE), None, sim=True, fake_model=True)
+        httpd.server_close(); make_owner(srv); sh = srv.show
+        with sh.lock:
+            sh.match_n = 2; sh._set_stage('playing', sh.clock(), 'test')
+        send = lambda no: SRV.page_request(srv, '/api/game', {'name': 'matchEnd', 'data': {'winner': 'p2', 'margin': 9}, 'match': no})[1]
+        self.assertTrue(send(1)['ignored']); self.assertEqual(sh.stage, 'playing')
+        self.assertEqual(send(2), {'ok': True}); self.assertEqual((sh.stage, sh.result['winner']), ('over', 'p2'))
 
 
 class StaticAndWatchTests(unittest.TestCase):
@@ -210,6 +226,7 @@ class StaticAndWatchTests(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.srv.close()
         self.log.unlink(missing_ok=True)
 
     def _get(self, path):
@@ -253,6 +270,7 @@ class PageOwnerTests(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.srv.close()
         self.log.unlink(missing_ok=True)
 
     def req(self, method, path, body=None):
@@ -431,6 +449,7 @@ class BadTypeTests(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.srv.close()
         self.log.unlink(missing_ok=True)
 
     def req(self, method, path, body=None, headers=None):
