@@ -1,4 +1,4 @@
-// 開始前的門檻、換人、外表描述跟著走。假時鐘、假畫面，不用瀏覽器：node host-ready.test.js
+// 開始前的門檻、開始後的看守、換人、外表描述跟著走。假時鐘、假畫面，不用瀏覽器：node host-ready.test.js
 const fs=require('fs'),path=require('path'),vm=require('vm'),assert=require('assert');
 const WEB=path.join(__dirname,'..','web'),read=f=>fs.readFileSync(path.join(WEB,f),'utf8');
 const Gate=require(path.join(WEB,'start-gate.js')),{ForegroundClock,Loader,StartGate,probeRig,probeGame,LIMIT}=Gate,list=JSON.parse(read('characters/list.json'));
@@ -7,22 +7,60 @@ const tick=async(n=1)=>{while(n--)await new Promise(r=>setImmediate(r))},OK={rea
 /** live.html 的主程式整段拿來跑：DOM、聲音、遊戲是假的，人物和遊戲的狀態由 p.rig、p.game 決定 */
 async function page({query='',host=C02,resume=async a=>{a.state='running'}}={}){
  const code=read('live.html').match(/<script>([^<]|<(?!\/script>))*<\/script>/g).at(-1).replace(/^<script>|<\/script>$/g,'');
- const p={el:{},clock:0,visible:true,rig:()=>null,game:()=>null,shown:[],fresh:[],setups:0,begun:0,posts:[],errors:[],timers:[],loops:[],on:{},resume};
+ const p={el:{},clock:0,visible:true,rig:()=>null,game:()=>null,shown:[],fresh:[],setups:0,begun:0,posts:[],events:[],errors:[],timers:[],loops:[],frames:[],painting:true,on:{},resume};
  const node=id=>({id,style:{},classList:{add(){},contains:()=>false},disabled:id==='go',textContent:'',hidden:false,contentWindow:{},addEventListener(){},setAttribute(){},removeAttribute(){},replaceChildren(){},append(){},focus(){},remove(){p.el[id]=null},cloneNode:()=>node(id),replaceWith(n){p.fresh.push(id);p.el[id]=n}});
  const api=()=>p.api??={game:{bot:{constructor:class{update(){}reset(){}},update(){}},onEvent(){},update(){},status:'playing',remaining:60,players:[]},world:{render(){}},cameraRig:{mode:'tactical'},ui:{store:{},applyPlayerMode(){},h:{onStart(){if(p.beginFails)throw Error('開不了');p.begun++}}}};
+ p.newGame=()=>p.api=null;
  const ctx={URLSearchParams,console:{error:m=>p.errors.push(String(m))},performance:{now:()=>p.clock*1000},location:{search:query},BroadcastChannel:class{postMessage(){}},Commentator:class{static warm(){return[]}take(){return null}idle(){}event(){}},
   document:{getElementById:i=>i in p.el?p.el[i]:p.el[i]=node(i),querySelectorAll:()=>[],body:{classList:{add(){}}},get visibilityState(){return p.visible?'visible':'hidden'},addEventListener:(t,f)=>p.on[t]=f},
-  ...Gate,probeRig:()=>p.rig(p.shown.at(-1)),probeGame:()=>{const r=p.game();return r&&r.ready?{ready:true,api:api()}:r},DEFAULT_HOST:HAIR,showHost:c=>p.shown.push(c.model),hostPick:Promise.resolve(host),
+  ...Gate,probeRig:()=>p.rig(p.shown.at(-1)),probeGame:()=>{const r=p.game();return r&&r.ready?{...r,api:api()}:r},DEFAULT_HOST:HAIR,showHost:c=>p.shown.push(c.model),hostPick:Promise.resolve(host),
   setInterval:(f,ms)=>{p.loops.push({f,ms});return p.loops.length-1},clearInterval:i=>p.loops[i]=null,setTimeout:(f,ms)=>p.timers.push({f,ms}),
+  requestAnimationFrame:f=>p.frames.push(f),addEventListener:(t,f)=>p.on[t]=f,
   AudioContext:class{constructor(){this.state='suspended'}resume(){return p.resume(this)}createAnalyser(){return{connect(){}}}},Float32Array,
-  fetch:async(u,o)=>{if(o)p.posts.push(u);return{ok:true,json:async()=>[]}}};ctx.window=ctx;
- vm.createContext(ctx);vm.runInContext(code+'\nthis.peek=()=>({started,look:AI.look})',ctx);p.gate=ctx.startGate;p.peek=ctx.peek;await tick(2);
+  fetch:async(u,o)=>{if(p.down)throw Error('連不上');if(o?.method){p.posts.push(u);if(u==='event')p.events.push(...JSON.parse(o.body).list)}return{ok:true,json:async()=>u==='event'?{ok:true}:u==='youtube'&&p.yt?p.yt(o?.method&&JSON.parse(o.body)):[]}}};ctx.window=ctx;
+ vm.createContext(ctx);vm.runInContext(code+'\nthis.peek=()=>({started,look:AI.look})',ctx);p.gate=ctx.startGate;p.peek=ctx.peek;p.js=s=>vm.runInContext(s,ctx);await tick(2);
  p.poll=async()=>{for(const l of p.loops)if(l&&l.ms===100)l.f();await tick(6)};
- p.run=async(sec,step=.1)=>{for(let t=0;t<sec-1e-9;t+=step){p.clock+=step;await p.poll()}};
+ p.run=async(sec,step=.1)=>{for(let t=0;t<sec-1e-9;t+=step){p.clock+=step;if(p.visible&&p.painting)p.frames.splice(0).forEach(f=>f());await p.poll()}};
  p.see=v=>{p.visible=v;p.on.visibilitychange()};p.press=async()=>{p.el.go&&p.el.go.onclick();await tick(6)};
  p.good=async()=>{p.rig=p.game=()=>OK;await p.run(.2)};
  return p}
+/** 已經開始、正在回一則留言的頁面。畫面會動：beat 一直加；p.stuck 裡有名字的那個停住 */
+async function onAir(host=C02){const p=await page({host});let n=0;p.stuck={};p.stopped=0;const beat=k=>()=>p.stuck[k]?{ready:true,beat:7}:{ready:true,beat:++n};p.rig=beat('rig');p.game=beat('game');
+ await p.run(.3);await p.press();assert.strictEqual(p.begun,1);p.fix=()=>{p.rig=beat('rig');p.game=beat('game');p.stuck={}};p.talk=()=>{p.freshAtStop=null;p.js(`cur={p:5,src:{stop(){hit()}},q:{c:{name:'阿明'},text:'回阿明',until:0}}`)};
+ p.js('this.setHit=f=>this.hit=f')(()=>{p.stopped++;p.freshAtStop=p.fresh.length});p.talk();p.what=()=>p.events.map(e=>e.what).join();return p}
 const go=p=>p.el.go,T={
+ async '開始後人物壞掉、變空白、畫面停住、不見：先停說話，換橘髮，好了接著演'(){for(const how of['壞掉','空白','停住','不見']){const p=await onAir();
+  const old={壞掉:()=>BAD,空白:()=>({gone:'空白'}),停住:()=>({ready:true,beat:7}),不見:()=>null}[how];p.rig=m=>m==='host.psd'?null:old();await p.run(14);
+  assert.deepStrictEqual(p.shown,['host.psd'],how);assert.strictEqual(p.stopped,1,how+'：要停說話');assert.strictEqual(p.freshAtStop,0,how+'：要先停說話再換人');assert.strictEqual(p.js('live'),false);assert.strictEqual(p.el.cap.style.visibility,'hidden');
+  assert(/換一位/.test(p.el.wait.textContent)&&!p.el.wait.hidden);assert.strictEqual(p.peek().look,HAIR.look);
+  p.clock+=60;p.fix();await p.run(.3);assert.strictEqual(p.js('live'),true,how+'：要接著演');assert.strictEqual(p.begun,1,'遊戲沒壞，不用重來');
+  assert.strictEqual(p.js('JSON.stringify(AI.replies.map(r=>[r.text,r.until>now()+10]))'),'[["回阿明",true]]','講到一半的回覆要留著');assert.strictEqual(p.what(),'start,swap,up');assert(p.events[1].why);
+  assert(/代班/.test(p.el.wait.textContent)&&!p.el.wait.hidden);p.timers.splice(0).forEach(t=>t.ms===8000&&t.f());await p.run(1);assert.strictEqual(p.el.wait.hidden,true,'代班的說明要收掉')}},
+ async '開始後遊戲壞掉、變空白、畫面停住、顯示卡斷線：先停說話，重載，開新的一局'(){for(const bad of[()=>BAD,()=>({gone:'空白'}),()=>({ready:true,beat:7}),()=>null]){const p=await onAir();p.game=()=>p.fresh.length?null:bad();await p.run(14);
+  assert.deepStrictEqual(p.fresh,['game'],''+bad);assert.strictEqual(p.stopped,1);assert.strictEqual(p.freshAtStop,0);assert.strictEqual(p.js('live'),false);assert(/遊戲重新載入中/.test(p.el.wait.textContent)&&!p.el.wait.hidden);assert.strictEqual(p.shown.length,0,'主持人沒壞，不用換');
+  p.newGame();p.fix();await p.run(.3);assert.strictEqual(p.js('live'),true);assert.strictEqual(p.begun,2);assert.strictEqual(p.el.wait.hidden,true);assert.strictEqual(p.what(),'start,reload,up')}},
+ async '開始後各救三次，再壞就是安全畫面：不露技術訊息、留紀錄、不再重載、不再問留言'(){for(const k of['rig','game']){const p=await onAir(),n=()=>k==='rig'?p.shown.length:p.fresh.length;
+  for(let i=1;i<=3;i++){p[k]=()=>BAD;await p.poll();assert.strictEqual(n(),i,k+' 第 '+i+' 次');assert.strictEqual(p.el.safe?.hidden??true,true);p.newGame();p.fix();await p.run(.3);assert.strictEqual(p.js('live'),true)}
+  p.talk();p[k]=()=>({error:'エラー: x.psd（HTTP 404）'});await p.run(.3);const c=n();assert.strictEqual(p.el.safe.hidden,false);assert.strictEqual(p.stopped,2,'安全畫面前也要停說話');assert.strictEqual(p.el.wait.hidden,true);assert.strictEqual(p.js('live'),false);
+  assert.strictEqual(p.events.at(-1).what,'safe');assert(/404/.test(p.events.at(-1).why));p.fix();await p.run(300,1);assert.strictEqual(n(),c,'已經放棄就不要再載');assert.strictEqual(p.js('live'),false);
+  p.timers=[];await p.js('poll()');assert.strictEqual(p.timers.length,0,'還在問留言，伺服器會以為有人用')}
+  const text=read('live.html').match(/<div id="safe"[^>]*hidden>([^<]+)</)[1];assert(!/[A-Za-z\/]|HTTP|錯誤|失敗/.test(text),text)},
+ async '主持人和遊戲的次數分開算'(){const p=await onAir();for(let i=0;i<3;i++){p.rig=p.game=()=>BAD;await p.poll();p.newGame();p.fix();await p.run(.3)}assert.strictEqual(p.js('live'),true);assert.strictEqual(p.fresh.filter(x=>x==='game').length,3)},
+ async '橘髮開始後壞掉：重載橘髮，不說換人'(){const p=await onAir(HAIR);p.rig=()=>BAD;await p.poll();assert.deepStrictEqual(p.shown,['host.psd']);assert(!/換一位|代班/.test(p.el.wait.textContent));p.fix();await p.run(.3);assert.strictEqual(p.js('live'),true)},
+ async '分頁在背景、整頁沒在畫、電腦睡著：子頁不動也不算壞'(){for(const how of['背景','沒在畫','睡著']){const p=await onAir();p.stuck={rig:1,game:1};
+  if(how==='背景')p.see(false);if(how==='沒在畫')p.painting=false;if(how==='睡著')for(let i=0;i<20;i++){p.clock+=3600;await p.run(.1)}else await p.run(1800,1);
+  p.see(true);p.painting=true;p.stuck={};await p.run(5);assert.deepStrictEqual([p.shown.length,p.fresh.length,p.js('live')],[0,0,true],how)}},
+ async '很慢的電腦：幾秒才畫一格也不算停住；真的停住要在十幾秒內發現'(){const p=await onAir();await p.run(600,5);assert.deepStrictEqual([p.shown.length,p.fresh.length],[0,0]);
+  p.stuck.game=1;await p.run(11);assert.strictEqual(p.fresh.length,0,'太早');await p.run(3);assert.deepStrictEqual(p.fresh,['game'],'太晚')},
+ async '開始後暫時沒畫面，十秒內回來：不換人、不停說話、不在觀眾面前寫字'(){const p=await onAir();p.timers.splice(0).forEach(t=>t.ms===8000&&t.f());for(const k of['rig','game']){p[k]=()=>null;await p.run(10);assert.strictEqual(p.el.wait.hidden,true,k);p.fix();await p.run(.3)}assert.deepStrictEqual([p.shown.length,p.fresh.length,p.stopped,p.js('live')],[0,0,0,true])},
+ async '下一局開不起來：重載遊戲再開'(){const p=await onAir();p.js('cur=null;C.q=null;again=now()-1');p.js('Object.assign(G.game,{bot0:null})');p.beginFails=true;p.loops.find(l=>l&&l.ms===40).f();assert.deepStrictEqual(p.fresh,['game']);p.beginFails=false;p.newGame();await p.run(.3);assert.strictEqual(p.begun,2);assert.strictEqual(p.js('live'),true)},
+ async '紀錄送不出去先留著，伺服器回來再送，不重複'(){const p=await onAir();p.down=true;p.rig=()=>BAD;await p.poll();p.fix();await p.run(.3);assert.strictEqual(p.what(),'start');p.clock+=30;p.down=false;for(let i=0;i<3;i++){p.loops.find(l=>l&&l.ms===3000).f();await tick(6)}assert.strictEqual(p.what(),'start,swap,up')},
+ async '關頁面時子頁先被拆掉：不算壞掉，不留紀錄'(){const p=await onAir();p.on.pagehide();p.rig=p.game=()=>({gone:'空白'});await p.run(2);assert.deepStrictEqual([p.shown.length,p.fresh.length,p.what()],[0,0,'start']);p.on.pageshow();await p.run(.2);assert.strictEqual(p.shown.length,1)},
+ async '從頁面接上的 YouTube，伺服器重開後自動再接；按了中斷就不接'(){const p=await onAir(),asked=[];let video='';p.yt=d=>{if(d){asked.push(d.url);video=d.url?'v':''}return video?{on:true,text:'',got:0,video}:{on:false,text:'',got:0}};
+  const turn=async()=>{p.loops.find(l=>l&&l.ms===3000).f();await tick(6)};await turn();assert.deepStrictEqual(asked,[],'沒接過就不能自己去接');p.js("yt({url:'某場直播'})");await tick(6);await turn();assert.strictEqual(asked.length,1);
+  video='';await turn();await turn();assert.deepStrictEqual(asked,['某場直播','某場直播']);p.js("yt({url:''})");await tick(6);await turn();assert.strictEqual(asked.length,3)},
+ async '數畫了幾格：遊戲那一格出錯不算，人物停了也不再加'(){let q=[];const w={location:{href:'http://x/s'},requestAnimationFrame:f=>q.push(f),document:{readyState:'complete',querySelector:()=>({})},__APEX__:{world:{renderer:{getContext:()=>({isContextLost:()=>false})}}}},f={contentWindow:w};
+  const beat=()=>probeGame(f).beat,frame=()=>q.splice(0).forEach(g=>{try{g(0)}catch{}});let broken=false;const loop=()=>{w.requestAnimationFrame(loop);if(broken)throw Error('壞了')};beat();loop();frame();frame();assert.strictEqual(beat(),2);broken=true;frame();frame();assert.strictEqual(beat(),2,'出錯的那一格被算成有在動')},
  async '遊戲先好、人物還沒畫出來：不能開始，硬按也沒用'(){const p=await page();p.game=()=>OK;await p.run(20);
   assert.strictEqual(go(p).disabled,true);assert.strictEqual(go(p).textContent,'主持人載入中…');assert(/準備中/.test(p.el.wait.textContent));assert.strictEqual(p.el.wait.hidden,false);await p.press();assert.strictEqual(p.begun,0);
   p.rig=()=>OK;await p.run(1);assert.strictEqual(go(p).disabled,false);assert.strictEqual(p.el.wait.hidden,true);assert.strictEqual(p.begun,0,'沒按就自己開始了');await p.press();assert.strictEqual(p.begun,1);assert.strictEqual(go(p),null)},

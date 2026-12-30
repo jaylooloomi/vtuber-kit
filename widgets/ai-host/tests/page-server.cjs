@@ -10,12 +10,12 @@ function without(buf,names){const A=require('../web/rig/lib/ag-psd.min.js');A.in
  d.children=d.children.filter(l=>!names.test(l.name));if(d.children.length===n)throw Error('沒有拿掉任何圖層');return Buffer.from(A.writePsd(d))}
 /** fault(路徑)：回 'missing'、'broken'、'hang'，或 Buffer（改給這份）可以讓那個檔壞掉。thinks、says 記下網頁送來的東西。 */
 function serve({fault=()=>null,answer=()=>({say:'好喔。',mood:'joy',to:''})}={}){
- const wav=tone(),log={thinks:[],says:[],youtube:0,comments:[]};
+ const wav=tone(),log={thinks:[],says:[],youtube:0,comments:[],events:[]};
  const s=http.createServer((q,r)=>{const u=new URL(q.url,'http://x'),p=decodeURIComponent(u.pathname);
   const json=d=>{r.setHeader('Content-Type','application/json');r.end(JSON.stringify(d))};
   if(p==='/say'){log.says.push(u.searchParams.get('t'));r.setHeader('Content-Type','audio/wav');return r.end(wav)}
   if(p==='/comments')return json(log.comments.filter(c=>c.id>+u.searchParams.get('after')));
-  if(q.method==='POST'){let b='';q.on('data',x=>b+=x);return q.on('end',()=>{if(p==='/think'){const d=JSON.parse(b);log.thinks.push(d);return json(answer(d))}if(p==='/youtube')log.youtube++;json({text:'',on:false,got:0})})}
+  if(q.method==='POST'){let b='';q.on('data',x=>b+=x);return q.on('end',()=>{if(p==='/think'){const d=JSON.parse(b);log.thinks.push(d);return json(answer(d))}if(p==='/event'){log.events.push(...JSON.parse(b).list.map(e=>e.what));return json({ok:true})}if(p==='/youtube')log.youtube++;json({text:'',on:false,got:0})})}
   if(p==='/youtube')return json({text:'',on:false,got:0});
   const f=path.join(WEB,p),bad=fault(p);if(bad==='hang')return;
   if(bad==='missing'||!f.startsWith(WEB+path.sep)||!fs.existsSync(f)||!fs.statSync(f).isFile()){r.statusCode=404;return r.end()}

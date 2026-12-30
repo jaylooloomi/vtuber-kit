@@ -23,7 +23,7 @@
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
 | `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 70 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，輸出放在 `rehearsal-local/runs/<名稱>.monitor/`（在 `runs/<名稱>` 外面，錄影的同名重跑不會搬走它）。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險、換播出頁的規則、比賽狀態與交還、隨機操作、播出頁接線、慢硬碟與停頓、比賽場次（37 個檔，共 579 項；含以 node 執行的情境） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險、換播出頁的規則、比賽狀態與交還、隨機操作、播出頁接線、慢硬碟與停頓、比賽場次、同一個埠只能開一個（38 個檔，共 580 項；含以 node 執行的情境） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 安裝（工具用）
@@ -52,7 +52,7 @@ cd widgets/offline-show
 python server.py --script examples/synthetic-script.json
 ```
 
-打開 <http://127.0.0.1:8777/>，按「開始演出」。埠號可用 `OFFLINE_SHOW_PORT` 或 `--port` 改。
+打開 <http://127.0.0.1:8777/>，按「開始演出」。埠號可用 `OFFLINE_SHOW_PORT` 或 `--port` 改。同一個埠只能開一個伺服器，第二個會說明原因後結束（結束碼 3）。
 
 ## 控制權與導播 CLI
 
@@ -386,6 +386,7 @@ python tests/test_page_player.py     # 播出頁接線（node 跑真的 web/play
 python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時、載入中寬限 30 秒與已載入後 5 秒）、拒絕請求時內容晚到仍收得到回應且不影響連線、比賽事件的場次編號，39 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤；測試開到一半失敗或被強制結束都不留下 server.py，5 項
 python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）；背景時 watch 只回報一次 page_background、不接手；播出頁離開時每次換頁回報一次 page_gone；讀不到狀態時重試、恢復後繼續值班，19 項
+python tests/test_one_port.py        # 同一個埠開第二個伺服器會被擋下並用中文說明、不寫進第一個的紀錄；第一個被砍掉後馬上能再開，1 項
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
 python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease；重試前等播出頁載入完成（最多 30 秒）；賽果已出不重打、摘要寫實際接回哪裡、讀不到狀態不當成已載入，22 項

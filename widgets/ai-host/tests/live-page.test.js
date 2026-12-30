@@ -4,10 +4,10 @@ const html=fs.readFileSync(path.join(__dirname,'..','web','live.html'),'utf8');
 const pick=re=>{const m=html.match(re);assert(m,'live.html 找不到 '+re);return m[0]};
 const code=[pick(/^const AI=.*$/m),pick(/^\/\/ AI 在背景想[\s\S]*?(?=^async function yt)/m),
  'function tick(t){'+pick(/^ if\(!AI\.busy&&AI\.pending\.length.*think\('reply'.*$/m)+'}','this.AI=AI;this.tick=tick;this.poll=poll;'].join('\n');
-function page(){const p={clock:0,calls:[],inbox:[],heard:0,server:()=>({busy:true})};
- const ctx={now:()=>p.clock,C:{leader:null,put(k){if(k==='heard')p.heard++}},state:()=>'',clip:async()=>{},setTimeout(){},
+function page(){const p={clock:0,calls:[],inbox:[],heard:0,notes:[],server:()=>({busy:true})};
+ const ctx={now:()=>p.clock,gate:{dead:false},limit:()=>undefined,note:(w,y)=>p.notes.push([w,y]),C:{leader:null,put(k){if(k==='heard')p.heard++}},state:()=>'',clip:async()=>{},setTimeout(){},
   post:async(u,d)=>{p.calls.push({t:p.clock,names:d.comments.map(c=>c.name)});return p.server(d)},
-  fetch:async()=>({json:async()=>p.inbox.splice(0)})};
+  fetch:async u=>{if(p.cut)throw Error('連不上');const after=+u.split('=')[1];return{json:async()=>p.all?p.all.filter(c=>c.id>after):p.inbox.splice(0)}}};
  vm.createContext(ctx);vm.runInContext(code,ctx);p.AI=ctx.AI;
  p.send=async(...l)=>{p.inbox.push(...l);await ctx.poll()};
  p.run=async sec=>{for(let i=0;i<sec;i++){p.clock++;await ctx.poll();ctx.tick(p.clock);await new Promise(r=>setImmediate(r))}};
@@ -15,6 +15,12 @@ function page(){const p={clock:0,calls:[],inbox:[],heard:0,server:()=>({busy:tru
 let id=0;const c=(name,paid='')=>({id:++id,name,text:'嗨 '+name,nth:1,paid});
 const ok=d=>({say:'回'+d.comments[0].name,mood:'joy',to:d.comments[0].name});
 const T={
+ async '伺服器重開：斷線時的留言不漏，已經看過的不重複回'(){const p=page();p.server=ok;const m=(id,name,mid)=>({id,name,text:'嗨',nth:1,paid:'',mid,at:0});
+  p.all=[m(1000,'甲','a'),m(1001,'乙','b')];await p.run(10);p.AI.replies=[];p.cut=true;await p.run(5);p.cut=false;
+  p.all=[m(9000,'甲','a'),m(9001,'乙','b'),m(9002,'丙','c')];await p.run(10);assert.deepStrictEqual(p.calls.flatMap(c=>[...c.names]),['甲','乙','丙']);
+  assert.deepStrictEqual(p.notes.map(n=>n[0]),['lost','back']);assert(/斷了約 [45] 秒/.test(p.notes[1][1]),p.notes[1][1])},
+ async '開始之前的留言不回；沒有平台編號的不會被當成重複'(){const p=page();p.server=ok;p.AI.from=100;await p.send({...c('舊'),at:99},{...c('甲'),at:101,mid:''},{...c('乙'),at:102,mid:''});await p.run(20);assert.deepStrictEqual(p.calls.flatMap(c=>[...c.names]),['甲','乙'])},
+ async '偶爾一次沒連上不算斷線；看過的編號有上限'(){const p=page();p.cut=true;await p.run(2);p.cut=false;await p.run(2);assert.strictEqual(p.notes.length,0);await p.send(...Array.from({length:4500},(_,i)=>({...c('u'+i),mid:'m'+i})));assert.strictEqual(p.AI.mids.size,4000)},
  async '腦不能用時留言不會掉，恢復後會回'(){const p=page();await p.send(c('阿明'));await p.run(60);assert.strictEqual(p.AI.replies.length,0);
   p.server=ok;await p.run(10);assert.strictEqual(p.AI.replies.map(r=>r.text).join(),'回阿明');assert.strictEqual(p.AI.replies[0].c.name,'阿明')},
  async '重試要隔幾秒'(){const p=page();await p.send(c('阿明'));await p.run(60);assert(p.calls.length>=8&&p.calls.length<=20,'60 秒呼叫了 '+p.calls.length+' 次')},

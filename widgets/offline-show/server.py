@@ -6,6 +6,7 @@
 - 控制指令一律過白名單（見 show/engine.py）。
 """
 import argparse
+import errno
 import json
 import os
 import signal
@@ -44,6 +45,19 @@ def load_voices():
         return {}
     data = json.loads(f.read_text(encoding='utf-8'))
     return {k: v for k, v in data.items() if isinstance(v, dict) and S.VOICE_RE.match(str(v.get('file', '')))}
+
+
+BUSY = 3   # 結束碼：埠已經有人用
+
+
+class Httpd(ThreadingHTTPServer):
+    """一個埠只能開一個。Windows 上標準的寫法會讓第二個也開得起來，播出頁和 control.py 就連到不一定哪一個。"""
+
+    def server_bind(self):
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 LOCAL_HOSTS = {'127.0.0.1', '::1', 'localhost'}
@@ -400,9 +414,10 @@ def make_handler(srv):
 
 def build(port, script_path, log_path, sim=False, fake_model=False, wake_timeout=None, lease_ttl=60.0,
           model_session=False, voice=False):
+    httpd = Httpd(('127.0.0.1', port), None)   # 先佔到埠，才開紀錄檔和模型；第二個開不起來時不會動到第一個的紀錄
     srv = Server(port, script_path, log_path, sim=sim, fake_model=fake_model,
                  wake_timeout=wake_timeout, lease_ttl=lease_ttl, model_session=model_session, voice=voice)
-    httpd = ThreadingHTTPServer(('127.0.0.1', port), make_handler(srv))
+    httpd.RequestHandlerClass = make_handler(srv)
     return srv, httpd
 
 
@@ -471,8 +486,15 @@ def main():
     sys.addaudithook(_audit)
     Path(a.log).parent.mkdir(parents=True, exist_ok=True)
     cut = unfinished_log(a.log)
-    srv, httpd = build(a.port, a.script, a.log, sim=a.sim, fake_model=a.fake_model, wake_timeout=a.wake_timeout,
-                       model_session=a.model_session, voice=a.voice)
+    try:
+        srv, httpd = build(a.port, a.script, a.log, sim=a.sim, fake_model=a.fake_model, wake_timeout=a.wake_timeout,
+                           model_session=a.model_session, voice=a.voice)
+    except OSError as e:
+        if e.errno not in (errno.EADDRINUSE, errno.EACCES) or e.filename:   # 有檔名的是讀寫檔案出錯，不是埠
+            raise
+        print(f'{a.port} 埠已經有程式在用，很可能是另一個離線主播伺服器，所以這一個沒有啟動。\n'
+              '請先關掉原本那個；要同時開兩個，就用 --port 換一個埠。', file=sys.stderr, flush=True)
+        sys.exit(BUSY)
     if cut:
         srv.show._log('log_unfinished', note='上一次執行沒有正常收尾，這之前最後可能少了幾筆')
         print(f'警告：{Path(a.log).name} 上一次沒有正常收尾，最後可能少了幾筆（這次接在後面寫）', file=sys.stderr, flush=True)

@@ -55,6 +55,12 @@ T['電腦很忙、頁面卡住 12 秒：不會誤判成清單讀不到而換人'
 T['遊戲載不到：重載一次後清楚說明，autostart 也不會開始']=async()=>{let n=0;const o=await open('?host=10&autostart=1',{fault:p=>p==='/snake.html'&&++n?'missing':null});
  await o.p.waitForFunction(()=>startGate.game.state==='failed'&&startGate.host.state==='ready',null,{timeout:60000});await o.p.waitForTimeout(1000);assert.strictEqual(n,2,'遊戲只能重載一次');assert(/遊戲載入失敗，不能開始/.test(await o.text('go')));assert(/遊戲現在打不開/.test(await o.text('wait')));
  assert.strictEqual(await o.p.evaluate(()=>started),false);assert.strictEqual(o.s.log.says.length,0);await o.shot('game-missing');await o.close()};
+T['開始後人物、遊戲壞掉或停住：停說話、換橘髮、重載，好了接著演；救太多次就是安全畫面']=async()=>{const o=await open('?host=02&autostart=1'),js=f=>o.p.evaluate(f),on=()=>o.p.waitForFunction(()=>live,null,{timeout:60000}),off=n=>o.p.waitForFunction(n=>!live&&tries.host+tries.game===n,n,{timeout:60000,polling:20});await on();
+ await o.p.waitForFunction(()=>cur?.src,null,{timeout:30000});await js(()=>document.getElementById('host').contentWindow.location.replace('/gone.html'));await off(1);assert.strictEqual(await js(()=>cur),null,'還在說話');assert.strictEqual(await o.p.locator('#cap').isVisible(),false);await on();
+ assert.deepStrictEqual(await js(()=>[actor.model,stats.matches]),['host.psd',1]);await lively(o);
+ await js(()=>{document.getElementById('game').contentWindow.requestAnimationFrame=()=>0});await off(2);await on();assert.strictEqual(await js(()=>stats.matches),2);await lively(o);
+ for(const n of[3,4]){await js(()=>document.getElementById('game').contentWindow.location.replace('about:blank'));await off(n);await on()}
+ await js(()=>document.getElementById('game').contentWindow.location.replace('about:blank'));await o.p.waitForSelector('#safe',{timeout:20000});await o.shot('safe');assert.deepStrictEqual(o.s.log.events,['start','swap','up','reload','up','reload','up','reload','up','safe']);await o.close()};
 for(const id of['01','03'])T[`${id}：四行字幕不碰下巴`]=async()=>{const o=await open('?host='+id);await o.ready();await caption(o,id);await o.close()};
 // 一次開兩項，不把電腦塞滿
 (async()=>{browser=await chromium.launch({channel:'msedge',headless:true,args:['--use-angle=d3d11','--autoplay-policy=no-user-gesture-required']});let bad=0;

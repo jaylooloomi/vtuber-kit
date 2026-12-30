@@ -1,16 +1,39 @@
 """AI 主持人本機伺服器（只聽 127.0.0.1）：網頁、語音、AI 台詞、留言。"""
-import asyncio,hashlib,json,os,signal,sys,threading,urllib.parse
+import asyncio,errno,hashlib,json,os,signal,socket,sys,threading,time,urllib.parse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 import edge_tts
 from brain import Brain
 from chat import Chat
+from record import LOG
 from youtube import YouTube
 ROOT=Path(__file__).parent;CACHE=ROOT/'tts-cache';CACHE.mkdir(exist_ok=True);PORT=int(os.environ.get('PORT','8766'))
+IDLE_MINUTES=float(os.environ.get('IDLE_MINUTES','30'))   # 沒有人用多久就自己關；0 是不關
+IDLE_KEEP=os.environ.get('IDLE_KEEP','show')              # 怎樣算有人用：show 節目在演；page 只要直播頁開著就算
+BUSY=3   # 結束碼：埠已經有人用。0 是正常關閉，其他都是意外
 VOICES={'xiaoyi':'zh-CN-XiaoyiNeural','xiaoxiao':'zh-CN-XiaoxiaoNeural'}
 TONE={'joy':('+12%','+2Hz'),'wow':('+20%','+10Hz'),'oops':('+4%','-4Hz'),'calm':('+7%','+0Hz')}   # 心情不同，語氣就不同
-locks={};guard=threading.Lock();slots=threading.Semaphore(4);brain=Brain();chat=Chat();youtube=YouTube(chat)
+locks={};guard=threading.Lock();slots=threading.Semaphore(4);brain=Brain();chat=Chat(int(time.time()*1000));youtube=YouTube(chat)
+class Use:
+    """上次有節目在演（show）、有直播頁開著（page）是多久以前。看守程式的 /health、別的程式送留言都不算有人用。"""
+    def __init__(self,clock=time.monotonic): self.clock=clock;self.at={}
+    def touch(self,*kinds):
+        for k in kinds: self.at[k]=self.clock()
+    def ago(self,kind): return round(self.clock()-self.at[kind],1) if kind in self.at else None
+use=Use()
+class Idle:
+    """沒有人用的時間。一次最多算 STEP 的兩倍，電腦睡著的時間不算，醒來才不會馬上關掉。"""
+    STEP=5
+    def __init__(self,use,keep,clock=time.monotonic): self.use,self.keep,self.clock=use,keep,clock;self.last=clock();self.quiet=0
+    def look(self):
+        t=self.clock();gap=t-self.last;self.last=t;ago=self.use.ago(self.keep)
+        self.quiet=0 if ago is not None and ago<=gap+1 else self.quiet+min(gap,self.STEP*2);return self.quiet
+class Httpd(ThreadingHTTPServer):
+    """一個埠只能開一個。Windows 上標準的寫法會讓第二個也開得起來，留言和語音就跑到不一定哪一個。"""
+    def server_bind(self):
+        if hasattr(socket,'SO_EXCLUSIVEADDRUSE'): self.allow_reuse_address=False;self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        super().server_bind()
 def say(v,m,t):
     rate,pitch=TONE[m];f=CACHE/(hashlib.sha1(f'{v}{rate}{pitch}{t}'.encode()).hexdigest()+'.mp3')
     with guard: lock=locks.setdefault(f.name,threading.Lock())
@@ -23,6 +46,7 @@ def say(v,m,t):
                 return b
             with slots: data=asyncio.run(asyncio.wait_for(run(),10))
             if not data: raise RuntimeError('empty audio')
+            LOG.ok('語音')
             tmp=f.with_suffix('.tmp');tmp.write_bytes(data);tmp.replace(f)
             old=sorted(CACHE.glob('*.mp3'),key=lambda p:p.stat().st_mtime)[:-4000] if len(locks)%200==0 else []
             for p in old: p.unlink(missing_ok=True)
@@ -37,6 +61,7 @@ def prompt(d):
         out.append('挑最好接的一則回，別念完整句留言。')
     else: out.append({'recap':'這局剛結束，用一兩句聊剛剛印象最深的事，像賽後閒聊。','chat':'現在沒大事。隨口講一句：吐槽戰況、自言自語、或閒聊都行。不要報分數流水帳。'}.get(d.get('kind'),'隨口講一句。'))
     return '\n'.join(out)
+EVENTS={'start':'節目開始','swap':'換人','reload':'重載遊戲','up':'接著演','safe':'安全畫面','lost':'斷線','back':'連線恢復'}   # 直播頁會回報的事
 class H(SimpleHTTPRequestHandler):
     def log_message(self,*a): pass
     def ok(self): return self.headers.get('Host','').split(':')[0] in('127.0.0.1','localhost')
@@ -48,6 +73,9 @@ class H(SimpleHTTPRequestHandler):
     def do_GET(self):
         if not self.ok(): return self.send_error(403)
         u=urllib.parse.urlparse(self.path);q={k:v[0] for k,v in urllib.parse.parse_qs(u.query).items()}
+        if u.path=='/health': return self.out({'show':use.ago('show'),'page':use.ago('page')})
+        if u.path=='/comments': use.touch('show','page')   # 開始之後才會問留言
+        if u.path=='/youtube': use.touch('page')           # 直播頁開著就會問
         if u.path=='/comments': return self.out(chat.since(int(q['after']) if q.get('after','').isdigit() else 0))
         if u.path=='/stats': return self.out({**brain.stats,'ready':bool(brain.cur or brain.spare)})
         if u.path=='/youtube': return self.out(youtube.status())
@@ -55,7 +83,7 @@ class H(SimpleHTTPRequestHandler):
         v,m,t=q.get('v'),q.get('m','joy'),q.get('t','').strip()
         if v not in VOICES or m not in TONE or not 0<len(t)<=120: return self.send_error(400)
         try: d=say(v,m,t)
-        except Exception as e: print('tts',type(e).__name__,flush=True);return self.send_error(502)
+        except Exception as e: LOG.fail('語音',type(e).__name__);return self.send_error(502)
         self.out(d,'audio/mpeg')
     def do_POST(self):
         # 自訂標頭：別的網站沒辦法偷偷叫這台電腦留言或用掉 AI 額度
@@ -64,6 +92,12 @@ class H(SimpleHTTPRequestHandler):
         try: d=json.loads(self.rfile.read(n));assert isinstance(d,dict)
         except Exception: return self.send_error(400)
         if self.path=='/comment': return self.out({'result':chat.add(d.get('name',''),d.get('text',''))})
+        if self.path=='/event':
+            for e in (d.get('list') or [])[:50]:
+                if isinstance(e,dict) and e.get('what') in EVENTS:
+                    late=e.get('ago') if isinstance(e.get('ago'),(int,float)) else 0
+                    LOG.write(EVENTS[e['what']],str(e.get('why') or '')[:120]+(f'（{late:.0f} 秒前）' if late>=5 else ''))
+            return self.out({'ok':True})
         if self.path=='/youtube':
             youtube.connect(d['url']) if d.get('url') else youtube.disconnect()
             return self.out(youtube.status())
@@ -73,16 +107,27 @@ class H(SimpleHTTPRequestHandler):
             r=brain.think(p,30 if d.get('comments') else 12)   # 回留言值得多等；網頁是背景等，不會卡住
             return self.out({'busy':True} if r is None else r or {'rejected':True})   # busy：晚點再問；rejected：AI 給的台詞不能用
         self.send_error(404)
-if __name__=='__main__':
+def main():
+    try: httpd=Httpd(('127.0.0.1',PORT),partial(H,directory=str(ROOT/'web')))
+    except OSError as e:
+        if e.errno not in(errno.EADDRINUSE,errno.EACCES): raise
+        print(f'{PORT} 埠已經有程式在用，很可能是另一個主持人伺服器，所以這一個沒有啟動。\n請先關掉原本那個；要同時開兩個，就把環境變數 PORT 設成別的數字。',file=sys.stderr,flush=True);sys.exit(BUSY)
+    LOG.open('server.log');youtube.store=LOG.path.with_name('youtube.json')
     if len(sys.argv)>1: youtube.connect(sys.argv[1])
-    httpd=ThreadingHTTPServer(('127.0.0.1',PORT),partial(H,directory=str(ROOT/'web')))
     stopping=[]
-    def stop(*_):
-        if not stopping: stopping.append(1);raise KeyboardInterrupt   # 再按一次不打斷收尾
+    def stop(n,_):
+        if not stopping: stopping.append('按了 Ctrl+C' if n==signal.SIGINT else '收到關閉通知');raise KeyboardInterrupt   # 再按一次不打斷收尾
+    def watch_idle():
+        idle=Idle(use,'page' if IDLE_KEEP=='page' else 'show')
+        while idle.look()<IDLE_MINUTES*60: time.sleep(min(idle.STEP,IDLE_MINUTES*60))
+        stopping.append(f'{IDLE_MINUTES:g} 分鐘沒有'+('直播頁開著' if idle.keep=='page' else '節目在演'));httpd.shutdown()
     for n in ('SIGINT','SIGTERM','SIGBREAK','SIGHUP'):
         if hasattr(signal,n): signal.signal(getattr(signal,n),stop)
+    LOG.write('伺服器啟動',f'埠 {httpd.server_port}')
+    if IDLE_MINUTES>0: threading.Thread(target=watch_idle,daemon=True).start()
     try:
         brain.warm();print(f'http://127.0.0.1:{PORT}/live.html',flush=True)
         httpd.serve_forever()
     except KeyboardInterrupt: pass
-    finally: brain.close()
+    finally: LOG.write('伺服器關閉',stopping[0] if stopping else '出錯');brain.close()
+if __name__=='__main__': main()
