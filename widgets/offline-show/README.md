@@ -23,7 +23,7 @@
 | `tools/av_sync.py` | 從成品 mp4 量音字同步：以「人聲真正開始」（語音檔峰值 5% 的取樣）為準，對上字幕第一次完整出現的格。定位：開頭法 NCC ≥ 0.9；開頭法未過時，整句多段位置一致且完整性通過才採用。通過條件：應量的句子全部可信、全部在 0.12 秒內、至少 8 句。以檔案開頭計算的數字只供參考。`--voice-dir` 指定這場實際播放的語音資料夾 |
 | `tools/voice_trim.py` | 去掉語音檔開頭靜音：人聲起點（峰值 5%）前保留 70 毫秒，寫到 `rehearsal-local/voice-ready/`；原檔 `voice/` 不動 |
 | `tools/tree_monitor.py` | 行程與連線監看：要先於錄影啟動，輸出放在 `rehearsal-local/runs/<名稱>.monitor/`（在 `runs/<名稱>` 外面，錄影的同名重跑不會搬走它）。累積記錄整棵子行程樹的外部 TCP 端點（伺服器與其他行程分開列）、行程名稱（早退的也保留）、子行程數；UDP 只能看到有遠端位址的部分，限制寫在 summary.json。根行程不會是監看自己或 venv 啟動器（`pick_root`） |
-| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險、換播出頁的規則、比賽狀態與交還、隨機操作、播出頁接線、慢硬碟與停頓、比賽場次（36 個檔，共 541 項；含以 node 執行的情境） |
+| `tests/` | 流程測試（假時鐘、假模型、假導播）、HTTP 安全測試、recover 各失敗點、c_timeline 秒數、take 的 ttl 驗證、音字量測的通過規則、連線監看的累積記錄、語音裁切、字幕偵測與通過規則、開錄前不合格的結束碼、重新載入時限、緊急停止、語音中斷保險、換播出頁的規則、比賽狀態與交還、隨機操作、播出頁接線、慢硬碟與停頓、比賽場次（37 個檔，共 579 項；含以 node 執行的情境） |
 | `rehearsal-local/` | 本機產物（節目 JSON、錄影、紀錄、語音檔）。已被 `.gitignore` 排除，不進版控 |
 
 ## 安裝（工具用）
@@ -120,6 +120,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 - **先留位置**：播出頁每秒回報比賽剩幾秒。新的一句如果會講過「剩十秒之後 1 秒」（`COUNT_OVER_S`），就先不開始。遊戲事件台詞直接跳過（`game_line`，原因「留給倒數」）。
 - **觀眾提問不會無聲無息地消失**：接話句會擠到倒數時先記下（`question` 的 `deferred`），倒數講完再回答；已經接話、只差回答的，回答也排到倒數後面。同時只等一題，再來的回覆 `skipped`，可以稍後再送。導播接手、換播出頁、停止、關伺服器時還沒回答的，記 `unanswered` 與原因。
 - **來不及就取消**：比賽結束、換了一場、放棄這一場時，還沒講的倒數取消；播出頁在真的要出聲的那一刻再檢查一次比賽還剩幾秒（伺服器停住很久時，只有播出頁知道實際剩幾秒）。取消都記 `countdown_cancelled`：第幾場、在伺服器或播出頁、原因。
+- **哪些情況整句不講**：伺服器或電腦在剩十秒前後停住，醒來時已超過 3 秒；導播接手到剩十秒之後才交還，或交還後改播別的段落；剩十秒時正在等導播、緊急停止、換播出頁；比賽提早結束。單純觀眾提問多（測到一場 7 次）或遊戲事件不斷，不會讓它取消。模擬結果（沒有導播、事件不斷、提問 0～7 次，每種 60 場）：不停住或只停 1、2 秒，取消 0%；比賽中隨機時刻停住一次 4／8／15／30 秒，取消 5%／8%／12%／23%。
 
 取捨：剩十秒之前最多約 4 秒（一句話的長度）主持人可能不說話；太接近剩十秒才來的提問，最久約等 10 秒才接話。沒有事件和提問撞上剩十秒的演出，台詞順序和時間完全不變。
 
@@ -375,16 +376,16 @@ python tests/test_rehearse_fixes.py    # 語音缺檔進 voice_lines_failed（�
 python tests/test_runner_wiring.py     # 測試入口：每個測試檔的 unittest.main() 都在檔尾；直接執行 test_take.py、test_tree_monitor.py 會跑到全部類別，4 項
 python tests/test_engine.py          # 流程：假時鐘（含值班喚醒規則、領先易主、C5、備援台詞必填、計時失敗進安全畫面、到期先處理、每場一筆 game_start、導播重開到伺服器時限才失敗），58 項
 python tests/test_page_swap.py       # 換播出頁的規則：規則表每一列、等播出頁期間停住、只給目前場景、30 秒上限、交還時頁面上沒有比賽；身分檢查與套用同一把鎖、換頁時舊請求晚到、可見性事件與心跳先後、被拒代號不累積、混合負載不死鎖；標題卡、等播出頁時 `say` 回失敗、交還到結算台詞、晚到的心跳不算活著，57 項
-python tests/test_handback.py         # 比賽狀態與交還：規則表每一格、交還後再壞掉或換頁、每次等導播都喚醒一次、台詞跟上比賽、賽後接著講結算、要不要露出遊戲、會放棄目前這一場時回執寫明、restart_show 立刻收起比賽、開賽點之前等賽果的劇本擋下（假播出頁 fakepage.py），56 項
+python tests/test_handback.py         # 比賽狀態與交還：規則表每一格、交還後再壞掉或換頁、每次等導播都喚醒一次、台詞跟上比賽、賽後接著講結算、要不要露出遊戲、會放棄目前這一場時回執寫明、restart_show 立刻收起比賽、開賽點之前等賽果的劇本擋下（假播出頁 fakepage.py），57 項
 python tests/test_countdown.py       # 剩十秒的倒數：提問 0～7 次、剩十秒前後每 0.5 秒提問、事件不斷、伺服器停住，倒數都在 3 秒內出聲或取消並留紀錄；正在講的不切斷、取消的各種時機、提問都有下文，24 項
 python tests/test_random_ops.py       # 隨機操作：固定種子混合導播指令與播出頁狀況，每一步檢查恆真條件，停手 10 分鐘內必須到片尾、停止或在等導播且喚醒過；操作含寫檔變慢、計時停頓、同頁重打時舊場事件晚到、比賽中多次提問、剩十秒前停住；約 400 組。大量跑：python tests/random_ops.py . <起始種子> <幾組>
 python tests/test_plain_show.py       # 沒有導播接手的演出，送給播出頁的指令和提交 cf9725c 相同，只多了 `start_match` 的場次編號與倒數的 `countdown`（60 組固定輸入；其中 6 組提問或事件撞上剩十秒，照倒數優先的規則重新產生），1 項
-python tests/test_slow_disk.py      # 慢硬碟與停頓：開檔、寫入、flush 各慢 8 秒時 state 0.5 秒內回應、不判卡住、只開賽一次、watch 不結束；多執行緒寫檔順序與記憶體相同、一直寫不進去節目照演、佇列滿了補記、外部指令很慢、每種計時遇到停頓與真的卡住、各種結束方式都寫完，34 項
+python tests/test_slow_disk.py      # 慢硬碟與停頓：開檔、寫入、flush 各慢 8 秒時 state 0.5 秒內回應、不判卡住、只開賽一次、watch 不結束；多執行緒寫檔順序與記憶體相同、一直寫不進去節目照演、佇列滿了補記、外部指令很慢、每種計時遇到停頓與真的卡住、各種結束方式都寫完，41 項
 python tests/test_match_number.py   # 比賽場次：事件帶編號、舊的一場晚到的事件不採用並留紀錄、只接受整數編號、接手當下晚到的開賽通知照收，8 項
 python tests/test_page_player.py     # 播出頁接線（node 跑真的 web/player.js，假 DOM）：兩頁的表情頻道、失去資格關閉頻道、開賽指令比遊戲早到、載入完成的判斷、停止狀態的新頁、標題卡、字幕排隊、交還後要不要露出遊戲，1 項（26 個情境）
 python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時、載入中寬限 30 秒與已載入後 5 秒）、拒絕請求時內容晚到仍收得到回應且不影響連線、比賽事件的場次編號，39 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤；測試開到一半失敗或被強制結束都不留下 server.py，5 項
-python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）；背景時 watch 只回報一次 page_background、不接手；播出頁離開時每次換頁回報一次 page_gone；讀不到狀態時重試、恢復後繼續值班，18 項
+python tests/test_watch_recover.py   # 值班：watch 各結束碼（假回應）、watch 不 take、真的子行程 watch → recover（約 30 秒）；背景時 watch 只回報一次 page_background、不接手；播出頁離開時每次換頁回報一次 page_gone；讀不到狀態時重試、恢復後繼續值班，19 項
 python tests/test_lead.py            # 領先易主的判斷（web/lead.js）用 node 執行；沒有 node 就跳過
 python tests/test_c_timeline.py      # c_timeline 的三個秒數（發現異常 → take、通知 → take、take → release），固定假紀錄，2 項
 python tests/test_recover.py         # recover 替身測試：畫面預先檢查、take／reload_game／goto_cue／release 各失敗點都停下、不 release、保留 lease；重試前等播出頁載入完成（最多 30 秒）；賽果已出不重打、摘要寫實際接回哪裡、讀不到狀態不當成已載入，22 項
