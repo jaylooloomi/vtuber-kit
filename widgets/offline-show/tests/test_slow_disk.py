@@ -413,12 +413,12 @@ class PauseTests(unittest.TestCase):
     def test_nobody_takes_over_during_pauses_still_wakes_the_director_before_the_end(self):
         for sec in (4, 8, 25, 130):                           # 130：整段等待都停住，一醒來就到期限
             with self.subTest(sec=sec):
-                s = self.playing(); w = s.show.watch_report; w('standby'); s.show._enter_wait(s.clock.t, 'page'); w('notified', 'page-1')
+                s = self.playing(); w = s.show.watch_report; w('standby'); s.show._enter_wait(s.clock.t, 'page'); w('notified', 'page-1'); t0 = s.clock.t
                 self.assertEqual([x['method'] for x in s.logs('wake')], ['watch'], '測試前提：值班已通知')
                 self.shaky(s, lambda: s.logs('giveup'), sec); self.assertEqual(s.wakes, ['page-1'])
                 at = {k: [x['t'] for x in s.logs(k)][-1] for k in ('wake', 'giveup')}
                 self.assertLessEqual(at['wake'], at['giveup'])
-                if sec < 30: self.assertGreater(at['giveup'] - at['wake'], 20, '導播要有時間接手')
+                if sec < 30: self.assertLessEqual(at['wake'] - t0, 60 + sec + 1, '實際時間過半就要叫，導播才有時間接手')
 
     def test_pause_credit_comes_back_while_running_normally(self):
         s = self.playing(12); s.show.pause_credit = 0.0; s.stop_world(3); s.step(0.2)

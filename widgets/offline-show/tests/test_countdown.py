@@ -13,6 +13,7 @@ from show import engine as E  # noqa: E402
 
 TEN = 80.0        # 開賽後幾秒剩十秒（和正式節目一樣是 90 秒的比賽）
 KINDS = ['eat_streak', 'prize', 'blade_start', 'crash_wall']
+SENT = ['eat_streak', 'prize', 'bladeStart', 'crash:wall']      # 播出頁送的事件名稱，對應上面四種台詞
 
 
 def data():
@@ -124,7 +125,7 @@ class LatenessTests(Base):
                     step(dt)
                     if s.page.match:
                         for _ in KINDS:
-                            n[0] += 1; s.show.game_event(KINDS[n[0] % 4], {'a': '甲', 'b': '乙'}, match=1)
+                            n[0] += 1; s.show.game_event(SENT[n[0] % 4], {'a': '甲', 'b': '乙'}, match=1)
                 s.page.step = busy
                 self.finish(s)
                 self.on_time(s, 1.5)
@@ -166,6 +167,31 @@ class LatenessTests(Base):
         c = s.logs('countdown_cancelled')
         self.assertEqual(names[i + 1], '接到')
         self.assertEqual([x['where'] for x in c], ['page'], '那句講完已經超過 3 秒：不講，留紀錄')
+
+    def talking(self, at):
+        """伺服器還不知道比賽剩幾秒：開賽後第 at 秒開始講一句 4.5 秒的，倒數會排在它後面。"""
+        s = self.match(at); s.show.ten_at = None
+        self.assertEqual(s.show.game_event('prize', {}, match=1).get('line'), 'prize'); return s
+
+    def test_next_line_waits_until_a_queued_countdown_is_finished(self):
+        s = self.talking(TEN - 3)
+        while s.page.match and s.page.left() > 0.5:
+            for k in ('eat_streak', 'bladeStart'): s.show.game_event(k, {'a': '甲', 'b': '乙'}, match=1)
+            s.step(0.1)
+        at, _, d = next(x for x in s.page.heard if x[1] == 'T1')
+        sent = next(t for t, x in s.page.got if 'countdown' in x); nxt = [t for t, x in s.page.got if t > sent and x['kind'] == 'subtitle']
+        self.assertGreater(at, sent + 1, '測試前提：倒數有排隊'); self.assertTrue(nxt, '倒數之後還講得下一句'); self.assertGreaterEqual(nxt[0], at + d['duration'])
+
+    def test_a_countdown_the_page_did_not_say_frees_the_time(self):
+        s = self.talking(TEN - 0.6); s.until(lambda: s.logs('countdown_cancelled'), 8)
+        self.assertEqual(s.logs('countdown_cancelled')[0]['where'], 'page')
+        self.assertEqual(s.show.game_event('bladeStart', {'a': '甲', 'b': '乙'}, match=1).get('line'), 'blade_start', '沒有講倒數，不用空等它的長度')
+
+    def test_a_skipped_game_line_is_not_used_up(self):
+        s = self.match(TEN - 3); s.show.events['prize'] = {'cooldown': 0, 'lines': [{'line': f'【合成】第{i}句。', 'mood': 'calm', 'duration': 4.5} for i in '一二三']}
+        for _ in range(4): self.assertTrue(s.show.game_event('prize', {}, match=1).get('skipped'))
+        s.step(9); s.show.game_event('prize', {}, match=1); s.step(0.2)
+        self.assertEqual(s.page.heard[-1][2]['text'], '【合成】第一句。')
 
     def test_reserve_ends_when_the_countdown_never_comes(self):
         """以為剩十秒快到了，但事件一直沒來：最多留到估計時刻之後 3 秒，不會一直不講話。"""
