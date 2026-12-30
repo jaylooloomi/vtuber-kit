@@ -144,8 +144,10 @@ node tools/character/check.cjs 10 work
 3. 在 `widgets/ai-host/web/characters/list.json` 加一行（前一行結尾記得補逗號）：
 
    ```json
-   {"id":"07","name":"名稱","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"}
+   {"id":"07","name":"名稱","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"銀色長髮；藍色眼睛；……"}
    ```
+
+   `look` 是給 AI 看的外表描述，20 到 200 字，**看著 `original.png` 如實寫**髮型、眼睛、頭飾、衣服；觀眾問外表時 AI 照這個講。沒寫會測試失敗。
 
    `fit` 是在直播頁側欄的大小，一定要寫。新角色先用 `wide`；頭髮、耳機或翅膀在兩側被切掉，就改用再小一點的 `xwide`（10 夜喵用這個）；雙馬尾往兩側張開、`xwide` 還是會切到，再改用 `xxwide`（01 音澪用這個）。`alias` 是舊名稱，新角色不用寫。胸口擺動不用設定，清單裡的角色一律關掉；錄影片時也要關（`bust` 設 0），兩邊才一致。
 

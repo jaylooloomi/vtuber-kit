@@ -1,6 +1,6 @@
 [
-{"id":"01","name":"音澪","fit":"xxwide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"},
-{"id":"02","name":"緋碼","alias":["pinkhood"],"fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"},
-{"id":"03","name":"琥星","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"},
-{"id":"10","name":"夜喵","alias":["neko"],"fit":"xwide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm"}
+{"id":"01","name":"音澪","fit":"xxwide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"青綠色雙馬尾，髮尾捲捲的；青藍色眼睛；戴黑色貓耳耳機，耳朵和耳罩發青光；瀏海別銀色叉叉髮夾，一邊臉頰有青綠色小星星；黑色外套配白色大翻領，袖子有發光圓圈；黑色頸圈掛圓環，衣服胸前有青色音量條圖案。"},
+{"id":"02","name":"緋碼","alias":["pinkhood"],"fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"粉紅色頭髮，一邊編成長辮子垂在胸前，用金色髮圈綁著；粉紅色眼睛；戴著黑色貓耳連帽，帽子有粉紅色霓虹光邊和像素圖案；頭髮兩邊夾黑色髮夾，兩邊臉頰有粉紅色像素十字；黑色拉鍊外套，掛著鍊子，胸前有粉紅色像素貓臉。"},
+{"id":"03","name":"琥星","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"金色短髮，髮尾往外翹；金黃色眼睛；頭上頂著琥珀色鏡片的護目鏡，一邊戴耳機麥克風；別著金色星星髮夾；咖啡色外套配白色毛領，肩上有金色小翅膀；裡面是黑色鑲金邊上衣，領口有琥珀色寶石。"},
+{"id":"10","name":"夜喵","alias":["neko"],"fit":"xwide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"黑色長捲髮，兩邊綁粉紫色蝴蝶結；紫色眼睛；黑色貓耳，戴黑色耳機，耳罩有發紫光的貓掌；別著粉紫色貓掌髮夾；黑色項圈掛金色鈴鐺；黑色連帽外套，粉紫色抽繩，胸前有像素貓臉圖案。"}
 ]
