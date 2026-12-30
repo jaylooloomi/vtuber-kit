@@ -395,6 +395,37 @@ class PauseTests(unittest.TestCase):
         self.assertEqual(s.wakes, [], '停住的時間不算導播沒接手')
         s.step(20); self.assertEqual(s.wakes, ['page-1'], '真的沒人接手還是要叫')
 
+    def shaky(self, s, ok, sec=8, limit=400):
+        """伺服器反覆停住 sec 秒、只醒 0.5 秒，直到 ok()；回傳實際過了幾秒。"""
+        t = s.clock.t
+        while not ok() and s.clock.t - t < limit:
+            s.stop_world(sec); s.step(0.5)
+        return s.clock.t - t
+
+    def test_endless_pauses_cannot_put_off_the_director_forever(self):
+        """補償有上限（60 秒，加上用完前的最後一次停頓）：背景 120 秒該叫導播，最晚約 120＋60＋24＋一次停頓。"""
+        for sec in (4, 8, 25):
+            with self.subTest(sec=sec):
+                s = self.playing(); s.page.set_hidden(True); s.step(0.2)
+                self.assertLessEqual(self.shaky(s, lambda: s.wakes, sec), 120 + E.PAUSE_CREDIT_S * 1.4 + 2 * sec)
+                self.assertEqual(s.wakes, ['hidden-1'])
+
+    def test_nobody_takes_over_during_pauses_still_wakes_the_director_before_the_end(self):
+        for sec in (4, 8, 25, 130):                           # 130：整段等待都停住，一醒來就到期限
+            with self.subTest(sec=sec):
+                s = self.playing(); w = s.show.watch_report; w('standby'); s.show._enter_wait(s.clock.t, 'page'); w('notified', 'page-1')
+                self.assertEqual([x['method'] for x in s.logs('wake')], ['watch'], '測試前提：值班已通知')
+                self.shaky(s, lambda: s.logs('giveup'), sec); self.assertEqual(s.wakes, ['page-1'])
+                at = {k: [x['t'] for x in s.logs(k)][-1] for k in ('wake', 'giveup')}
+                self.assertLessEqual(at['wake'], at['giveup'])
+                if sec < 30: self.assertGreater(at['giveup'] - at['wake'], 20, '導播要有時間接手')
+
+    def test_pause_credit_comes_back_while_running_normally(self):
+        s = self.playing(12); s.show.pause_credit = 0.0; s.stop_world(3); s.step(0.2)
+        self.assertEqual((s.show.paused_s, s.logs('pause')[-1]['note'][:4]), (0.0, '停頓太多'))
+        s.step(8); s.stop_world(8); s.step(0.5); self.assertEqual((s.show.stall_n, round(s.show.paused_s)), (0, 7), '還有額度的那一次整段都補')
+        self.assertLess(s.show.pause_credit, -4, '超出的先欠著')
+
     def test_lease_and_total_limits_use_real_time(self):
         s = self.playing(); s.cmd('take', ttl=10); s.stop_world(12); s.step(0.1)
         self.assertEqual((s.show.controller, s.wakes), ('program', ['lease-1']))

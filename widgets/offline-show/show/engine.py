@@ -41,6 +41,8 @@ DEFAULT_LINE_S = 4.0
 VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
 VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
 TICK_GAP_S = 1.0  # 兩次計時最多隔這麼久；更久就是程式自己停住了，多出來的時間不算成對方沒有動靜（見 _fair）
+PAUSE_CREDIT_S = 60.0   # 停頓補償的額度：反覆停頓時總共最多補這麼久（還有額度的那一次整段都補，超出的先欠著），之後照實際時間算，叫導播才不會一直延後
+PAUSE_REFILL = 0.2      # 正常計時每過 1 秒，額度補回這麼多秒
 COUNT_AT_S = 10.0      # 遊戲剩這麼多秒時送 tenSeconds
 COUNT_LATE_S = 3.0     # 倒數最晚在剩十秒之後這麼久內開口，來不及就不講。最後由播出頁在出聲前判斷（web/player.js 的 COUNT_LATE_S）
 COUNT_OVER_S = 1.0     # 剩十秒之前才要開始的句子，最多講到剩十秒之後這麼久；會超過就先不講，把位置留給倒數
@@ -115,6 +117,7 @@ class Show:
         self.log_path = log_path             # 見下面的 property；之後改指到別的檔案也可以
         self.tick_at = None                  # 上次計時的時刻
         self.paused_s = 0.0                  # 程式自己停住、不計入「對方多久沒動靜」的累計秒數
+        self.pause_credit = PAUSE_CREDIT_S   # 還可以補償幾秒（見 _forgiven）
         self._paused_was = 0.0               # 上一次計時當時的 paused_s
         self._tick_errors = 0
         self._tick_err = None        # 正在連續發生的計時錯誤（同一種只記第一筆與判定那一筆）
@@ -246,9 +249,13 @@ class Show:
     def _fair(self, now):
         """判斷「對方多久沒有動靜」用的時鐘：兩次計時之間超過 TICK_GAP_S 的部分不走。
         程式停住時，頁面與值班的回報都卡在外面等，那段時間不能算成對方沒有動靜。
-        每次停頓最多只扣到剩 TICK_GAP_S，所以停頓再多次，時鐘仍會往前走，真的卡住一定偵測得到。"""
+        每次停頓最多只扣到剩 TICK_GAP_S，反覆停頓的總補償也有上限（PAUSE_CREDIT_S），真的卡住一定偵測得到，也不會一直延後叫導播。"""
+        return now - self.paused_s - self._forgiven(now)
+
+    def _forgiven(self, now):
+        """上次計時到現在，有多少時間算成程式自己停住。"""
         gap = now - self.tick_at if self.tick_at is not None else 0.0
-        return now - self.paused_s - max(0.0, gap - TICK_GAP_S)
+        return max(0.0, gap - TICK_GAP_S) if self.pause_credit > 0 else 0.0
 
     def fair_now(self):
         """給伺服器判斷播出頁多久沒心跳。"""
@@ -257,11 +264,14 @@ class Show:
 
     def _count_pause(self, now):
         self._paused_was = self.paused_s
-        gap = now - self.tick_at if self.tick_at is not None else 0.0
+        gap, off = now - self.tick_at if self.tick_at is not None else 0.0, self._forgiven(now)
         self.tick_at = now
+        self.paused_s += off
         if gap > TICK_GAP_S:
-            self.paused_s += gap - TICK_GAP_S
-            self._log('pause', gap_s=round(gap, 1), note='程式自己停住了，多出來的時間不算成對方沒有動靜')
+            self.pause_credit = max(-PAUSE_CREDIT_S, self.pause_credit - off)      # 超出的先欠著：補回正數才再補償
+            self._log('pause', gap_s=round(gap, 1), note='程式自己停住了，多出來的時間不算成對方沒有動靜' if off else '停頓太多次，補償額度用完：這次照實際時間算')
+        else:
+            self.pause_credit = min(PAUSE_CREDIT_S, self.pause_credit + gap * PAUSE_REFILL)
 
     def _find_start_cursor(self):
         for i, cid in enumerate(self.order):
@@ -675,7 +685,7 @@ class Show:
                 if max(self._fair(now) - self.page['since'], off) > self.wake_timeout:
                     self._page_hidden_timeout(now)
                 return
-            sw['wait_s'] += min(dt, TICK_GAP_S)
+            sw['wait_s'] += max(0.0, dt - (self.paused_s - self._paused_was))      # 程式自己停住的不算
             if sw['wait_s'] > PAGE_LOAD_MAX_S or off > self.wake_timeout:
                 self._log('event', kind='page_load_timeout', n=sw['n'], claimed=sw['claimed'], off_air_s=round(off, 1))
                 self._enter_wait(now, 'page')
@@ -769,7 +779,7 @@ class Show:
             return
         w, fair = self.watch, self._fair(now)
         gone = w is None or (w['state'] == 'standby' and fair - w['last'] > WATCH_STALE_S)
-        if gone or fair - wp['since'] >= WATCH_TAKE_S:
+        if gone or fair - wp['since'] >= WATCH_TAKE_S or now - wp['at'] >= max(WATCH_TAKE_S, self.wake_timeout / 2):   # 實際時間過半也叫，留時間給導播
             self._external_wake(wp['event'], now)
 
     # ---------- 突發事件：觀眾提問 ----------
@@ -1009,7 +1019,7 @@ class Show:
     def _wake(self, event_id, now):
         """只由 _enter_wait 呼叫，一次等待一次。有人值班就交給值班（watch 結束＝通知導播）；沒人值班就直接叫外部喚醒。"""
         if self._watch_present(now):
-            self.wake_pending = {'event': event_id, 'since': self._fair(now)}
+            self.wake_pending = {'event': event_id, 'since': self._fair(now), 'at': now}
             self._log('wake', event_id=event_id, sent=True, method='watch',
                       note='值班中，等導播接手；20 秒內沒人接手才叫外部喚醒')
             return
@@ -1081,6 +1091,8 @@ class Show:
             return {'ok': True}
 
     def _giveup(self, now):
+        if self.wake_pending is not None:      # 值班通知過，但沒有人接手，外部喚醒也還沒叫（程式停住太久）：收尾前一定叫一次
+            self._external_wake(self.wake_pending['event'], now)
         self._end_wait()
         self._idle_stop(now, 'giveup')
         g = self.sud.get('game_stall', {})
