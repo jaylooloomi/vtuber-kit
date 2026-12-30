@@ -343,6 +343,16 @@ const cases = {
     say('甲'); await w.run(500); say('倒', { countdown: 5 }); await w.run(300); w.send('clear_subtitle'); await w.run(4000);
     assert.deepStrictEqual(order(), ['甲']); assert.deepStrictEqual(dropped(), [{ match: 5, why: 'cut' }]);
   },
+  '重開閘門開著時：排隊的字幕全部留著不出聲，放行後照順序講完，超過 3 句也不丟': async () => {
+    const { w, a, say, order } = await counting();
+    say('甲'); await w.run(500); w.send('reload_game', { fail: false }); await w.run(300);
+    ['乙', '丙', '丁', '倒', '乙'].forEach((t) => say(t)); await w.run(2600);
+    const gate = () => w.posts.filter((p) => p.name === 'reloadGate').map((p) => p.data.phase);
+    assert(gate().includes('loading') && !gate().includes('release'), '測試前提：甲講完了、閘門還開著 ' + gate());
+    assert.deepStrictEqual(order(), ['甲'], '閘門開著不可以出聲');
+    a.gameLoad(); await w.run(15000);
+    assert(gate().includes('release')); assert.deepStrictEqual(order(), ['甲', '乙', '丙', '丁', '倒', '乙']);
+  },
   '每秒的 alive 帶著比賽剩幾秒': async () => {
     const { w, a, g } = await counting(); g.remaining = 42.5;
     const G = a.els.game.contentWindow.__APEX__; w.later(() => { G.game.update(0, 0.05); G.world.render(); }, 50, true);
