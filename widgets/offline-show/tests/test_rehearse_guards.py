@@ -8,8 +8,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +19,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import rehearse as RH  # noqa: E402
 
 OK_FLOW = []
+WARN = '警告：紀錄檔少了 12 筆（寫檔太慢時丟掉的，加上關閉時 15 秒內沒寫完的）'
 
 
 class FakePage:
@@ -132,6 +135,9 @@ class EnvPrecheckExitTests(unittest.TestCase):
             self.assertEqual(res['run_status'], 'env_failed')
             self.assertIs(res['env_precheck_ok'], False)
             self.assertNotIn('mp4', res)
+            # 伺服器是真的：標準錯誤進檔案、正常收尾，紀錄的檢查有跑
+            self.assertTrue((out / 'server-stderr.txt').exists())
+            self.assertEqual((res['server_exit'], res.get('server_killed'), res['log_problems']), (0, None, []))
         finally:
             for k, v in saved.items():
                 if v is None:
@@ -145,6 +151,43 @@ class EnvPrecheckExitTests(unittest.TestCase):
                 os.environ['OFFLINE_SHOW_VOICE_DIR'] = old_env
             shutil.rmtree(out, ignore_errors=True)
             shutil.rmtree(voice, ignore_errors=True)
+
+
+class ServerLogTests(unittest.TestCase):
+    """伺服器印很多錯誤也不會卡住；掉紀錄、壞行、被強制關閉都算這一場不合格。"""
+
+    def go(self, code, stop_s=20):
+        d = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True); res = {}
+        with unittest.mock.patch.object(RH, 'SERVER_STOP_S', stop_s):
+            srv = RH.start_server([sys.executable, '-c', code], {k: v for k, v in os.environ.items() if k != 'PYTHONUTF8'}, d / 'e.txt')
+            t = time.monotonic(); RH.stop_server(srv, res); sec = time.monotonic() - t
+            return res, RH.log_problems(res, [{'kind': 'log_end'}], d / 'e.txt'), (d / 'e.txt').stat().st_size, sec
+
+    def test_a_noisy_server_still_finishes_by_itself(self):
+        res, bad, size, sec = self.go("import sys; sys.stderr.write('x' * 300000); sys.stdin.read()")
+        self.assertEqual((res, bad, size), ({'server_exit': 0}, [], 300000)); self.assertLess(sec, 15)
+
+    def test_a_killed_or_crashed_server_is_a_problem(self):
+        res, bad, _, _ = self.go('import time; time.sleep(60)', stop_s=0.5)
+        self.assertTrue(res['server_killed']); self.assertEqual(len(bad), 1); self.assertIn('強制關閉', bad[0])
+        self.assertEqual(self.go(f'import sys; print({WARN!r}, file=sys.stderr)')[1], ['紀錄少了 12 筆'], '真的行程印出來的中文讀得到')
+        self.assertIn('結束碼 7', self.go('raise SystemExit(7)')[1][0])
+
+    def test_lost_and_broken_records_are_a_problem(self):
+        d = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True); e = d / 'e.txt'; end = {'kind': 'log_end'}
+        f = lambda logs, text='', **res: (e.write_text(text, encoding='utf-8'), RH.log_problems(dict(res, server_exit=0), logs, e))[1]
+        self.assertEqual(f([{'kind': 'start'}, end], '其他訊息'), [])
+        self.assertEqual(f([{'kind': 'log_dropped', 'n': 3}, {'kind': 'log_dropped', 'n': 4}, end]), ['紀錄少了 7 筆'])
+        self.assertEqual(f([{'kind': 'start'}], f'{WARN}\n'), ['紀錄少了 12 筆'])
+        self.assertEqual(f([{'kind': 'start'}, end], show_bad_lines=2), ['show.jsonl 有 2 行壞掉'])
+        self.assertIn('log_end', f([{'kind': 'start'}])[0])
+        self.assertIn("print(f'警告：紀錄檔少了 {left} 筆", (ROOT / 'server.py').read_text(encoding='utf-8'), '和伺服器印的字一致')
+
+    def test_incomplete_log_never_counts_as_ok_or_as_the_expected_failure(self):
+        for res, flow in (({'log_problems': ['x']}, []), ({'log_problems': ['x'], 'run_error': 'y'}, ['缺'])):
+            st = RH.run_status(res, flow, no_capture=True)
+            self.assertEqual((st, RH.exit_code(st), RH.exit_code(st, True)), ('log_failed', 1, 1))
+        self.assertEqual(RH.run_status({'log_problems': []}, [], no_capture=True), 'ok')
 
 
 class FrameSizeTests(unittest.TestCase):

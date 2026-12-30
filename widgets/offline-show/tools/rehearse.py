@@ -17,6 +17,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -194,11 +195,51 @@ def hz_last(ts, span_ms):
     return round(n / (span_ms / 1000), 1)
 
 
+def start_server(cmd, env, err_path):
+    """伺服器的標準錯誤寫到檔案：接到管線卻不讀，寫滿 64 KB 後伺服器會卡住，收尾時只能強制關掉。"""
+    with open(err_path, 'wb') as err:
+        return subprocess.Popen(cmd, cwd=str(HERE), env=dict(env, PYTHONIOENCODING='utf-8'), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+
+
+def stop_server(srv, result):
+    """請伺服器把紀錄寫完再離開；terminate() 在 Windows 是直接砍掉，還沒寫的會遺失。"""
+    srv.stdin.close()
+    try:
+        srv.wait(timeout=SERVER_STOP_S)
+    except subprocess.TimeoutExpired:
+        srv.kill()
+        srv.wait(timeout=5)
+        result['server_killed'] = True
+    result['server_exit'] = srv.returncode
+
+
+def log_problems(result, logs, err_path):
+    """這一場的紀錄可不可以當證據。回傳問題清單，空的才算完整。"""
+    out = []
+    if result.get('server_killed'):
+        out.append(f'伺服器 {SERVER_STOP_S} 秒內沒有結束，被強制關閉')
+    elif result.get('server_exit'):
+        out.append(f'伺服器異常結束（結束碼 {result["server_exit"]}）')
+    if result.get('show_bad_lines'):
+        out.append(f'show.jsonl 有 {result["show_bad_lines"]} 行壞掉')
+    lost = sum(x.get('n', 0) for x in logs if x['kind'] == 'log_dropped')
+    said = re.findall('紀錄檔少了 ([0-9]+) 筆', err_path.read_text(encoding='utf-8', errors='replace')) if err_path.exists() else []
+    lost = max([lost] + [int(n) for n in said])      # 伺服器收尾時印的是總數，含已寫明的 log_dropped
+    if lost:
+        out.append(f'紀錄少了 {lost} 筆')
+    if logs and logs[-1]['kind'] != 'log_end' and not out:
+        out.append('紀錄最後沒有 log_end，可能少了幾筆')
+    return out
+
+
 def run_status(result, flow, no_capture):
     """ok 只有在流程走完、沒有 run_error，且（錄影時）成品已產出、環境全程合格；其餘一律 failed。
-    環境：開錄前不合格 → env_failed（未錄影）；錄影中變差 → env_degraded（那場不能當合格證據）。"""
+    環境：開錄前不合格 → env_failed（未錄影）；錄影中變差 → env_degraded（那場不能當合格證據）。
+    紀錄不完整（掉紀錄、壞行、伺服器被強制關閉）→ log_failed：流程與語音的檢查都靠紀錄，少了就不能算數。"""
     if not no_capture and result.get('env_precheck_ok') is False:
         return 'env_failed'
+    if result.get('log_problems'):
+        return 'log_failed'
     if flow or result.get('run_error'):
         return 'failed'
     if not no_capture and result.get('voice_lines_failed') and not result.get('voice_lines_played'):
@@ -211,10 +252,10 @@ def run_status(result, flow, no_capture):
 
 
 def exit_code(status, expect_failure=False):
-    """預設：ok → 0，failed → 1，環境不合格或變差 → EXIT_ENV(3)。刻意測失敗（expect_failure）：failed → 2（預期的失敗，已記錄），ok → 1。"""
+    """預設：ok → 0，failed、log_failed → 1，環境不合格或變差 → EXIT_ENV(3)。刻意測失敗（expect_failure）：failed → 2（預期的失敗，已記錄），ok → 1。"""
     if status in ('env_failed', 'env_degraded'):
         return EXIT_ENV
-    if expect_failure:
+    if expect_failure:            # 紀錄不完整（log_failed）不是預期中的那種失敗
         return 2 if status == 'failed' else 1
     return 0 if status == 'ok' else 1
 
@@ -333,7 +374,8 @@ def run(a):
         env['OFFLINE_SHOW_WAKE_CMD'] = a.wake_cmd           # (c-dry) 假導播：JSON 陣列，不經 shell
         env['OFFLINE_SHOW_DIRECTOR_LOG'] = str(out / 'fake-director.log')
     (out / 'lease.json').unlink(missing_ok=True)
-    srv = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    err_path = out / 'server-stderr.txt'
+    srv = start_server(cmd, env, err_path)
     for _ in range(100):
         try:
             api(port, 'GET', '/api/state'); break
@@ -575,20 +617,16 @@ def run(a):
             webm.unlink()   # 環境不合格：未錄影，不留空的錄影檔
         if standby_proc is not None and standby_proc.poll() is None:
             standby_proc.terminate()
-        srv.stdin.close()          # 請伺服器把紀錄寫完再離開；terminate() 在 Windows 是直接砍掉，還沒寫的會遺失
-        try:
-            srv.wait(timeout=SERVER_STOP_S)
-        except subprocess.TimeoutExpired:
-            srv.kill()
-            srv.wait(timeout=5)
-            result['server_killed'] = True
-        result['server_exit'] = srv.returncode
+        stop_server(srv, result)
         time.sleep(0.2)
     # 開錄前就不合格時還沒有任何紀錄（show.jsonl 不存在）：照空紀錄處理，結果仍寫入 result.json
     logs, bad_lines = read_show_log(log) if log.exists() else ([], 0)
     result['show_bad_lines'] = bad_lines   # 壞行跳過並記數量（寫入已加鎖；這裡只是防線）
     if bad_lines:
         print(f'show.jsonl 有 {bad_lines} 行壞掉，已跳過', file=sys.stderr)
+    result['log_problems'] = log_problems(result, logs, err_path)
+    if result['log_problems']:
+        print('紀錄不完整：' + '、'.join(result['log_problems']), file=sys.stderr)
     flow = flow_problems(a.plan, logs)
     result['flow_missing'] = flow
     if flow:

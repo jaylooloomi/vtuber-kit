@@ -343,7 +343,8 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 
 ## 開錄前環境檢查與結束碼（彩排錄影）
 
-- 收尾：關掉伺服器的標準輸入請它寫完紀錄再結束，最多等 25 秒，逾時才強制結束；`result.json` 記 `server_exit` 與 `server_killed`。
+- 收尾：關掉伺服器的標準輸入請它寫完紀錄再結束，最多等 25 秒，逾時才強制結束；`result.json` 記 `server_exit` 與 `server_killed`。伺服器的標準錯誤寫在同一個資料夾的 `server-stderr.txt`。
+- 紀錄要完整才算數：掉紀錄、壞行、伺服器被強制關閉或異常結束、最後沒有 `log_end`，都列在 `log_problems`，這一場是 `run_status: log_failed`。
 - 開錄前：播出頁待機 10 秒，最近這段的每秒畫面更新次數要至少 55 次才錄。不合格就不錄影（不產生 webm、mp4），結束碼 3，`result.json` 寫明 `env_precheck_hz`、`run_status: env_failed`。
 - 錄影中：整場的平均每秒更新低於 55 次，標為 `env_degraded`，結束碼 3，這一場不能當合格證據。
 - 錄影後：影格必須是 1280×720；語音全部失敗（沒有任何一句播出）不算成功。
@@ -352,7 +353,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 | 結束碼 | 意思 |
 | --- | --- |
 | 0 | 合格（`run_status: ok`） |
-| 1 | 失敗：流程缺項、中途停止、`run_error`、沒有 mp4、影格尺寸不是 1280×720、語音全部失敗、錄影不可信 |
+| 1 | 失敗：紀錄不完整（`log_failed`，加了 `--expect-failure` 也是 1）、流程缺項、中途停止、`run_error`、沒有 mp4、影格尺寸不是 1280×720、語音全部失敗、錄影不可信 |
 | 2 | 刻意測失敗（`--expect-failure`），且真的失敗 |
 | 3 | 環境：開錄前不合格（未錄影），或錄影中變差 |
 
