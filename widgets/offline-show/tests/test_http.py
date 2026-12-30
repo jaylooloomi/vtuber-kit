@@ -86,6 +86,7 @@ class HttpTests(unittest.TestCase):
         st, raw = self.ctl({'cmd': 'format_disk', 'cmd_id': 'x9'})
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)['status'], 'failed')
+        self.assertEqual(self.srv.show.close_log(10), 0)      # 紀錄由背景執行緒寫檔：等它寫完再比對
         self.assertIn('rejected', self.log.read_text(encoding='utf-8'))
 
     def test_static_and_traversal(self):
