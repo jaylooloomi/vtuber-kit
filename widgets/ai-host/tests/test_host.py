@@ -145,11 +145,25 @@ class S(unittest.TestCase):
             c={'comments':[{'name':'阿明','text':'嗨'}]}
             s.assertEqual([post(c),post(c),post(c),post({'kind':'chat'})],[{'busy':True},{'rejected':True},{'say':'嗨'},{'busy':True}])
         s.assertGreater(calls[0],calls[3])
+class L(unittest.TestCase):
+    def test_look_follows_host(s):
+        for d in [{'kind':'chat'},{'comments':[{'name':'阿明','text':'你頭髮什麼顏色'}]}]:
+            s.assertIn('粉紅色頭髮',server.prompt({**d,'look':'粉紅色頭髮'}));s.assertNotIn('橘',server.prompt({**d,'look':'粉紅色頭髮'}))
+            for none in [{},{'look':''},{'look':None}]:
+                p=server.prompt({**d,**none});s.assertIn('不要描述髮色',p);s.assertNotIn('橘',p)
+    def test_persona_has_no_fixed_look(s):
+        t=(Path(server.__file__).parent/'persona.md').read_text(encoding='utf-8')
+        s.assertIn('【你的外表】',t)
+        for w in ['橘','短髮','耳機']: s.assertNotIn(w,t)
+    def test_list_looks_fit_prompt(s):
+        for c in json.loads((Path(server.__file__).parent/'web/characters/list.json').read_text(encoding='utf-8')): s.assertIn(c['look'],server.prompt({'kind':'chat','look':c['look']}))
 class P(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'),'沒有 node，略過網頁留言測試')
     def test_page(s): s.js('live-page.test.js')
     @unittest.skipUnless(shutil.which('node'),'沒有 node，略過角色切換測試')
     def test_characters(s): s.js('characters.test.js')
+    @unittest.skipUnless(shutil.which('node'),'沒有 node，略過主持人就緒測試')
+    def test_ready(s): s.js('host-ready.test.js')
     def js(s,name):
         r=subprocess.run([shutil.which('node'),str(Path(__file__).with_name(name))],capture_output=True,text=True,encoding='utf-8',timeout=60)
         s.assertEqual(r.returncode,0,r.stdout+r.stderr)
