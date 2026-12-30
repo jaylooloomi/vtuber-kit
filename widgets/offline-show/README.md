@@ -171,7 +171,7 @@ python control.py recover --by director [--to C]  # 接手 → reload_game → g
 
 ## 比賽狀態與交還
 
-每次送出 `start_match` 都給一個新的場次編號（欄位 `match`，從 1 起算）。播出頁真的開賽時記下編號，之後的比賽事件（`start`、`alive`、`tenSeconds`、`matchEnd`、`revealTimeout`、領先、吃到道具等）都帶「發生時那一場」的編號；不是目前這一場的一律不採用，同一場同一種事件記一筆 `game_ignored`（寫明 `match` 與 `now`）。所以同一頁重打時，舊的一場晚到的倒數或賽果不會算到新的一場。`hidden`、`visible`、`reloadGate` 不是比賽事件，不看編號。沒帶編號的比賽事件照下表的狀態判斷。
+每次送出 `start_match` 都給一個新的場次編號（欄位 `match`，從 1 起算）。播出頁真的開賽時記下編號，之後的比賽事件（`start`、`alive`、`tenSeconds`、`matchEnd`、`revealTimeout`、領先、吃到道具等）都帶「發生時那一場」的編號；不是目前這一場的一律不採用，同一場同一種事件記一筆 `game_ignored`（寫明 `match` 與 `now`）。編號只接受真正的整數，`true`、`1.0`、`"1"` 都拒絕（`match` 記空的，寫明原因）。所以同一頁重打時，舊的一場晚到的倒數或賽果不會算到新的一場。`hidden`、`visible`、`reloadGate` 不是比賽事件，不看編號。沒帶編號的比賽事件照下表的狀態判斷。
 
 這一場比賽進行到哪裡，引擎只記一個狀態（`/api/state` 的 `match.stage`），也只在一個地方改（`show/engine.py` 的 `_set_stage`，每次改變記一筆 `match_stage`）：`none` 還沒開過、`starting` 已送出開賽但還沒收到 `start`、`playing` 進行中、`over` 已分出勝負（有賽果）、`lost` 已作廢（頁面上可能還在跑，但節目不再理它）。
 
@@ -373,7 +373,7 @@ python tests/test_countdown.py       # 剩十秒的倒數：提問 0～7 次、�
 python tests/test_random_ops.py       # 隨機操作：固定種子混合導播指令與播出頁狀況，每一步檢查恆真條件，停手 10 分鐘內必須到片尾、停止或在等導播且喚醒過；操作含寫檔變慢、計時停頓、同頁重打時舊場事件晚到、比賽中多次提問、剩十秒前停住；約 400 組。大量跑：python tests/random_ops.py . <起始種子> <幾組>
 python tests/test_plain_show.py       # 沒有導播接手的演出，送給播出頁的指令和提交 cf9725c 相同，只多了 `start_match` 的場次編號與倒數的 `countdown`（60 組固定輸入；其中 6 組提問或事件撞上剩十秒，照倒數優先的規則重新產生），1 項
 python tests/test_slow_disk.py      # 慢硬碟與停頓：開檔、寫入、flush 各慢 8 秒時 state 0.5 秒內回應、不判卡住、只開賽一次、watch 不結束；多執行緒寫檔順序與記憶體相同、一直寫不進去節目照演、佇列滿了補記、外部指令很慢、每種計時遇到停頓與真的卡住、各種結束方式都寫完，34 項
-python tests/test_match_number.py   # 比賽場次：事件帶編號、舊的一場晚到的事件不採用並留紀錄、接手當下晚到的開賽通知照收，7 項
+python tests/test_match_number.py   # 比賽場次：事件帶編號、舊的一場晚到的事件不採用並留紀錄、只接受整數編號、接手當下晚到的開賽通知照收，8 項
 python tests/test_page_player.py     # 播出頁接線（node 跑真的 web/player.js，假 DOM）：兩頁的表情頻道、失去資格關閉頻道、開賽指令比遊戲早到、載入完成的判斷、停止狀態的新頁、標題卡、字幕排隊、交還後要不要露出遊戲，1 項（25 個情境）
 python tests/test_http.py            # HTTP：Host／Origin／標頭、白名單、路徑穿越、--sim 開關、計數欄位、/lead.js、/api/voices、/api/watch、Content-Length／seq／ms 型別錯誤回 400、播出頁代號（先到先得、預覽頁與舊頁 409、讓位、逾時、載入中寬限 30 秒與已載入後 5 秒）、拒絕請求時內容晚到仍收得到回應且不影響連線、比賽事件的場次編號，39 項
 python tests/test_control_cli.py     # 端到端：真的伺服器與 control.py 子行程，take → renew → scene → say → reload_game → release → take → stop；伺服器沒開時 status 只印一行錯誤；測試開到一半失敗或被強制結束都不留下 server.py，5 項

@@ -79,6 +79,17 @@ class MatchNumberTests(unittest.TestCase):
         self.assertEqual(s.show.stage, 'lost')
         self.assertEqual(s.show.game_event('start', {}, match=1), {'ok': True}); self.assertEqual(s.show.stage, 'playing')
 
+    def test_only_a_real_integer_is_a_match_number(self):
+        """true 和 1.0 在程式裡都「等於」1：不可以當成第 1 場。"""
+        s = near_end()
+        for bad in (True, 1.0):
+            for name in ('alive', 'tenSeconds', 'matchEnd', 'matchEnd'):
+                last = s.show.last_event; self.assertTrue(s.show.game_event(name, {'winner': 1, 'margin': 80, 'left': 5}, match=bad).get('ignored'), (name, bad))
+                self.assertEqual((s.show.stage, s.show.last_event, s.show.pending_game), ('playing', last, None), (name, bad))
+        self.assertEqual([(x['event'], x['match'], x['reason']) for x in s.logs('game_ignored')],
+                         [(n, None, '場次編號不是整數') for n in ('alive', 'tenSeconds', 'matchEnd')], '同一種只留一筆')
+        s.show.game_event('matchEnd', {'winner': 1, 'margin': 3}, match=1); self.assertEqual(s.show.stage, 'over')
+
     def test_bad_number_is_refused_and_missing_number_follows_the_stage(self):
         s = near_end()
         for bad in ('1', [1], 1.5, 0, -1, {}):

@@ -1380,7 +1380,7 @@ class Show:
             data = data or {}
             if self.swap is not None and name not in ('hidden', 'visible', 'reloadGate'):
                 return {'ok': True, 'ignored': True}   # 等播出頁期間還沒有比賽，頁面的遊戲事件都不採用
-            if match is not None and match != self.match_n and name not in ('hidden', 'visible', 'reloadGate'):
+            if match is not None and (type(match) is not int or match != self.match_n) and name not in ('hidden', 'visible', 'reloadGate'):
                 return self._game_old(name, match)     # 同一頁重打：上一場的倒數、賽果可能這時才到
             # 卡住的判斷只看「畫面有前進」（alive，見 web/gameprogress.js）：遊戲的其他事件（吃到、撞牆…）
             # 在畫面凍住、只有更新還在跑時也會出現，不能用來延長沉默時間
@@ -1475,10 +1475,11 @@ class Show:
         return {'ok': True, 'ignored': True}
 
     def _game_old(self, name, match):
-        key = (match if isinstance(match, int) else None, name)
+        key = (match if type(match) is int else None, name)      # true、1.0 都「等於」1，要看型別
         if key not in self._old_seen:
             self._old_seen.add(key)
-            self._log('game_ignored', event=name, stage=self.stage, match=key[0], now=self.match_n, reason='不是目前這一場')
+            self._log('game_ignored', event=name, stage=self.stage, match=key[0], now=self.match_n,
+                      reason='場次編號不是整數' if key[0] is None else '不是目前這一場')
         return {'ok': True, 'ignored': True}
 
     # ---------- 模擬注入（只給測試與彩排，由 server 的 --sim 旗標開放）----------
