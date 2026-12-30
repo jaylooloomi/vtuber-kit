@@ -315,6 +315,13 @@ class QuestionRecordTests(Base):
         self.assertEqual(self.asked(s, 'q'), ['ack', 'unanswered'])
 
 
+    def test_closing_the_server_records_unanswered_questions(self):
+        import server
+        srv, httpd = server.build(0, str(HERE / 'examples' / 'synthetic-script.json'), None, sim=True, fake_model=True); httpd.server_close()
+        srv.show.start(); self.assertEqual(srv.show.viewer_question('q', '合成提問')['status'], 'accepted'); srv.close()
+        self.assertEqual([(x['status'], x.get('reason')) for x in srv.show.events_log if x['kind'] == 'question'][-1], ('unanswered', '伺服器關閉'))
+
+
 class NumberTests(unittest.TestCase):
     def test_page_server_and_readme_agree(self):
         js = (HERE / 'web' / 'player.js').read_text(encoding='utf-8')
