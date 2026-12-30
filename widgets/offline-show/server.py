@@ -206,6 +206,7 @@ class Server:
     def close(self, timeout=LOG_CLOSE_S):
         """收尾：停止計時、結束模型程序、把紀錄寫完再關檔。每一步都有時間上限。回傳還有幾筆紀錄沒寫進檔案。"""
         self.stop_flag.set()
+        self.show.end_questions('伺服器關閉')
         if self.session is not None:
             self.session.close()
         return self.show.close_log(timeout)

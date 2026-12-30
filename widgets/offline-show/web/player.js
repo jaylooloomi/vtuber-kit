@@ -133,8 +133,26 @@
   }
   // 重新載入閘門（web/reloadgate.js）：閘門開著時字幕照收、不播、不丟
   function holding() { return !!(RG && RG.holding()); }
-  function drainSubs() { while (subQueue.length && !curVoice && !holding()) showSub(subQueue.shift()); }
-  function queueSub(d) { if (stopped) return; subQueue.push(d); if (subQueue.length > 3 && !holding()) subQueue.shift(); drainSubs(); }
+  // 倒數（指令帶 countdown＝第幾場）：輪到它的那一刻才判斷來不來得及，比賽結束、換了一場、或剩十秒已過太久就不講，回報伺服器留紀錄
+  const COUNT_LATE_S = 2.8;   // 伺服器承諾 3 秒內開口（show/engine.py 的 COUNT_LATE_S）；從這裡到真的出聲約 0.1～0.2 秒
+  function countBad(d) {
+    if (!matchOn || matchNo !== d.countdown) return 'over';
+    return G && G.game && G.game.remaining < 10 - COUNT_LATE_S ? 'late' : null;
+  }
+  function dropCount(d, why) { post('/api/game', { name: 'countdownDropped', data: { match: d.countdown, why } }); }
+  function drainSubs() {
+    while (subQueue.length && !curVoice && !holding()) {
+      const d = subQueue.shift(), why = d.countdown ? countBad(d) : null;
+      if (why) dropCount(d, why); else showSub(d);
+    }
+  }
+  // 倒數排到最前面：正在講的那句講完就輪到它，其他還沒開始的往後
+  function queueSub(d) {
+    if (stopped) return;
+    if (d.countdown) subQueue.unshift(d); else subQueue.push(d);
+    if (subQueue.length > 3 && !holding()) subQueue.splice(subQueue[0].countdown ? 1 : 0, 1);
+    drainSubs();
+  }
   // 重新載入閘門：還在說話就等講完（最多 6 秒）→ 收掉字幕 → 換 iframe → 等載入與畫面順暢 → 放行排隊的字幕
   const RG = window.OfflineReloadGate ? window.OfflineReloadGate.create({
     now, raf: (f) => requestAnimationFrame(f), later: (f, ms) => setTimeout(f, ms), clear: (id) => clearTimeout(id),
@@ -155,6 +173,7 @@
   }
   // 立刻停：清掉排隊、取消等待中的字幕、停掉正在播的語音
   function cutSpeech() {
+    subQueue.filter((d) => d.countdown).forEach((d) => dropCount(d, 'cut'));
     subQueue = [];
     if (curVoice) { const h = curVoice; curVoice = null; if (SubAudio) SubAudio.cancel(h); }
   }
@@ -408,7 +427,7 @@
   setInterval(() => {
     if (!matchOn || !G || stopped || progress() === aliveSent) return;
     aliveSent = progress();
-    postMatch('alive', {});
+    postMatch('alive', { left: G.game.remaining });   // left：比賽剩幾秒，伺服器用來把剩十秒前的位置留給倒數
   }, 1000);
 
   // ---- 主持人表情與嘴型 ----

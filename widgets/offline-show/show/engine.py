@@ -8,6 +8,7 @@
 - 每次進入等導播只喚醒一次（_enter_wait 是唯一入口）；喚醒指令以參數陣列執行，不經 shell，參數裡不放觀眾留言。
 - 握著 self.lock 時不做任何可能很慢的事：紀錄檔由背景執行緒寫（show/logfile.py），喚醒與提醒指令在自己的執行緒啟動（_launch）。
 - 程式自己停住的時間不算成對方沒有動靜：這類判斷一律用 _fair，不直接用 clock()。
+- 倒數（剩十秒那句）優先於任何還沒開始講的句子；來不及就取消並留紀錄，不會在賽後補講（見 _tick_count）。
 """
 import json
 import os
@@ -40,6 +41,9 @@ DEFAULT_LINE_S = 4.0
 VOICE_GAP_S = 0.25      # 語音播完後留的小間隔，下一句才接
 VOICE_TAIL_S = 0.6      # 播出頁是輪詢取得台詞，從伺服器發出到瀏覽器開始播約 0.4～0.5 秒；這段要算進「還在講」，否則下一句會切掉上一句
 TICK_GAP_S = 1.0  # 兩次計時最多隔這麼久；更久就是程式自己停住了，多出來的時間不算成對方沒有動靜（見 _fair）
+COUNT_AT_S = 10.0      # 遊戲剩這麼多秒時送 tenSeconds
+COUNT_LATE_S = 3.0     # 倒數最晚在剩十秒之後這麼久內開口，來不及就不講。最後由播出頁在出聲前判斷（web/player.js 的 COUNT_LATE_S）
+COUNT_OVER_S = 1.0     # 剩十秒之前才要開始的句子，最多講到剩十秒之後這麼久；會超過就先不講，把位置留給倒數
 LAUNCH_WAIT_S = 0.2   # 啟動喚醒或提醒指令時最多等結果這麼久；平常幾毫秒就好，更慢就不等，結果出來再補紀錄
 TICK_HALT_N = 5   # 計時連續失敗這麼多次就進安全畫面
 PLACEHOLDER = {'line': '（未設定台詞）', 'mood': 'calm'}   # 腳本漏寫突發事件台詞時才會出現
@@ -155,6 +159,10 @@ class Show:
         self.held = None
         self._game_wait = None        # 正在等遊戲事件的 cue 與開始等的時候的 paused_s
         self.pending_game = None      # 等待中的遊戲觸發事件（例如 tenSeconds），由 on_game 的 cue 取用
+        self.ten_at = None            # 估計剩十秒的時刻（播出頁每秒的 alive 帶著比賽剩幾秒）；None＝不知道，或沒有比賽
+        self.count_until = None       # 剛送出的倒數預計講到什麼時候：播出頁回報沒講時，用它把佔住的時間放掉
+        self.count_closed = 0         # 哪一場的倒數已經取消並記過了（同一場不重複記）
+        self.q_wait = None            # 倒數快到了才來的觀眾提問：{'event', 'text'}，倒數講完再回答
         self.resume_cue = None        # goto_cue 設定的接回點；release 沒指定 --to 時用它
         self.budget = {'calls': 0, 'max': 1}
         self.seen_events = set()
@@ -163,6 +171,7 @@ class Show:
         self.line_idx = defaultdict(int)
         self.event_cool = {}
         self.speaking_until = 0.0
+        self.voice_free = 0.0         # 估計播出頁把送過去的句子全部講完的時刻（頁面會排隊，可能比 speaking_until 晚）
         self.speaking_mood = 'calm'
         self.outbox = []
         self.seq = 0
@@ -279,6 +288,9 @@ class Show:
             self.played = set()
         if stage not in ('playing', 'over'):
             self.follow = False
+        if stage != 'playing':
+            self.ten_at = None
+            self._cancel_count({'over': '比賽已結束', 'starting': '換了一場'}.get(stage, '這一場已放棄'))
         if was != stage:
             self._log('match_stage', frm=was, to=stage, why=why)
 
@@ -298,6 +310,8 @@ class Show:
         self.seq += 1
         if kind == 'reload_game':
             self._lose_match(now, 'reload_game')
+        elif kind in ('clear_subtitle', 'stop'):
+            self.voice_free = now         # 頁面把正在講和排隊的都清掉
         self.outbox.append({'seq': self.seq, 'kind': kind, **payload})
         if len(self.outbox) > 300:
             del self.outbox[:100]
@@ -345,12 +359,14 @@ class Show:
         return {'text': text, 'mood': obj.get('mood', 'calm'), 'pose': obj.get('pose'),
                 'duration': obj.get('duration') or DEFAULT_LINE_S, 'voice': obj.get('voice')}
 
-    def _subtitle(self, obj, now):
+    def _subtitle(self, obj, now, **extra):
         d = self._line_of(obj)
         self.speaking_until = now + d['duration'] + VOICE_TAIL_S
+        queued = self.voice_free > now + VOICE_TAIL_S          # 頁面還在講別的：這句會排在後面
+        self.voice_free = self.voice_free + d['duration'] if queued else self.speaking_until
         self.speaking_mood = d['mood']
         self._send('subtitle', now, text=d['text'], mood=d['mood'], pose=d['pose'], duration=d['duration'],
-                   voice=d['voice'])
+                   voice=d['voice'], **extra)
         self._log('subtitle', text_len=len(d['text']), mood=d['mood'], pose=d['pose'], voice=d['voice'],
                   duration=d['duration'])
         return d
@@ -407,7 +423,7 @@ class Show:
                    on_done=lambda t, p=prop: self._log('receipt', item=p, status='done', source='fx'),
                    on_fail=fail, prop=prop)
 
-    def _emit_cue(self, cid, now):
+    def _emit_cue(self, cid, now, **extra):
         cue = self.cues[cid]
         self.cue_id = cid
         if cue.get('safe'):
@@ -425,7 +441,7 @@ class Show:
         self.played.add(cid)
         self._scene(cue.get('scene', 'main'), now)
         if cue.get('line') is not None:
-            self._subtitle(cue, now)
+            self._subtitle(cue, now, **extra)
         self._fx(cue, now, source=f'cue:{cid}')
         if cue.get('end'):
             self.phase = 'ending'
@@ -471,49 +487,101 @@ class Show:
                 continue
             if cue.get('line') is not None and now < self.speaking_until:
                 break  # 上一句還在播，這句延後（不疊字幕）
+            if cue.get('line') is not None and not self._fits(cue, now):
+                break  # 會講過頭、讓倒數太晚：等倒數（到時這句已經過時，會跳過）
             self.cursor += 1
             self._emit_cue(cid, now)
             if self.phase == 'ending':
                 return
 
     def _emit_on_game(self, cid, cue, now):
-        """on_game 的 cue 等遊戲事件，不靠時間。回傳 False 代表要繼續等。
-        同一時間點的兄弟 cue（例如同分版）只會播一個，其餘跳過。"""
-        ev = self.pending_game
-        if ev is None or ev['name'] != cue['on_game']:
-            # 交還到進行中的比賽：以比賽為準，一直等到事件（比賽卡住由沉默監看處理）
-            if self._game_wait is None or self._game_wait[0] != cid:
-                self._game_wait = (cid, self._paused_was)
-            paused = self.paused_s - self._game_wait[1]      # 等的期間程式自己停住的時間不算：事件可能就卡在外面等
-            if self.show_time - paused > cue['time'] + cue.get('by', S.DEFAULT_BY_S) and not (self.follow and self.stage == 'playing'):
-                self.cursor += 1
-                self._log('cue_skipped', cue=cid, reason='等不到遊戲事件')
-                return True
+        """主線走到 on_game 的 cue：在這裡等遊戲事件（事件到了由 _tick_count 立刻播，不經過這裡）。
+        回傳 False 代表繼續等；太久沒等到、或比賽已經結束，就跳過。"""
+        # 交還到進行中的比賽：以比賽為準，一直等到事件（比賽卡住由沉默監看處理）
+        if self._game_wait is None or self._game_wait[0] != cid:
+            self._game_wait = (cid, self._paused_was)
+        paused = self.paused_s - self._game_wait[1]      # 等的期間程式自己停住的時間不算：事件可能就卡在外面等
+        late = self.show_time - paused > cue['time'] + cue.get('by', S.DEFAULT_BY_S) and not (self.follow and self.stage == 'playing')
+        if not late and self.stage != 'over':
             return False
-        if cue.get('line') is not None and now < self.speaking_until:
-            return False
-        if not self._when_ok(cue.get('when'), ev['data']):
-            self.cursor += 1
-            self._log('cue_skipped', cue=cid, reason='條件不符')
-            return True
-        self.pending_game = None
         self.cursor += 1
-        self._emit_cue(cid, now)
-        while self.cursor < len(self.order):   # 跳過同時間點的其他分支
-            sib = self.cues[self.order[self.cursor]]
-            if sib.get('on_game') != cue['on_game'] or sib['time'] != cue['time']:
-                break
-            self.cursor += 1
-            self._log('cue_skipped', cue=sib['id'], reason='同組已播出另一版')
+        self._log('cue_skipped', cue=cid, reason='等不到遊戲事件' if self.stage != 'over' else '比賽已結束')
         return True
 
+    # ---------- 倒數（on_game 的 cue） ----------
+    def _count_at(self, name='tenSeconds'):
+        """還沒播的倒數 cue 是第幾個；None＝沒有（播過了，或腳本沒有）。"""
+        return next((i for i in range(self.cursor, len(self.order)) if self.cues[self.order[i]].get('on_game') == name), None)
+
+    def _fits(self, obj, now):
+        """現在開始講這一句，會不會讓倒數太晚？不會才回傳 True。倒數已經到了、還沒送出時一律 False。"""
+        if self.pending_game is not None:
+            return False
+        if self.ten_at is None or now > self.ten_at + COUNT_LATE_S or self._count_at() is None:
+            return True
+        end = max(now + VOICE_TAIL_S, self.voice_free) + self._line_of(obj)['duration']
+        return end <= self.ten_at + COUNT_OVER_S
+
+    def _tick_count(self, now):
+        """遊戲事件到了就播倒數：不等節目時間，也不等還沒開始講的句子。正在講的那句不切斷，頁面會把倒數排在它後面、其他句子前面。
+        同一時間點的兄弟 cue（例如同分版）只會播一個，其餘跳過。"""
+        ev = self.pending_game
+        if ev is None or self.controller != 'program' or not (self.phase == 'running' or (self.held and self.held['kind'] == 'question')):
+            return
+        i = self._count_at(ev['name'])
+        if i is None:
+            self._cancel_count('沒有要講的倒數')
+            return
+        t = self.cues[self.order[i]]['time']
+        if i > self.cursor or self.show_time < t:
+            # 節目落後比賽（觀眾提問會讓節目時間停下來）：中間的句子已經過時；之後的台詞跟著比賽走，賽畢就接結算
+            for cid in self.order[self.cursor:i]:
+                self._log('cue_skipped', cue=cid, reason='倒數優先，這句已過時')
+            self.cursor, self.show_time, self.follow = i, t, True
+        said = None
+        while self.cursor < len(self.order):
+            cid = self.order[self.cursor]
+            cue = self.cues[cid]
+            if cue.get('on_game') != ev['name'] or cue['time'] != t:
+                break
+            self.cursor += 1
+            if said is not None or not self._when_ok(cue.get('when'), ev['data']):
+                self._log('cue_skipped', cue=cid, reason='條件不符' if said is None else '同組已播出另一版')
+                continue
+            said = cid
+            self._emit_cue(cid, now, countdown=self.match_n)
+        if said is None:
+            self._cancel_count('沒有符合條件的倒數')
+            return
+        self.pending_game = None
+        self.speaking_until = self.count_until = self.voice_free      # 倒數前面還有正在講的那句：之後的句子要等到全部講完
+        if self.held:
+            self.held['until'] = max(self.held['until'], self.speaking_until)
+
+    def _cancel_count(self, why):
+        """已經到時間、但還沒講的倒數取消，並留紀錄。"""
+        if self.pending_game is not None:
+            self.pending_game, self.count_closed = None, self.match_n
+            self._log('countdown_cancelled', match=self.match_n, where='server', reason=why)
+
+    def _count_dropped(self, data, now):
+        """播出頁輪到倒數時已經來不及（比賽結束、換了一場，或晚太多），或還在排隊就被清掉：沒有出聲。"""
+        why = {'over': '輪到它時這一場已結束', 'late': f'超過剩十秒後 {COUNT_LATE_S:g} 秒', 'cut': '還沒開口就被切掉'}
+        no = data.get('match')
+        self._log('countdown_cancelled', match=no if type(no) is int else None, where='page', reason=why.get(data.get('why'), '頁面沒有講'))
+        if self.count_until is not None and self.speaking_until == self.count_until:
+            if self.held and self.held['until'] == self.count_until:
+                self.held['until'] = now
+            self.speaking_until = self.voice_free = now       # 沒有講：不用等它講完
+        self.count_until = None
+
     def _catch_up(self, want):
-        """交還後以比賽進度為準：跳到第一個符合的 cue，之前還沒播的比賽中台詞已經過時，跳過。"""
+        """以比賽進度為準（交還之後，或節目落後比賽時）：跳到第一個符合的 cue，之前還沒播的比賽中台詞已經過時，跳過。"""
         i = next((i for i in range(self.cursor, len(self.order)) if want(self.cues[self.order[i]])), None)
         if i is None:
             return
         for cid in self.order[self.cursor:i]:
-            self._log('cue_skipped', cue=cid, reason='交還後以比賽進度為準，已過時')
+            self._log('cue_skipped', cue=cid, reason='以比賽進度為準，已過時')
         self.cursor = i
         self.show_time = self.cues[self.order[i]]['time']
 
@@ -521,7 +589,8 @@ class Show:
         self.cursor = self.order.index(cid)
         self.show_time = self.cues[cid]['time']
         self.speaking_until = 0.0
-        self.pending_game = self._game_wait = None
+        self._cancel_count('節目跳到別的段落')
+        self._game_wait = None
 
     # ---------- 換播出頁 ----------
     def page_change(self, what, hidden=None):
@@ -554,7 +623,8 @@ class Show:
         """進入等播出頁，並把狀態整理成「新頁載入後可以直接接著走」的樣子。之後接手、交還、停止都照平常處理。"""
         self.page.update(seen=True, loaded=False, swaps=self.page['swaps'] + 1)
         self.swap = {'n': self.page['swaps'], 'claimed': False, 'wait_s': 0.0}
-        held, self.held = self.held, None         # 提問不再補答；卡住處理到此結束（新頁就是新的遊戲）
+        held = self.held                          # 提問不再補答；卡住處理到此結束（新頁就是新的遊戲）
+        self._end_held('換播出頁')
         was = {'phase': self.phase, 'held': held['kind'] if held else None, 'match': self._match_on(),
                'at': round(self.show_time, 2)}
         if self.phase == 'held':
@@ -563,7 +633,8 @@ class Show:
         self._lose_match(now, 'page')             # 舊的一場隨舊頁消失；已有賽果就保留
         if in_match and self.phase == 'running':
             self._jump(self.order[self.start_cursor], now)
-        self.pending_game = None
+        self._cancel_count('換播出頁')
+        self.voice_free = now
         self.speaking_until = 0.0                 # 被切斷的那句不補講，下一句不必等它
         self._cancel_waits()
         self._log('page_wait', n=self.swap['n'], back_to_start=in_match and self.phase == 'running', **was)
@@ -649,10 +720,12 @@ class Show:
         self.last_tick = now
         self._expire_waits(now)
         self._expire_lease(now)
+        self._tick_q_wait(now)
         if self.swap is not None:
             self._tick_page_wait(now, dt)
             self._tick_watch(now)
             return
+        self._tick_count(now)
         if self.phase == 'running':
             if not (self.page['hidden'] and self._match_on()):
                 # 比賽進行中、播出頁在背景：節目時間停住，回前景再繼續（倒數等句子才不會被跳過）。
@@ -707,29 +780,64 @@ class Show:
                 return self._receipt('viewer_question', 'skipped', '重複事件，不再呼叫模型')
             self.seen_events.add(event_id)
             if self.controller == 'director' or self.phase in ('waiting_director', 'stopped', 'ready', 'ending') or self.held \
-                    or self.swap is not None:
-                what = '等播出頁' if self.swap is not None else self.phase
+                    or self.swap is not None or self.q_wait is not None:
+                what = '等播出頁' if self.swap is not None else '已有提問在等倒數' if self.q_wait else self.phase
                 self.seen_events.discard(event_id)
                 self._log('question', event_id=event_id, status='skipped', reason=f'目前狀態 {what}')
                 return self._receipt('viewer_question', 'skipped', f'目前狀態 {what}，不處理提問')
-            q = self.sud.get('viewer_question', {})
-            timeout = q.get('timeout_s', 3)
-            held = {'kind': 'question', 'event': event_id, 'stage': 'ack', 'until': now + q.get('ack_s', 2.5),
-                    'deadline': self._fair(now) + timeout, 'answer': None, 'answer_done': False, 'ref': None}
-            self.held = held
-            self.phase = 'held'
-            ack = q.get('ack', PLACEHOLDER)
-            self._subtitle(ack, now)
-            held['until'] = max(held['until'], self.speaking_until)   # 接話句要播完才換題
-            self._log('question', event_id=event_id, text_len=len(text or ''), status='ack')
-            if self.budget['calls'] < self.budget['max'] and self.ask is not None:
-                self.budget['calls'] += 1
-                self._log('model_call', event_id=event_id, n=self.budget['calls'])
-                self._ask_async(held, text or '', timeout)
-            else:
-                held['answer_done'] = True
-                self._log('model_call', event_id=event_id, status='skipped', reason='預算用完或未接模型')
+            if not self._fits(self.sud.get('viewer_question', {}).get('ack', PLACEHOLDER), now):
+                self.q_wait = {'event': event_id, 'text': text or ''}
+                self._log('question', event_id=event_id, text_len=len(text or ''), status='deferred', reason='倒數優先，講完倒數再回答')
+                return self._receipt('viewer_question', 'accepted', '已接受，講完倒數再回答')
+            self._begin_question(event_id, text, now)
             return self._receipt('viewer_question', 'accepted', '已接受，等待回覆')
+
+    def _tick_q_wait(self, now):
+        """等倒數的那一題：倒數講完（或取消）就回答；等不到機會就留紀錄，不會無聲無息地消失。"""
+        q = self.q_wait
+        if q is None:
+            return
+        if self.controller != 'program' or self.phase not in ('running', 'held') or self.swap is not None:
+            self._drop_q_wait('導播接手' if self.controller != 'program' else '等播出頁' if self.swap is not None else f'節目狀態 {self.phase}')
+        elif self.phase == 'running' and now >= self.speaking_until and self._fits(self.sud.get('viewer_question', {}).get('ack', PLACEHOLDER), now):
+            self.q_wait = None
+            self._begin_question(q['event'], q['text'], now)
+
+    def _drop_q_wait(self, why):
+        q, self.q_wait = self.q_wait, None
+        if q is not None:
+            self._log('question', event_id=q['event'], status='unanswered', reason=why)
+
+    def _end_held(self, why):
+        """突發事件還沒處理完就結束（換頁、接手、停止、等導播）：還沒回答的提問留一筆紀錄。"""
+        h, self.held = self.held, None
+        if h and h['kind'] == 'question' and h['stage'] != 'speak':
+            self._log('question', event_id=h['event'], status='unanswered', reason=why)
+
+    def end_questions(self, why):
+        """伺服器要關了：還沒回答的提問留紀錄。"""
+        with self.lock:
+            self._end_held(why)
+            self._drop_q_wait(why)
+
+    def _begin_question(self, event_id, text, now):
+        q = self.sud.get('viewer_question', {})
+        timeout = q.get('timeout_s', 3)
+        held = {'kind': 'question', 'event': event_id, 'stage': 'ack', 'until': now + q.get('ack_s', 2.5),
+                'deadline': self._fair(now) + timeout, 'answer': None, 'answer_done': False, 'ref': None}
+        self.held = held
+        self.phase = 'held'
+        ack = q.get('ack', PLACEHOLDER)
+        self._subtitle(ack, now)
+        held['until'] = max(held['until'], self.speaking_until)   # 接話句要播完才換題
+        self._log('question', event_id=event_id, text_len=len(text or ''), status='ack')
+        if self.budget['calls'] < self.budget['max'] and self.ask is not None:
+            self.budget['calls'] += 1
+            self._log('model_call', event_id=event_id, n=self.budget['calls'])
+            self._ask_async(held, text or '', timeout)
+        else:
+            held['answer_done'] = True
+            self._log('model_call', event_id=event_id, status='skipped', reason='預算用完或未接模型')
 
     def _ask_async(self, held, text, timeout):
         def run():
@@ -780,15 +888,14 @@ class Show:
         if h['kind'] == 'question':
             if h['stage'] == 'ack' and now >= h['until']:
                 h['stage'] = 'answer'
-            if h['stage'] == 'answer' and (h['answer_done'] or self._fair(now) >= h['deadline']):
+            if h['stage'] == 'answer' and h['ref'] is None and (h['answer_done'] or self._fair(now) >= h['deadline']):
                 on_time = h['answer_done'] and h.get('answer_at', float('inf')) <= h['deadline']
                 ans = h['answer'] if on_time else None
-                if ans is None:
-                    line = self._fallback_line('viewer_question', 'fallback')
-                    self._log('question', event_id=h['event'], status='fallback')
-                else:
-                    line = {'line': ans, 'mood': 'calm'}
-                    self._log('question', event_id=h['event'], status='answered', text_len=len(ans))
+                h['ref'] = (self._fallback_line('viewer_question', 'fallback'), 'fallback', {}) if ans is None else \
+                    ({'line': ans, 'mood': 'calm'}, 'answered', {'text_len': len(ans)})
+            if h['stage'] == 'answer' and h['ref'] is not None and now >= h['until'] and self._fits(h['ref'][0], now):   # 倒數優先：會擠到倒數就等它講完
+                line, how, kv = h['ref']
+                self._log('question', event_id=h['event'], status=how, **kv)
                 self._subtitle(line, now)
                 h['stage'] = 'speak'
                 h['until'] = self.speaking_until
@@ -836,7 +943,7 @@ class Show:
         """程式處理不了，等導播接手：唯一的入口。每次進來都是新的一次等待，代號不重複，只喚醒一次；
         take、stop、放棄等待（giveup）結束這次等待。代號開頭是原因：stall、page、hidden、halt、lease。"""
         self.wait_n += 1
-        self.held = None
+        self._end_held('等導播接手')
         self.phase = 'waiting_director'
         self._scene(scene, now)
         if scene == 'fallback':        # 備援畫面看得到主持人與字幕（F2 不被蓋掉）；前面的話講完才輪播待機台詞
@@ -995,12 +1102,15 @@ class Show:
         self.prop_fail[prop] += 1
         self._log('receipt', item=prop, status='failed', reason='無回執', count=self.prop_fail[prop])
         pf = self.sud.get('prop_fail', {})
+        line = pf.get('first' if self.prop_fail[prop] == 1 else 'second', PLACEHOLDER)
+        if self._fits(line, now):
+            self._subtitle(line, now)
+        else:
+            self._log('prop_line', status='skipped', reason='留給倒數')
         if self.prop_fail[prop] == 1:
-            self._subtitle(pf.get('first', PLACEHOLDER), now)
             self._send_fx(prop, now)
         else:
             self.disabled_props.add(prop)
-            self._subtitle(pf.get('second', PLACEHOLDER), now)
 
     # ---------- 等待與逾時 ----------
     def _expire_waits(self, now):
@@ -1100,8 +1210,7 @@ class Show:
         else:
             self._expire_lease(now, wake=False)   # 先處理到期（留紀錄、切安全畫面），再接手
             prev = self.controller
-            if self.held:
-                self.held = None
+            self._end_held('導播接手')
             self.lease = {'id': secrets.token_hex(16), 'holder': str(payload.get('by') or 'director')[:32],
                           'expires': now + ttl, 'ttl': ttl}
             self.controller = 'director'
@@ -1242,8 +1351,8 @@ class Show:
         self._end_wait()
         self._idle_stop(now, 'stop')
         self.phase = 'stopped'
-        self.held = None
-        self.pending_game = None
+        self._end_held('緊急停止')
+        self._cancel_count('緊急停止')
         self.resume_cue = None
         self.waits.clear()
         self._lose_match(now, 'stop')
@@ -1277,6 +1386,9 @@ class Show:
             # 在畫面凍住、只有更新還在跑時也會出現，不能用來延長沉默時間
             if self._match_on() and name == 'alive':
                 self.last_event = self._fair(now)
+                left = data.get('left')
+                if type(left) in (int, float) and 0 <= left <= 3600:
+                    self.ten_at = now + left - COUNT_AT_S
             if name in ('hidden', 'visible'):   # 播出頁切換背景／前景（頁面事件；心跳也會帶同樣的狀態，見 heartbeat）
                 self._set_page_hidden(name == 'hidden', now)
                 return {'ok': True}
@@ -1285,16 +1397,22 @@ class Show:
                     return self._game_ignored(name)
                 w = {0: 'p1', 1: 'p2'}.get(data.get('winner'), data.get('winner'))
                 margin = int(data.get('margin') or 0)
-                follow = self.follow
+                unsaid = self._count_at() is not None
+                follow = self.follow or (unsaid and self.controller == 'program')   # 倒數還沒講比賽就結束了：中間的句子都過時，直接接結算
+                if unsaid and self.pending_game is None and self.count_closed != self.match_n:
+                    self._log('countdown_cancelled', match=self.match_n, where='server', reason='比賽已結束，沒有收到剩十秒')
                 self._set_stage('over', now, 'matchEnd', result={'winner': w if w in ('p1', 'p2', 'draw') else 'draw', 'margin': margin})
                 self._log('match_end', winner=self.result['winner'], margin=margin)
                 if follow:
-                    self.follow, self.pending_game = False, None
+                    self.follow = False
                     self._catch_up(lambda c: c.get('needs') == 'match_result')
                 return {'ok': True}
             if name == 'reloadGate':   # 重新載入的說話閘門（頁面回報：speech／loading／settle／release），只記錄，不改流程
                 self._log('gate', seq=data.get('seq'), phase=str(data.get('phase') or '')[:16],
                           reason=str(data.get('reason') or '')[:24])
+                return {'ok': True}
+            if name == 'countdownDropped':
+                self._count_dropped(data, now)
                 return {'ok': True}
             if name == 'revealTimeout':   # 露出逾時：遊戲選單沒收掉，照遊戲凍住的備援流程處理（選單不露給觀眾）
                 self._log('event', kind='reveal_timeout')
@@ -1333,7 +1451,7 @@ class Show:
             items = spec['lines']
             names = {'a': str(data.get('a') or ''), 'b': str(data.get('b') or '')}
             # 挑第一句能填好名字的台詞（{a}、{b} 沒有名字就跳過那句）
-            obj = None
+            obj, was = None, self.line_idx[key]
             for _ in range(len(items)):
                 cand = items[self.line_idx[key] % len(items)]
                 self.line_idx[key] += 1
@@ -1343,6 +1461,10 @@ class Show:
                     break
             if obj is None:
                 return {'ok': True, 'skipped': True, 'reason': '缺少名字'}
+            if not self._fits(obj, now):          # 會講過頭、讓倒數太晚
+                self.line_idx[key] = was
+                self._log('game_line', event=key, status='skipped', reason='留給倒數')
+                return {'ok': True, 'skipped': True}
             self.event_cool[key] = now + spec.get('cooldown', EVENT_COOLDOWN_S)
             self._subtitle(obj, now)
             self._fx(obj, now, source=f'event:{key}')
