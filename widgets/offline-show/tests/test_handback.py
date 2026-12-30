@@ -424,9 +424,22 @@ class FollowMatchTests(unittest.TestCase):
         self.assertEqual(s.show.stage, 'playing', '倒數在比賽結束前講')
         s.until(lambda: s.show.stage == 'over', 20); s.until(lambda: 'R1a' in s.said(), 1)
         skipped = [x['cue'] for x in s.logs('cue_skipped') if '比賽進度' in x['reason']]
-        self.assertEqual(skipped, ['M2', 'M3'], t10)
+        self.assertLess(t10, 2.5, '測試前提：交還時離剩十秒很近，M1 講不完')
+        self.assertEqual(skipped, ['M1', 'M2', 'M3'], 'M1 會壓到倒數，不開始講')
         s.until(lambda: s.show.phase == 'ending')
         self.assertEqual((s.said().count('T1'), start_count(s)), (1, 1))
+        self.assertLessEqual(self.count_at(s), 0.3)
+
+    def test_line_that_fits_before_the_countdown_is_still_told(self):
+        """早 1.5 秒交還：M1 來得及講完，就不可以為了倒數跳過。"""
+        s = playing(30.5); s.cmd('take'); s.step(1); s.cmd('release')
+        s.until(lambda: s.show.phase == 'ending')
+        self.assertEqual([x['cue'] for x in s.logs('cue_skipped') if '比賽進度' in x['reason']], ['M2', 'M3'])
+        self.assertEqual((s.said().count('M1'), s.said().count('T1')), (2, 1)); self.assertLessEqual(self.count_at(s), 3)
+
+    def count_at(self, s):
+        """剩十秒之後幾秒出聲。"""
+        return next(t for t, cid, _ in s.page.heard if cid == 'T1') - next(t for t, n in s.page.sent if n == 'tenSeconds')
 
     def test_countdown_already_passed_is_never_told_after_the_match(self):
         s = playing(33); s.cmd('take'); s.step(5); s.cmd('release')           # 最後十秒在接手期間
