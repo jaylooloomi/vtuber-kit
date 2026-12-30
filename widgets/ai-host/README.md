@@ -22,9 +22,36 @@ python server.py
 | 回留言、閒聊、賽後聊天 | AI 現想，約 1～2 秒 |
 | AI 斷線或太慢 | 自動改用內建台詞，節目不停 |
 
+AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留言會保留，每幾秒再試一次，超過 3 分鐘才放棄；只有 AI 給的台詞不合格，連續 3 次才丟掉那則；AI 依 `persona.md` 回空台詞代表略過，不會重試。回留言最多等 30 秒、閒聊 12 秒；開新的 claude 程序最多等 60 秒，電腦忙的時候剛開台可能要等一下才會回。
+
 - **改個性和詞彙**：編輯 `persona.md`，重開伺服器。
+- **換角色**：網址加 `?host=編號`，例如 `live.html?obs=1&host=02`，見[角色](#角色)。個性和聲音目前共用，`persona.md` 裡的外觀描述仍是橘髮。
 - **換模型**：設定環境變數 `HOST_MODEL`，預設 `claude-haiku-5-5`。
 - **接直播平台**：把留言用 `POST /comment` 送進來，內容 `{"name":"名字","text":"留言"}`，加上標頭 `X-Live: 1`。Twitch 還沒接。
+
+## 角色
+
+| 編號 | 名稱 | 直播頁 | 舊名稱（仍可用） |
+| --- | --- | --- | --- |
+| 無 | 橘髮（預設） | `live.html` | |
+| 01 | 音澪：青綠雙馬尾、貓耳耳機 | `live.html?host=01` | |
+| 02 | 緋碼：粉髮貓耳連帽 | `live.html?host=02` | `pinkhood` |
+| 03 | 琥星：金色短髮、護目鏡、耳麥 | `live.html?host=03` | |
+| 10 | 夜喵：黑髮紫光貓耳 | `live.html?host=10` | `neko` |
+
+沒列在清單裡的名稱一律用橘髮。只看角色、不開直播：`character.html?host=02`。
+
+每位在 `web/characters/編號/` 有四個檔，清單是 `web/characters/list.json`：
+
+| 檔案 | 用途 |
+| --- | --- |
+| `character.psd` | 會動的角色檔，直播頁用這份 |
+| `original.png` | 1024×1024 原始大圖 |
+| `idle.webm`、`talk.webm` | 待機和說話的循環影片，各 7.2 秒、透明背景、沒有聲音，給不能跑網頁的地方用（尚未在 OBS 實測） |
+
+清單裡的角色在直播頁和預覽頁都關掉胸口擺動，只跟著身體呼吸，和影片一致；新角色自動套用，不用另外設定（`web/rig/still-chest.json`）。橘髮照舊。
+
+要加新角色，看 [tools/character 的「放進專案」](../../tools/character/README.md#5-放進專案)。
 
 ## 接 YouTube 留言
 
@@ -52,8 +79,9 @@ python server.py
 
 | 內容 | 來源 | 授權 |
 | --- | --- | --- |
-| `web/rig/`（角色動畫程式） | [Anime2.5DRig](https://github.com/852wa/Anime2.5DRig) `d9c80ac`，未附鏡頭追蹤模型與範例角色 | MIT，見 `web/rig/LICENSE` |
+| `web/rig/`（角色動畫程式） | [Anime2.5DRig](https://github.com/852wa/Anime2.5DRig) `d9c80ac`，未附鏡頭追蹤模型與範例角色；`lib/app.js` 改了一行，可以讀 `web/characters/` 的角色 | MIT，見 `web/rig/LICENSE` |
 | `web/rig/host.psd`、`host-original.png` | AI 生成的原創角色，以 [See-through](https://github.com/shitagaki-lab/see-through) 拆圖層後手動修整 | 本專案自有 |
+| `web/characters/`（01、02、03、10） | 立繪來自本專案 `feature/live2d-80` 分支的 `studio/art`（`1.png`、`2.png`、`3.png`、`10.png`），經 Codex 圖片生成重畫成大圖，以 See-through 拆圖層後用 `tools/character` 修整；影片由角色檔逐格擷取 | 本專案自有 |
 | `web/snake.html` | [vtuber-playbox](https://github.com/jaylooloomi/vtuber-playbox) 的 3D 貪食蛇，加了音量控制 | 本專案自有 |
 | 語音 | [edge-tts](https://github.com/rany2/edge-tts)，非官方的微軟語音介面 | 正式營利直播前建議換成 Azure 官方語音 |
 
@@ -62,3 +90,5 @@ python server.py
 ```bash
 python tests/test_host.py
 ```
+
+有裝 Node.js 時，會一起跑留言（`live-page.test.js`）和角色切換、清單（`characters.test.js`）的測試。

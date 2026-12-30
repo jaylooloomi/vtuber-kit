@@ -13,7 +13,7 @@ const RELAY_V1='anime25d-tracking-v1', RELAY_V2='anime25d-relay-v2';
 
 function create(options){
   const o=Object.assign({obsMode:false,onTracking:null,onState:null,onModel:null,onStatus:null,validateTracking:null},options);
-  const channel=typeof BroadcastChannel!=='undefined'?new BroadcastChannel('anime25d-camera'):null;
+  const channel=typeof BroadcastChannel!=='undefined'?new BroadcastChannel(new URLSearchParams(location.search).get('ch')||'anime25d-camera'):null;
   const localHost=['localhost','127.0.0.1','[::1]'].includes(location.hostname)&&location.protocol.startsWith('http');
   let uploadController=null,uploadToken=0;
   const st={relay:false,features:[],viewers:0,serverModel:null,uploading:false,uploaded:null,error:null,enabled:true};

@@ -1,0 +1,10 @@
+{
+  "mouth_close": [488, 508, 546, 532],
+  "mouth_open": [460, 488, 572, 556],
+  "mouth_open_inner": [30, 18, 82, 52],
+  "clip": {"left": 600, "top": 205, "bottom": 342, "cut_y": [215, 227, 300, 345], "cut_x": [711, 712.5, 730.5, 731]},
+  "bow_y": 517,
+  "back_hair": {"top": 150, "bottom": 650, "color": [38, 27, 36]},
+  "eyelids": {"x0": 352, "x1": 470, "y": 457, "arch": 8, "width": 6.8, "mirror": 1033, "color": [40, 14, 28]},
+  "layers": null
+}
