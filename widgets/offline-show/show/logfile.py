@@ -64,11 +64,11 @@ class LogWriter:
                     'queued': len(self._q), 'behind_s': round(behind, 1), 'dropped': self._dropped_total}
 
     def close(self, timeout=5.0):
-        """寫完再關，最多等 timeout 秒。回傳還有幾筆沒寫進檔案（0＝全部寫完）。"""
+        """寫完再關，最多等 timeout 秒。回傳檔案裡少了幾筆：還沒寫的，加上佇列滿時丟掉的（0＝一筆不少）。"""
         with self._cv:
             t = self._thread
             if t is None:
-                return len(self._q)
+                return len(self._q) + self._dropped_total
             self._closing = True
             self._cv.notify_all()
         t.join(timeout)
@@ -77,7 +77,7 @@ class LogWriter:
             if self._thread is t and t.is_alive():
                 self._abandon = True      # 磁碟一直不回應：不再等；那條執行緒之後自己結束
                 self._cv.notify_all()
-            return len(self._q)
+            return len(self._q) + self._dropped_total
 
     # ---- 寫檔執行緒 ----
     def _run(self):

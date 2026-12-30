@@ -204,7 +204,7 @@ class Server:
             time.sleep(0.1)
 
     def close(self, timeout=LOG_CLOSE_S):
-        """收尾：停止計時、結束模型程序、把紀錄寫完再關檔。每一步都有時間上限。回傳還有幾筆紀錄沒寫進檔案。"""
+        """收尾：停止計時、結束模型程序、把紀錄寫完再關檔。每一步都有時間上限。回傳紀錄檔少了幾筆（還沒寫的加上丟掉的）。"""
         self.stop_flag.set()
         self.show.end_questions('伺服器關閉')
         if self.session is not None:
@@ -465,7 +465,7 @@ def main():
     finally:
         left = srv.close()
         if left:
-            print(f'警告：紀錄檔 {LOG_CLOSE_S:g} 秒內沒寫完，少了 {left} 筆', file=sys.stderr, flush=True)
+            print(f'警告：紀錄檔少了 {left} 筆（寫檔太慢時丟掉的，加上關閉時 {LOG_CLOSE_S:g} 秒內沒寫完的）', file=sys.stderr, flush=True)
         done.set()
 
 

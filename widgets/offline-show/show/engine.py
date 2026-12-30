@@ -236,7 +236,7 @@ class Show:
             old.close()
 
     def close_log(self, timeout=5.0):
-        """把還沒寫的紀錄寫完、關掉檔案，最多等 timeout 秒；回傳還有幾筆沒寫。不可以在持有 self.lock 時呼叫。"""
+        """把還沒寫的紀錄寫完、關掉檔案，最多等 timeout 秒；回傳檔案裡少了幾筆（含佇列滿時丟掉的）。不可以在持有 self.lock 時呼叫。"""
         return self._log_file.close(timeout) if self._log_file else 0
 
     # ---------- 程式自己停住的時間 ----------

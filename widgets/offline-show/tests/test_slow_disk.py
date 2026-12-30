@@ -90,6 +90,18 @@ class LogWriterTests(unittest.TestCase):
         f = SlowLog({'write': 2.0}); f.arm(); w = self.writer(f); w.put('a'); w.put('b'); t = time.monotonic()
         self.assertGreater(w.close(0.3), 0); self.assertLess(time.monotonic() - t, 1.0)
 
+    def test_close_counts_everything_the_file_is_missing(self):
+        """佇列滿過：關的時候要連丟掉的一起算。沒寫完、寫完了、恢復過再寫完，三種都要對。"""
+        f = SlowLog({'write': 3.0}); f.arm(); w = self.writer(f, limit=5)
+        self.assertEqual([w.put(str(i)) for i in range(12)].count(False), 7)
+        self.assertEqual(w.close(0.2), 12, '5 筆還在排隊、7 筆丟掉')
+        f = SlowLog({'write': 0.3}); f.arm(); w = self.writer(f, limit=5)
+        for i in range(12): w.put(str(i))
+        self.assertEqual((w.close(5), len(f.lines())), (7, 5), '排隊的都寫完了，丟掉的還是少')
+        s = E.Show(script(), wake=lambda e: True); f = SlowLog({'write': 0.3}); f.arm(); s.log_path = f; s._log_file.limit = 20
+        for i in range(50): s._log('x', i=i)
+        self.assertEqual(s.close_log(5), len(s.events_log) - len(f.lines())); self.assertEqual(json.loads(f.lines()[-1])['n'], 30)
+
     def test_writing_after_close_opens_the_file_again(self):
         f = SlowLog(); w = self.writer(f); w.put('a'); w.close(5); w.put('b'); self.assertEqual(w.close(5), 0)
         self.assertEqual((f.lines(), f.opens), (['a', 'b'], 2))
