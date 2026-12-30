@@ -11,6 +11,7 @@
 值班（導播開演前在背景跑）：
   python control.py watch [--timeout 7000]        # 只觀察、不 take；需要導播時印出摘要並以結束碼 0 結束
   python control.py recover --by director [--to C] # take（已持有就略過）→ reload_game → goto_cue → release；任一步失敗就停下
+                                                  # 沒給 --to：從開賽點重打；賽果已出就不指定位置，由引擎接著講結算
 模擬（伺服器需 --sim）：
   python control.py sim-question --event q1 --text "主播你是 AI 嗎？"
   python control.py sim-fault --game-freeze --reload-fail     # 清除：sim-fault --clear
@@ -116,6 +117,7 @@ def cmd_watch(timeout):
     start = time.time()
     seen = False
     bg_n = None   # 已回報過的背景段（page.n）
+    gone_n = None   # 已回報過的換頁（page.swaps）
     while True:
         st = try_req('GET', '/api/state')
         now = time.time()
@@ -127,7 +129,14 @@ def cmd_watch(timeout):
         try_req('POST', '/api/watch', {'state': 'standby'})   # 值班登記（心跳）
         phase = st.get('phase')
         page = st.get('page') or {}
-        if page.get('hidden') and page.get('n') != bg_n and phase not in ('waiting_director', 'stopped', 'ending'):
+        quiet = phase in ('waiting_director', 'stopped', 'ending')
+        if page.get('waiting'):
+            if not quiet and page.get('swaps') != gone_n:   # 播出頁關掉或重新整理：每次換頁回報一次，watch 繼續等
+                gone_n = page.get('swaps')
+                print(json.dumps({'result': 'page_gone', 'swaps': gone_n, 'phase': phase, 'scene': st.get('scene'),
+                                  'waited_s': round(now - start, 1), 'at_unix': round(now, 3),
+                                  'note': '播出頁已離開，等新頁'}, ensure_ascii=False), flush=True)
+        elif page.get('hidden') and page.get('n') != bg_n and not quiet:
             # 播出頁進入背景：只回報一次（同一段背景），不結束、不需要接手；程式不重開、不切場景
             bg_n = page.get('n')
             print(json.dumps({'result': 'page_background', 'page_n': bg_n, 'phase': phase, 'scene': st.get('scene'),
@@ -172,17 +181,31 @@ PAGE_LOAD_WAIT_S = 30.0   # recover 重試重開前，最多等播出頁載入�
 
 
 def wait_page_loaded(timeout=PAGE_LOAD_WAIT_S):
-    """等播出頁載入完成（/api/state 的 page.loaded）。等待期間續期，lease 不會在途中過期。回傳是否已載入。"""
+    """等播出頁載入完成（/api/state 的 page.loaded）。等待期間續期，lease 不會在途中過期。
+    回傳 True 已載入、False 時限內沒有載入完成、None 讀不到狀態（不能當成已載入）。"""
     deadline, renew_at = time.time() + timeout, time.time() + 10
     while True:
-        page = (try_req('GET', '/api/state') or {}).get('page') or {}
-        if page.get('loaded', True):
+        st = try_req('GET', '/api/state')
+        if st is not None and (st.get('page') or {}).get('loaded', True):
             return True
         if time.time() >= deadline:
-            return False
+            return None if st is None else False
         if time.time() >= renew_at:
             send('renew')
             renew_at = time.time() + 10
+        time.sleep(0.25)
+
+
+STATE_RETRY_S = 5.0   # recover 途中讀不到狀態時，最多再試這麼久
+
+
+def read_state(timeout=STATE_RETRY_S):
+    """讀狀態；一時讀不到就再試幾次。仍讀不到回傳 None，呼叫端不可以當成任何一種狀態。"""
+    deadline = time.time() + timeout
+    while True:
+        st = try_req('GET', '/api/state')
+        if st is not None or time.time() >= deadline:
+            return st
         time.sleep(0.25)
 
 
@@ -195,9 +218,9 @@ def cmd_recover(by, to, step_timeout=30.0):
         print(json.dumps(row, ensure_ascii=False), flush=True)
         return status
 
-    def finish(ok, failed_at=None):
+    def finish(ok, failed_at=None, **extra):
         out = {'ok': ok, 'failed_at': failed_at, 'seconds': round(time.time() - t_all, 2), 'steps': steps,
-               'lease_kept': ok is False}
+               'lease_kept': ok is False, **extra}
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if ok else 1
 
@@ -235,25 +258,38 @@ def cmd_recover(by, to, step_timeout=30.0):
         record('reload_game', status, t0, reason=reason, attempt=attempt)
         if attempt == 2:
             return finish(False, 'reload_game')
-        cur = try_req('GET', '/api/state') or {}
+        cur = read_state()
+        if cur is None:   # 不知道頁面好了沒：不用掉最後一次重試
+            record('read_state', 'failed', time.time(), reason='讀不到伺服器狀態，不重試重開')
+            return finish(False, 'read_state')
         if cur.get('controller') != 'director':   # 已不持有控制權就不再試，讓人處理
             return finish(False, 'reload_game')
         # 重新整理過播出頁時，重開會以「播出頁已更換」失敗：等新頁載入完成再重試
         if not ((cur.get('page') or {}).get('loaded', True)):
             t0 = time.time()
             ok = wait_page_loaded()
+            if ok is None:
+                record('wait_page', 'failed', t0, reason='讀不到伺服器狀態，不重試重開')
+                return finish(False, 'wait_page')
             record('wait_page', 'done' if ok else 'timeout', t0, reason='' if ok else f'播出頁 {PAGE_LOAD_WAIT_S:g} 秒內沒有載入完成，照樣重試一次')
-    # 3) goto_cue：沒給 --to 就用比賽開始的 cue
+    # 3) goto_cue：沒給 --to 就用比賽開始的 cue；賽果已出就不指定，由引擎從還沒播過的結算句接回（不重打一場）
     t0 = time.time()
-    cue = to or (try_req('GET', '/api/state') or {}).get('start_cue')
-    if not cue:
-        record('goto_cue', 'failed', t0, reason='找不到比賽開始的 cue')
+    cur = {} if to else read_state()
+    if cur is None:
+        record('goto_cue', 'failed', t0, reason='讀不到伺服器狀態，不知道要接回哪裡')
         return finish(False, 'goto_cue')
-    out = send('goto_cue', cue=cue)
-    if out.get('status') != 'done':
-        record('goto_cue', out.get('status', 'failed'), t0, reason=out.get('reason', ''))
-        return finish(False, 'goto_cue')
-    record('goto_cue', 'done', t0, cue=cue)
+    if not to and (cur.get('match') or {}).get('result'):
+        record('goto_cue', 'skipped', t0, reason='賽果已出，由引擎接著講結算')
+    else:
+        cue = to or cur.get('start_cue')
+        if not cue:
+            record('goto_cue', 'failed', t0, reason='找不到比賽開始的 cue')
+            return finish(False, 'goto_cue')
+        out = send('goto_cue', cue=cue)
+        if out.get('status') != 'done':
+            record('goto_cue', out.get('status', 'failed'), t0, reason=out.get('reason', ''))
+            return finish(False, 'goto_cue')
+        record('goto_cue', 'done', t0, cue=cue)
     # 4) release：交還，從 goto 的 cue 接回
     t0 = time.time()
     out = send('release')
@@ -261,8 +297,8 @@ def cmd_recover(by, to, step_timeout=30.0):
         record('release', out.get('status', 'failed'), t0, reason=out.get('reason', ''))
         return finish(False, 'release')
     save_lease(None)
-    record('release', 'done', t0, resume=out.get('resume'))
-    return finish(True)
+    record('release', 'done', t0, resume=out.get('resume'), reason=out.get('reason', ''))
+    return finish(True, resume=out.get('resume'), resume_note=out.get('reason', ''))
 
 
 def main(argv=None):

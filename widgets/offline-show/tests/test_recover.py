@@ -4,6 +4,7 @@
 """
 import contextlib
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -47,7 +48,7 @@ class Fake:
         return {'status': self.wait_status}
 
 
-def run_recover(fake, lease_held=False):
+def run_recover(fake, lease_held=False, to=None):
     saved = []
     patches = [
         mock.patch.object(C, 'try_req', side_effect=fake.try_req),
@@ -61,7 +62,7 @@ def run_recover(fake, lease_held=False):
         p.start()
     try:
         with contextlib.redirect_stdout(buf):
-            rc = C.cmd_recover('director', None)
+            rc = C.cmd_recover('director', to)
     finally:
         for p in patches:
             p.stop()
@@ -129,6 +130,67 @@ class RecoverTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn('"failed_at": "connect"', out)
         self.assertEqual(f.sent, [])
+
+
+class ResumePointTests(unittest.TestCase):
+    """接回哪裡：賽果已出就不指定位置（引擎接著講結算）；摘要寫實際接回的地方。"""
+
+    def run_it(self, to=None, match=None, release=None):
+        f = Fake({**FALLBACK, 'match': match or {'stage': 'lost', 'result': None}}, plan={'release': release} if release else None)
+        cues, send = [], f.send
+        f.send = lambda c, cmd_id=None, **kw: (cues.append(kw.get('cue')) if c == 'goto_cue' else None, send(c, cmd_id, **kw))[1]
+        rc, out, saved = run_recover(f, to=to)
+        return rc, cues, json.loads(out[out.index('{\n'):])
+
+    def test_result_known_does_not_replay_the_match(self):
+        rel = {'status': 'done', 'resume': 'D2', 'reason': '從 D2 接回（賽果已出，不重開比賽，從還沒播過的結算句接回）'}
+        rc, cues, d = self.run_it(match={'stage': 'over', 'result': {'winner': 'p1', 'margin': 3}}, release=rel)
+        self.assertEqual((rc, cues, d['resume'], d['resume_note']), (0, [], 'D2', rel['reason']))
+        self.assertIn(('goto_cue', 'skipped'), [(s['step'], s['status']) for s in d['steps']])
+
+    def test_no_result_starts_from_the_start_point(self):
+        rc, cues, d = self.run_it()
+        self.assertEqual((rc, cues, d['resume']), (0, ['B4'], 'B4'))
+
+    def test_named_position_wins_even_with_a_result(self):
+        rc, cues, d = self.run_it(to='B4', match={'stage': 'over', 'result': {'winner': 'p1', 'margin': 3}})
+        self.assertEqual((rc, cues), (0, ['B4']))
+
+    def test_summary_tells_where_it_really_resumed(self):
+        rc, cues, d = self.run_it(to='C3', release={'status': 'done', 'resume': 'B4', 'reason': '從 B4 接回（…）'})
+        self.assertEqual((cues, d['resume'], d['resume_note']), (['C3'], 'B4', '從 B4 接回（…）'))
+
+
+class StateUnreadableTests(unittest.TestCase):
+    """讀不到狀態：不可以當成已載入，也不可以用掉最後一次重試。"""
+
+    def run_it(self, dead_from, dead_to, wait_status, state=None):
+        t, sent = {'v': 0.0}, {'v': False}
+        f = Fake({**FALLBACK, 'controller': 'director', **(state or {})}, wait_status=wait_status)
+        base, wait = f.try_req, f.wait_cmd
+        f.try_req = lambda *a, **k: None if sent['v'] and dead_from <= t['v'] < dead_to else base(*a, **k)
+        f.wait_cmd = lambda *a, **k: (sent.update(v=True), wait(*a, **k))[1]      # 重開送出之後才開始讀不到
+        with mock.patch.object(C.time, 'time', lambda: t['v']), mock.patch.object(C.time, 'sleep', lambda s: t.__setitem__('v', t['v'] + s)):
+            rc, out, saved = run_recover(f, lease_held=True)
+        return rc, out, f, saved
+
+    def test_never_readable_keeps_the_last_retry(self):
+        rc, out, f, saved = self.run_it(0, 1e9, ['failed', 'done'])
+        self.assertEqual((rc, f.sent.count('reload_game')), (1, 1))
+        self.assertIn('"failed_at": "read_state"', out); self.assertNotIn(None, saved)
+
+    def test_readable_again_soon_goes_on(self):
+        rc, out, f, saved = self.run_it(0, 2, ['failed', 'done'])
+        self.assertEqual((rc, f.sent.count('reload_game')), (0, 2), out)
+
+    def test_lost_while_waiting_for_the_page_is_not_loaded(self):
+        rc, out, f, saved = self.run_it(3, 1e9, ['failed', 'done'], state={'page': {'loaded': False}})
+        self.assertEqual((rc, f.sent.count('reload_game')), (1, 1))
+        self.assertIn('"failed_at": "wait_page"', out)
+
+    def test_unreadable_before_goto_does_not_guess(self):
+        rc, out, f, saved = self.run_it(0, 1e9, ['done'])
+        self.assertEqual(rc, 1); self.assertIn('"failed_at": "goto_cue"', out); self.assertNotIn('release', f.sent)
 
 
 class ReloadRetryTests(unittest.TestCase):

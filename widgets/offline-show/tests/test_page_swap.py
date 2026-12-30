@@ -275,7 +275,7 @@ class EngineTableTests(unittest.TestCase):
     def test_row_waiting_director_restores_scene_then_idle_and_keeps_deadline(self):
         h = PH(idle=True, wake_timeout=60); h.to_match()
         with h.show.lock:
-            h.show._await_director(h.clock(), {'event': 'stall-x'})
+            h.show._enter_wait(h.clock(), 'stall', event='stall-x')
         deadline = h.show._wake_deadline
         h.step(10)
         h.swap(load_s=None)
@@ -386,7 +386,7 @@ class ApprovedGapTests(unittest.TestCase):
     def _due_while_waiting(self):
         h = PH(wake_timeout=40); h.to_match()
         with h.show.lock:
-            h.show._await_director(h.clock(), {'event': 'stall-x'})
+            h.show._enter_wait(h.clock(), 'stall', event='stall-x')
         h.step(20); h.show.page_change('release'); h.step(60)
         self.assertEqual(h.show.phase, 'waiting_director')
         self.assertNotIn(GIVEUP, h.texts())
@@ -447,7 +447,7 @@ class ApprovedGapTests(unittest.TestCase):
         """接回點就是結算台詞（要賽果才講）：頁面上沒有比賽就不會有賽果，一樣從開賽點接，而且能演到結尾。"""
         for cue in ('S5', 'S6'):
             for how in ('goto', 'to'):
-                for over in (False, True):                       # 比賽中換頁；已經分出勝負（交還會清掉賽果）
+                for over in (False, True):                       # 比賽中換頁；已經分出勝負（賽果保留，不重開）
                     with self.subTest(cue=cue, how=how, over=over):
                         h = PH(); h.to_match(14)
                         if over:
@@ -456,9 +456,13 @@ class ApprovedGapTests(unittest.TestCase):
                         if how == 'goto':
                             h.show.command(cmd('goto_cue', cue=cue, lease=lease))
                         r = self._release(h, lease, **({'to': cue} if how == 'to' else {}))
-                        self.assertIn('從 S3 接回', r['reason']); self.assertIn('沒有進行中的比賽', r['reason'])
-                        h.step(6); h.show.game_event('start'); h.finish_match(0); h.step(20)
-                        self.assertEqual(h.show.phase, 'ending')
+                        if over:
+                            self.assertEqual(r['reason'], f'從 {cue} 接回')
+                            h.step(20)
+                        else:
+                            self.assertIn('從 S3 接回', r['reason']); self.assertIn('沒有進行中的比賽', r['reason'])
+                            h.step(6); h.show.game_event('start'); h.finish_match(0); h.step(20)
+                        self.assertEqual((h.show.phase, len(h.logs('match_start'))), ('ending', 1 if over else 2))
 
     def test_release_at_settle_line_with_match_running_is_unchanged(self):
         h = PH(); h.to_match(14); lease = h.show.command(cmd('take', ttl=100))['lease']
@@ -525,7 +529,7 @@ class TitleTests(unittest.TestCase):
         h = PH(); h.to_match()
         lease = h.show.command(cmd('take', ttl=60))['lease']; h.show.command(cmd('restart_show', lease=lease))
         h.swap()
-        self.assertEqual(self.title(h), [None])
+        self.assertEqual(self.title(h), ['soon'])
 
     def test_normal_show_without_swap_never_carries_title(self):
         h = PH(); h.to_match(); h.finish_match(0); h.step(20)
@@ -585,6 +589,18 @@ class ServerPageStateTests(unittest.TestCase):
         self.req('POST', '/api/heartbeat', {'pid': 'B', 'loaded': True})
         self.assertEqual(self.req('GET', '/api/state')[1]['page']['waiting'], False)
 
+    def test_run_of_late_heartbeats_does_not_keep_a_gone_page_alive(self):
+        """頁面已經不在了，卡在路上的舊心跳陸續才到：不算還活著，也不改背景狀態。"""
+        self.claim('A'); self.req('POST', '/api/heartbeat', {'pid': 'A', 'n': 50, 'hidden': False})
+        with self.srv.page_lock:
+            self.srv.page['last'] -= 60
+            last = self.srv.page['last']
+        for n in (49, 48, 30, 12, 3):
+            self.req('POST', '/api/heartbeat', {'pid': 'A', 'n': n, 'hidden': True})
+            self.assertEqual((self.srv.page['last'], self.srv.page['n'], self.srv.page['hidden']), (last, 50, False))
+        self.req('POST', '/api/heartbeat', {'pid': 'A', 'n': 51, 'hidden': False})
+        self.assertGreater(self.srv.page['last'], last, '較新的心跳照常更新')
+
     def _blocked_while_applying(self, target, call):
         """讓請求停在「身分已通過、正要套用」：這時讓位必須等它套用完，不可以插進來。"""
         self.claim('A')
@@ -618,7 +634,7 @@ class ServerPageStateTests(unittest.TestCase):
     def test_late_request_from_old_page_cannot_touch_new_match(self):
         self.claim('A'); self.claim('A', release=True); self.claim('B')
         with self.srv.show.lock:
-            self.srv.show.match = {'active': True, 'last_event': time.monotonic(), 'result': None}
+            self.srv.show._set_stage('playing', time.monotonic(), 'test')
         self.assertEqual(self.req('POST', '/api/game', {'pid': 'A', 'name': 'matchEnd', 'data': {'winner': 0}})[0], 409)
         self.assertTrue(self.srv.show.match['active'])
 

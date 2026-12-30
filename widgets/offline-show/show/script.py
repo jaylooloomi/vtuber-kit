@@ -118,6 +118,9 @@ def validate(data):
     for c in cues:
         if isinstance(c, dict) and c.get('fallback') is not None and c['fallback'] not in ids:
             errors.append(f'cue {c.get("id")}: fallback 指向不存在的 cue {c["fallback"]!r}')
+    need = [c.get('id') for c in cues if isinstance(c, dict) and c.get('needs') == 'match_result']
+    if need and not any(isinstance(c, dict) and c.get('start_match') for c in cues):
+        errors.append(f'沒有開賽點（start_match），卻有需要賽果的 cue（{need[0]}）：永遠等不到賽果')
     times = [c.get('time') for c in cues if isinstance(c, dict) and isinstance(c.get('time'), (int, float))]
     if times != sorted(times):
         errors.append('cues 的 time 必須依序遞增（分支用 when 條件，不靠亂序）')

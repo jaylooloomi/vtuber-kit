@@ -593,6 +593,9 @@ class LeadChangeTests(unittest.TestCase):
             {'line': '【合成】{b}被超前了。', 'mood': 'wow'}]}
         h = Harness(script=data)
         h.show.start()
+        while h.show.stage not in ('starting', 'playing'):   # 走到開賽：沒有比賽時不替遊戲講話
+            h.step(0.25)
+        h.show.game_event('start', {})
         while h.show.speaking_until > h.clock():   # 等前面的台詞播完，才輪到事件台詞
             h.step(0.25)
         return h
@@ -783,6 +786,8 @@ class QaFixTests(unittest.TestCase):
     def test_game_start_logged_once_per_match(self):
         h = Harness()
         h.show.start()
+        while h.show.stage not in ('starting', 'playing'):
+            h.step(0.25)
         h.show.game_event('start', {})
         h.show.game_event('start', {})                  # 同一場的第二次送來（前端重複送出）
         n = sum(1 for x in h.show.log_view(0) if x['kind'] == 'game_start')

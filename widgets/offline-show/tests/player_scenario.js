@@ -61,7 +61,7 @@ function openPage(w) {
   // iframe：載入前是空白文件；gameLoad／hostLoad 模擬載入完成
   const blankWin = () => ({ document: { querySelector: () => null, getElementById: () => null, head: null }, requestAnimationFrame: () => 0 });
   els.game.contentWindow = blankWin(); els.host.contentWindow = blankWin();
-  const body = el('body'); body.dataset.scene = 'safe';
+  const body = els.body = el('body'); body.dataset.scene = 'safe';
   const doc = { hidden: false, body, getElementById: (id) => (id === 'preview' ? els.preview || null : get(id)),
     createElement: () => { const e = el(''); return new Proxy(e, { set(o, k, v) { o[k] = v; if (k === 'id' && v === 'preview') { els.preview = e; e.remove = () => { delete els.preview; }; } return true; } }); },
     querySelectorAll: () => [], addEventListener: (n, f) => { pg['doc_' + n] = f; } };
@@ -71,11 +71,24 @@ function openPage(w) {
     close() { this.open = false; w.channels -= 1; }
   }
   const win = { addEventListener: (n, f) => { pg['win_' + n] = f; } };
+  // 假的音訊：w.sound = { 檔名: 秒數 }；有設定才有 AudioContext，播完時觸發 onended
+  if (w.sound) {
+    win.AudioContext = class {
+      constructor() { this.state = 'running'; this.destination = {}; }
+      get currentTime() { return w.t / 1000; }
+      async decodeAudioData(sec) { return { duration: sec, sampleRate: 100, numberOfChannels: 1, getChannelData: () => [1, 1] }; }
+      createGain() { return { gain: { value: 1 }, connect() {} }; }
+      createBufferSource() {
+        const s = { connect() {}, start: (at) => { s.id = w.later(() => s.onended && s.onended(), at * 1000 - w.t + s.buffer.duration * 1000); }, stop: () => w.clear(s.id) };
+        return s;
+      }
+    };
+  }
   const ctx = { window: win, document: doc, console: { log() {}, warn() {}, error(m) { (pg.errors = pg.errors || []).push(String(m)); } },
     performance: { now: () => w.t }, BroadcastChannel: BC, URL, Math, Date, JSON, Object, Promise, String, Number, encodeURIComponent,
     setTimeout: (f, ms) => w.later(f, ms), clearTimeout: w.clear, clearInterval: w.clear,
     setInterval: (f, ms) => w.later(f, ms, true), requestAnimationFrame: (f) => w.later(() => f(w.t), 16),
-    fetch: async (u, o) => { const r = w.serve(u, o); return { json: async () => JSON.parse(JSON.stringify(r)), arrayBuffer: async () => { throw new Error('404'); } }; } };
+    fetch: async (u, o) => { const r = w.serve(u, o); return { json: async () => JSON.parse(JSON.stringify(r)), arrayBuffer: async () => { const n = String(u).split('/voice/')[1]; if (w.sound && w.sound[n]) return w.sound[n]; throw new Error('404'); } }; } };
   vm.createContext(ctx);
   for (const m of MODS) vm.runInContext(fs.readFileSync(path.join(WEB, m), 'utf8'), ctx, { filename: m });
   // sameDoc：同一份文件的腳本剛跑完（還沒有 load 事件）；否則是換了一份新文件並觸發 load
@@ -91,9 +104,20 @@ function openPage(w) {
     els.game.contentWindow = { __APEX__: A, requestAnimationFrame: () => 0, document: d };
     if (!sameDoc) els.game.listeners.load();
   };
+  pg.audio = () => win.__audioState();
+  pg.finish = () => els.game.contentWindow.__APEX__.game.onEvent('matchEnd', { winner: 0 });
   pg.hostLoad = () => { els.host.contentWindow = { Anime25D: { state: () => ({ layers: 9 }) }, requestAnimationFrame: () => 0 }; };
   pg.loadedAt = () => { const p = w.posts.find((x) => x.path === '/api/heartbeat' && x.loaded); return p ? p.t : null; };
   return pg;
+}
+
+// 開好一頁並開賽；ms：送出開賽後先走多久
+async function inMatch(w, ms) {
+  const a = openPage(w); await flush(); a.gameLoad(); a.hostLoad(); await w.run(1000);
+  w.send('scene', { scene: 'main' }); w.send('start_match'); await w.run(ms || 2000);
+  const on = () => a.els.body.classList.contains('game-on');
+  if (!ms) assert(on(), '開賽後要露出遊戲');
+  return { a, on, scene: async (d) => { w.send('scene', d); await w.run(500); } };
 }
 
 const cases = {
@@ -190,6 +214,61 @@ const cases = {
     w.send('start_match'); await w.run(2000);
     assert.strictEqual(a.begun, 1);
     assert.strictEqual(a.els.tsub.textContent, '比賽暫停中，請稍候');
+  },
+  '字幕排隊：第一句語音還在播時收到第二句，第二句等第一句播完才出現': async () => {
+    const w = world(); w.sound = { 'a.mp3': 3, 'b.mp3': 2 }; w.voices = ['a.mp3', 'b.mp3'];
+    const a = openPage(w); await flush(); a.gameLoad(); a.hostLoad(); await w.run(1000);
+    const cap = () => (a.els.cap.classList.contains('on') ? a.els.cap.textContent : '');
+    w.send('subtitle', { text: '一', duration: 3.2, voice: 'a.mp3' }); await w.run(500);
+    assert.strictEqual(cap(), '一');
+    w.send('subtitle', { text: '二', duration: 2.2, voice: 'b.mp3' });
+    await w.run(2300);
+    assert.strictEqual(cap(), '一', '第一句還在播，不可以換成第二句');
+    await w.run(700);
+    assert.strictEqual(cap(), '二', '第一句播完就換第二句');
+    const at = (name, phase) => w.posts.filter((p) => p.path === '/api/voice' && p.name === name && p.phase === phase).map((p) => p.t);
+    assert.strictEqual(at('a.mp3', 'cut').length, 0, '第一句不可以被切斷');
+    assert(at('b.mp3', 'sub')[0] >= at('a.mp3', 'end')[0], '第二句的字幕在第一句播完之後');
+  },
+  '字幕排隊：排隊中的字幕被清掉後，不會再冒出來': async () => {
+    const w = world(); w.sound = { 'a.mp3': 3, 'b.mp3': 2, 'c.mp3': 2 }; w.voices = Object.keys(w.sound);
+    const a = openPage(w); await flush(); a.gameLoad(); a.hostLoad(); await w.run(1000);
+    const seen = []; let last = '';
+    w.later(() => { const t = a.els.cap.classList.contains('on') ? a.els.cap.textContent : ''; if (t && t !== last) seen.push(t); last = t; }, 20, true);
+    w.send('subtitle', { text: '一', duration: 3.2, voice: 'a.mp3' }); w.send('subtitle', { text: '二', duration: 2.2, voice: 'b.mp3' });
+    await w.run(800);
+    w.send('clear_subtitle'); await w.run(4000);
+    assert.deepStrictEqual(seen, ['一']);
+    w.send('subtitle', { text: '三', duration: 2.2, voice: 'c.mp3' }); await w.run(4000);
+    assert.deepStrictEqual(seen, ['一', '三'], '清掉的那句不可以跟著下一句出來');
+  },
+  '露出遊戲：切過備援畫面，伺服器說比賽還在進行就重新露出': async () => {
+    const w = world(); const { a, on, scene } = await inMatch(w);
+    await scene({ scene: 'fallback', title: 'paused', game: 'off' }); assert(!on(), '備援畫面藏起遊戲');
+    await scene({ scene: 'main', title: 'paused', game: 'live' }); assert(on(), '同一場比賽要回來');
+    assert.strictEqual(a.begun, 1, '沒有重新開賽');
+  },
+  '露出遊戲：交還到開賽點之前，舊的一場不露出也不出聲，開新的一場才露出': async () => {
+    const w = world(); const { a, on, scene } = await inMatch(w);
+    await scene({ scene: 'main', title: 'soon', game: 'off' });
+    assert(!on()); assert.strictEqual(a.audio().gameAudible, false); assert.strictEqual(a.els.tsub.textContent, '比賽即將開始');
+    await w.run(5000); assert(!on(), '沒有新的開賽就一直不露出');
+    w.send('start_match'); await w.run(2000);
+    assert.strictEqual(a.begun, 2); assert(on()); assert.strictEqual(a.audio().gameAudible, true);
+  },
+  '露出遊戲：剛開賽、還在等露出時收到不露出，就不會再露出': async () => {
+    const w = world(); const { a, on, scene } = await inMatch(w, 800);
+    assert(!on(), '還在等選單收掉、畫過幾格');
+    await scene({ scene: 'main', game: 'off' }); assert(!on());
+    assert.strictEqual(a.begun, 1);
+  },
+  '露出遊戲：賽後畫面照樣露出；重開過、沒有比賽的遊戲不露出': async () => {
+    const w = world(); const { a, on, scene } = await inMatch(w);
+    a.finish(); await scene({ scene: 'fallback', title: 'over', game: 'off' });
+    await scene({ scene: 'main', title: 'over', game: 'result' }); assert(on());
+    w.send('reload_game', { fail: false }); await w.run(600); a.gameLoad(); await w.run(1500); assert(!on());
+    await scene({ scene: 'main', title: 'over', game: 'result' }); assert(!on(), '新的遊戲文件只有選單');
+    assert.strictEqual(a.els.tsub.textContent, '比賽結束');
   },
   '每個請求都帶遞增的順序編號': async () => {
     const w = world();

@@ -16,6 +16,7 @@
     catch (e) { return false; }
   }
   let G = null, W = null, matchOn = false, hookedFor = null;
+  let begun = false;   // 目前這個遊戲文件開過賽（賽後仍是 true；重開就是 false）
   let stopped = false;          // 緊急停止：遊戲不再前進、所有聲音靜音；只有重新開頁才會解除
   // 遊戲可以開賽了嗎（目前這份遊戲文件已載入並接好，見 setupGame）
   const gameReady = () => !!(G && G.ui && G.bot0 && hookedFor === G);
@@ -45,17 +46,18 @@
 
   // ---- 場景 ----
   let everStarted = false;
-  // 換過頁的新頁不知道之前演到哪裡：標題由伺服器隨場景一起給（show/engine.py 的 _title）；沒給就照這一頁自己有沒有開過賽
-  const TITLES = { paused: '比賽暫停中，請稍候', over: '比賽結束' };
+  // 換過頁或導播接手過：標題由伺服器隨場景一起給（show/engine.py 的 _scene_extra）；沒給就照這一頁自己有沒有開過賽
+  const TITLES = { paused: '比賽暫停中，請稍候', over: '比賽結束', soon: '比賽即將開始' };
   let title = null;
-  function setTitleSub() { $('tsub').textContent = TITLES[title] || (everStarted ? TITLES.paused : '比賽即將開始'); }
-  function setScene(name, t) {
+  function setTitleSub() { $('tsub').textContent = TITLES[title] || (everStarted ? TITLES.paused : TITLES.soon); }
+  function setScene(name, t, game) {
     title = t || null;
     document.body.dataset.scene = name;
     // 備援畫面：遊戲藏起來，露出標題底圖與主持人，字幕照常
     if (name === 'fallback') document.body.classList.remove('game-on');
     if ((name === 'fallback' || name === 'safe') && PS) PS.cancel();   // 切到備援或安全畫面：等待中的開賽作廢
     setTitleSub();
+    if (game) showGame(name, game);
     syncAudio();
   }
   // 主持人載入完成（rig 的 state 有模型圖層）才算準備好，開始按鈕才出現
@@ -302,6 +304,16 @@
     requestAnimationFrame(wait);
   }
 
+  // 導播接手過之後，場景指令會帶要不要露出遊戲（沒接手的演出不帶，照開賽流程露出）。
+  // live：進行中的比賽，切過備援畫面後要重新露出；result：賽後畫面；off：那一場已經放棄，藏起來也不出聲，等下一次開賽再露出
+  function showGame(name, game) {
+    const c = document.body.classList;
+    if (game === 'off') { revealSeq += 1; c.remove('game-on'); return; }
+    if (name !== 'main' || !begun || stopped || c.contains('game-on')) return;
+    if (matchOn) revealWhenPainted();
+    else { c.add('game-on'); syncAudio(); }
+  }
+
   // 開賽：重開還沒完成時先記下來，等新遊戲載入、閘門放行後才開（不在舊遊戲上開始）
   function requestStart() {
     if (stopped) return;
@@ -315,7 +327,7 @@
     u.botDiff = Math.random() < 0.5 ? 'medium' : 'hard';
     u.h.onStart(u.mode, 'standard', true, u.botDiff);
     G.bot0.reset(u.botDiff);
-    matchOn = true;
+    matchOn = begun = true;
     everStarted = true; title = null; setTitleSub();
     revealWhenPainted();                      // 比賽開始後才露出遊戲畫面（先在等待畫面底下開始）
     leadState = { leader: null };
@@ -339,7 +351,7 @@
   function reloadGame(s, failAt) {
     // failAt 是伺服器送指令當下的故障狀態；頁面的輪詢狀態可能還是舊的，只在沒有這個欄位時才用它
     const cur = $('game').contentWindow;
-    pendingReload = { seq: s, fail: failAt, oldDoc: cur && cur.document }; matchOn = false; revealSeq += 1;
+    pendingReload = { seq: s, fail: failAt, oldDoc: cur && cur.document }; matchOn = begun = false; revealSeq += 1;
     document.body.classList.remove('game-on');
     syncAudio();
     $('game').src = '/shared/snake.html?r=' + Date.now();
@@ -426,7 +438,7 @@
   // ---- 指令輪詢與回執 ----
   async function handle(d) {
     switch (d.kind) {
-      case 'scene': setScene(d.scene, d.title); break;
+      case 'scene': setScene(d.scene, d.title, d.game); break;
       case 'subtitle': queueSub(d); break;
       case 'clear_subtitle': {
         cutSpeech();

@@ -161,7 +161,8 @@ class EngineLivenessTests(unittest.TestCase):
         h = Harness(script=json.loads(EXAMPLE.read_text(encoding='utf-8')))
         h.show.start()
         with h.show.lock:
-            h.show.match = {'active': True, 'last_event': -100.0, 'result': None}
+            h.show._set_stage('playing', h.clock(), 'test')
+            h.show.last_event = -100.0
         h.show.game_event('crash:wall', {'a': 'x', 'b': 'y'})
         h.show.game_event('eat', {'a': 'x'})
         self.assertEqual(h.show.match['last_event'], -100.0)

@@ -241,6 +241,19 @@ class WatchBackgroundTests(unittest.TestCase):
         self.assertEqual(len([x for x in lines if x.get('result') == 'page_background']), 2)
         self.assertEqual(rc, 2)
 
+    def test_page_gone_reported_once_per_swap_and_watch_keeps_waiting(self):
+        up = {'phase': 'running', 'page': {'hidden': False, 'n': 0, 'waiting': False, 'swaps': 0}}
+        gone = lambda k, hidden=False: {'phase': 'running', 'page': {'hidden': hidden, 'n': 0, 'waiting': True, 'swaps': k}}
+        end = {'phase': 'ending', 'page': {'hidden': False, 'n': 0}}
+        rc, lines = self._run([up, gone(1), gone(1), gone(1, True), up, gone(2), end])
+        self.assertEqual([(x['result'], x.get('swaps')) for x in lines], [('page_gone', 1), ('page_gone', 2), ('ended', None)])
+        self.assertEqual((lines[0]['note'], rc), ('播出頁已離開，等新頁', 2))
+
+    def test_page_gone_is_quiet_when_director_is_needed_or_stopped(self):
+        for phase in ('waiting_director', 'stopped', 'ending'):
+            rc, lines = self._run([{'phase': phase, 'director_event': 'page-1', 'page': {'waiting': True, 'swaps': 1}}])
+            self.assertEqual(len(lines), 1, phase); self.assertNotEqual(lines[0]['result'], 'page_gone')
+
     def test_hidden_while_waiting_director_or_stopped_never_says_no_takeover(self):
         for phase, code in (('waiting_director', 0), ('stopped', 3)):
             with self.subTest(phase=phase):

@@ -122,6 +122,16 @@ def mp3_seconds(path):
     return float(r.stdout.strip())
 
 
+def first_sub(records):
+    """同一個語音檔的紀錄，由近到遠：碰到這一次播放的邊界之前的字幕紀錄；沒有就回 None。"""
+    for y in records:
+        if y.get('phase') == 'sub':
+            return y
+        if y.get('phase') in END_PHASES or y.get('phase') in ('audible', 'start'):
+            return None
+    return None
+
+
 def voice_timeline(logs, to_video, trim):
     """依 show.jsonl 的語音紀錄算每句在 mp4 時間軸上的位置。
     to_video 把瀏覽器時鐘（毫秒）換成錄影時間（相對錄影開始）；trim 是裁掉的開頭秒數。"""
@@ -137,10 +147,11 @@ def voice_timeline(logs, to_video, trim):
         if x.get('phase') not in ('audible', 'start'):
             continue
         name = x['name']
-        end = next((y for y in logs[i + 1:] if y.get('kind') == 'voice' and y.get('name') == name
-                    and y.get('phase') in END_PHASES), None)
-        sub = next((y for y in reversed(logs[:i]) if y.get('kind') == 'voice' and y.get('name') == name
-                    and y.get('phase') == 'sub'), None)
+        same = lambda ys: (y for y in ys if y.get('kind') == 'voice' and y.get('name') == name)
+        end = next((y for y in same(logs[i + 1:]) if y.get('phase') in END_PHASES), None)
+        # 字幕（sub）：新版在出聲之後、這句結束之前才記；舊紀錄記在 start 之前。
+        # 兩邊都只找到這一次播放的邊界（結束，或另一次出聲）為止：同一個檔播兩次不會拿到另一次的
+        sub = first_sub(same(logs[i + 1:])) or first_sub(same(reversed(logs[:i])))
         start_s = to_video(x['client_ms']) - trim
         if end is None or end['phase'] in ('error', 'blocked'):
             failed.append({'name': name, 'phase': end['phase'] if end else 'no_end'})

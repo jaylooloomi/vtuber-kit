@@ -30,7 +30,7 @@ class IdleRunner:
     def __init__(self, script):
         self.h = Harness(script=script, wake_timeout=10000)   # 放寬放棄等待，才能測多輪輪播
         self.h.show.start()
-        self.h.show._await_director(self.h.clock(), {'event': 'test-stall'})
+        self.h.show._enter_wait(self.h.clock(), 'stall', event='test-stall')
         self.after = 0
         self.seen = []          # (時間, 文字, idle_next, speaking_until)
 

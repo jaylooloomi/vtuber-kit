@@ -24,8 +24,8 @@ def in_match(h, last_offset=0.0, started=True):
     """直接把比賽設成進行中；cue 游標移到最後，節目腳本不會再發出 start_match 蓋掉這裡的設定。"""
     with h.show.lock:
         h.show.cursor = len(h.show.order)
-        h.show.match = {'active': True, 'last_event': h.clock() + last_offset, 'result': None,
-                        'started': started, 'began': h.clock(), 'hidden': False, 'hidden_since': None}
+        h.show._set_stage('playing' if started else 'starting', h.clock(), 'test')
+        h.show.last_event = h.clock() + last_offset
 
 
 def reloads(h):
@@ -102,7 +102,7 @@ class FreezeOnlyDuringMatchTests(unittest.TestCase):
         in_match(self.h)
         self.h.show.game_event('hidden')
         with self.h.show.lock:
-            self.h.show.match = {'active': False, 'last_event': self.h.clock(), 'result': None}
+            self.h.show._set_stage('lost', self.h.clock(), 'test')
         t0 = self.h.show.show_time
         self.h.step(20)
         self.assertGreater(self.h.show.show_time, t0 + 15, '比賽結束後在背景，節目照走到收尾')

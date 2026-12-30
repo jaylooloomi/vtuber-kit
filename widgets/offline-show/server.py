@@ -146,12 +146,13 @@ def page_no(d):
 
 def page_update(srv, d, hidden=None, loaded=False):
     """目前播出頁的狀態只在這裡更新：伺服器登記與引擎一起改（心跳與 hidden／visible 事件都走這裡）。
-    呼叫端需持有 srv.page_lock。比較早送出、卻比較晚到的請求不會蓋掉較新的背景狀態。"""
+    呼叫端需持有 srv.page_lock。比較早送出、卻比較晚到的請求不會蓋掉較新的背景狀態，也不算還活著的證明。"""
     page, n = srv.page, page_no(d)
-    page['last'] = time.monotonic()
     late = n is not None and page.get('n') is not None and n < page['n']
-    if n is not None and not late:
-        page['n'] = n
+    if not late:
+        page['last'] = time.monotonic()
+        if n is not None:
+            page['n'] = n
     if hidden is not None and not late:
         page['hidden'] = hidden
         srv.show.heartbeat(hidden=hidden)
