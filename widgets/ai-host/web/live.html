@@ -54,18 +54,19 @@ function begin(){const u=G.ui;u.store.players='bot';u.players='bot';u.botDiff=Ma
 const oops=m=>console.error(m),seen=new ForegroundClock(now,()=>document.visibilityState==='visible');let actor=null,swapped=false,reloaded=false,live=false,rematch=false,brief=false;
 const TRIES=3,tries={host:0,game:0},paint=new PaintClock(f=>requestAnimationFrame(f),now),painted=()=>paint.read();   // 開始之後，主持人和遊戲各自最多救三次
 function fresh(id,src){const e=$(id),n=e.cloneNode();n.removeAttribute('src');e.replaceWith(n);if(src)n.src=src}   // 換新的 iframe，舊的那份馬上停止載入
-const host=new Loader({name:'主持人',clock:()=>seen.read(),painted,log:m=>{oops(m+'（'+actor.model+'）');host.why=m},probe:()=>probeRig($('host')),
+const auto=new URLSearchParams(location.search).get('autostart')==='1',retell=l=>(what,why)=>note(what,l+'：'+why);
+const host=new Loader({name:'主持人',tell:retell('主持人'),again:auto?()=>{fresh('host');showHost(actor)}:null,clock:()=>seen.read(),painted,log:m=>{oops(m+'（'+actor.model+'）');host.why=m},probe:()=>probeRig($('host')),
  retry(){down();const hair=actor.model===DEFAULT_HOST.model;if(gate.started?++tries.host>TRIES:hair)return false;
   if(!hair)swapped=brief=true;actor=DEFAULT_HOST;note('swap',host.why);fresh('host');showHost(actor);return true}});
-const game=new Loader({name:'遊戲',clock:()=>seen.read(),painted,log:m=>{oops(m);game.why=m},probe:()=>probeGame($('game')),onReady(r){if(G!==r.api){setup(r.api);rematch=true}},
+const game=new Loader({name:'遊戲',tell:retell('遊戲'),again:auto?()=>fresh('game','snake.html'):null,clock:()=>seen.read(),painted,log:m=>{oops(m);game.why=m},probe:()=>probeGame($('game')),onReady(r){if(G!==r.api){setup(r.api);rematch=true}},
  retry(){down();if(gate.started?++tries.game>TRIES:reloaded)return false;reloaded=true;note('reload',game.why);fresh('game','snake.html');return true}});
 /** 開始後壞了：馬上停說話，收起字幕。講到一半的回覆留著，救回來再講 */
-function down(){if(!live)return;live=false;const q=cur&&cur.q;cut();bubble();$('cap').style.visibility='hidden';if(q&&q.c)AI.replies.unshift(q);AI.ready=null;C.q=null}
+function down(){if(!live)return;live=false;const q=cur&&cur.q;cut();bubble();$('cap').style.visibility='hidden';if(q&&q.kind==='reply')AI.replies.unshift(q);AI.ready=null;C.q=null}
 /** 救回來了：接著演。遊戲換過就開新的一局 */
 function up(){if(rematch)begin();live=true;last=now();AI.replies.forEach(r=>r.until=now()+20);if(brief)setTimeout(()=>brief=false,8000);note('up')}
 /** 救不回來：蓋上安全畫面，不再問留言。伺服器就知道沒有節目在演 */
 function dead(){down();$('safe').hidden=false;$('wait').hidden=true;$('warn').textContent='';note('safe',host.state==='failed'?host.why:game.why);fresh('host');fresh('game')}
-const gate=window.startGate=new StartGate({host,game,log:oops,run,auto:new URLSearchParams(location.search).get('autostart')==='1',swapped:()=>swapped,
+const gate=window.startGate=new StartGate({host,game,log:oops,run,auto,swapped:()=>swapped,
  air:{off:()=>!live,up,dead},
  audio:{running:()=>ctx?.state==='running',async resume(){ctx??=new AudioContext();await Promise.race([ctx.resume(),new Promise(r=>setTimeout(r,5000))]);return ctx.state==='running'}},
  paint(v){AI.look=actor?actor.look:'';const w=$('wait'),go=$('go'),put=(e,t)=>{if(e.textContent!==t)e.textContent=t};w.className=v.side;w.hidden=!v.say||gate.started&&v.brief&&!brief;put(w,v.say);if(go){go.disabled=!v.can;put(go,v.go)}}});
@@ -115,7 +116,7 @@ async function poll(){if(gate.dead)return;try{const l=await(await fetch('comment
  catch(e){if(!AI.miss++)AI.lostAt=now();if(AI.miss===3)note('lost','連不上伺服器')}tidy();setTimeout(poll,700)}
 // 從這一頁接上的直播，伺服器重開後要幫它再接一次
 let ytUrl='';
-async function yt(d){try{let s=d?await post('youtube',d):await(await fetch('youtube',{signal:limit(15)})).json();if(d)ytUrl=s.video?d.url:'';else if(ytUrl&&!s.video)s=await post('youtube',{url:ytUrl});$('ys').textContent=s.text+(s.on?`，收到 ${s.got} 則`:'');$('yt').setAttribute('aria-pressed',s.on);}catch{}}
+async function yt(d){try{let s=d?await post('youtube',d):await(await fetch('youtube'+(auto&&!gate.started?'?at='+(gate.stuck?'stuck':'try'):''),{signal:limit(15)})).json();if(d)ytUrl=s.video?d.url:'';else if(ytUrl&&!s.video)s=await post('youtube',{url:ytUrl});$('ys').textContent=s.text+(s.on?`，收到 ${s.got} 則`:'');$('yt').setAttribute('aria-pressed',s.on);}catch{}}
 setInterval(()=>{yt();sendNotes()},3000);$('yt').onclick=()=>$('yd').showModal();$('yd').onclose=()=>{const v=$('yd').returnValue;if(v==='ok'&&$('yu').value.trim()){yt({url:$('yu').value.trim()});$('yd').returnValue='';setTimeout(()=>$('yd').showModal(),50)}else if(v==='off')yt({url:''});$('yd').returnValue=''};
 $('talk').onsubmit=async e=>{e.preventDefault();const t=$('tx').value.trim();if(!t)return;$('tx').value='';const r=await post('comment',{name:$('nm').value,text:t}).catch(()=>({}));$('tx').placeholder={ok:'收到，她等等會回',spam:'太快或重複了，等一下再送',blocked:'這則被過濾掉了'}[r.result]||'送不出去'};
 if(new URLSearchParams(location.search).get('obs')==='1')document.body.classList.add('obs');

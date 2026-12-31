@@ -87,9 +87,12 @@ class I(Tmp):
         use=server.Use();h=server.Httpd(('127.0.0.1',0),server.H);threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown)
         def get(p,d=None): return json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{h.server_port}{p}',d and json.dumps(d).encode(),{'X-Live':'1'}),timeout=5))
         with mock.patch.object(server,'use',use):
-            get('/health');get('/comment',{'name':'甲','text':'秘密留言'});s.assertEqual(get('/health'),{'show':None,'page':None})
-            get('/youtube');s.assertIsNone(use.ago('show'));s.assertIsNotNone(use.ago('page'));get('/comments?after=0');s.assertIsNotNone(use.ago('show'))
+            get('/health');get('/comment',{'name':'甲','text':'秘密留言'});s.assertEqual(get('/health'),{'show':None,'page':None,'start':''})
+            get('/youtube');s.assertIsNone(use.ago('show'));s.assertIsNotNone(use.ago('page'));s.assertEqual(use.start,'','手動模式不算在等開演')
+            for at in('try','stuck'): get('/youtube?at='+at);s.assertEqual(get('/health')['start'],at);s.assertIsNone(use.ago('show'))
+            get('/youtube?at=x');s.assertEqual(use.start,'');get('/youtube?at=try');get('/comments?after=0');s.assertIsNotNone(use.ago('show'));s.assertEqual(use.start,'','開演了')
             get('/event',{'list':[{'what':'swap','why':'角色檔壞了','ago':40},{'what':'亂寫的','why':'x'},'壞的']});s.assertEqual(len(s.lines()),1);s.assertRegex(s.lines()[0],r'\[換人\] 角色檔壞了（40 秒前）$')
+            use.at.clear();get('/event',{'list':[{'what':'stuck','why':'x'}]});s.assertIsNone(use.ago('show'));get('/event',{'list':[{'what':'retry','why':'x'}]});s.assertIsNotNone(use.ago('show'),'還在想辦法開演，伺服器不能先關')
         s.assertNotIn('秘密留言',''.join(s.lines()))
 class Proc:
     def __init__(s): s.code=None;s.closed=False
@@ -110,6 +113,7 @@ class W(Tmp):
     def test_page_opens_after_server_is_up(s): s.h=None;s.start();s.assertEqual(s.n(),(1,0));s.h={'page':None};s.run_for(4);s.assertEqual(s.n(),(1,1))
     def test_page_closed(s):
         s.start();s.pages[0].code=0;s.h={'page':60};s.run_for(8);s.assertEqual(s.n(),(1,1),'要再確認一下');s.run_for(8);s.assertEqual(s.n(),(1,2));s.assertTrue(s.pages[0].closed);s.assertIn('[頁面沒了] 視窗被關掉',''.join(s.lines()));s.assertNotIn('伺服器沒了',''.join(s.lines()))
+    def test_page_closed_while_a_preview_is_open(s): s.start();s.pages[0].code=0;s.h={'page':1};s.assertIsNone(s.run_for(14));s.assertEqual(s.n(),(1,2),'別的分頁在回報，蓋過自己的視窗沒了')
     def test_page_crashed_is_told_apart(s): s.start();s.pages[0].code=3221225477;s.h={'page':60};s.run_for(16);s.assertEqual(s.n(),(1,2));s.assertIn('[頁面沒了] 瀏覽器當掉或被強制關掉（結束碼 3221225477）',''.join(s.lines()))
     def test_page_frozen(s): s.start();s.h={'page':60};s.run_for(80);s.assertEqual(s.n(),(1,1));s.run_for(20);s.assertEqual(s.n(),(1,2))
     def test_server_killed(s):
@@ -127,7 +131,30 @@ class W(Tmp):
         for bad in(None,{'page':8*3600}): s.h=bad;s.clock.t+=8*3600;s.assertIsNone(s.w.look());s.h={'page':1};s.run_for(2)
         s.assertEqual(s.n(),(1,1))
     def test_normal_close_is_not_restarted(s):
-        s.start();s.servers[0].code=0;s.assertEqual(s.run_for(60),0);s.assertEqual(s.n(),(1,1));s.assertIn('正常關閉',s.lines()[-1]);s.w.close(0);s.assertFalse(s.pages[0].closed,'頁面留著，不露出桌面')
+        s.start();s.servers[0].code=0;s.assertEqual(s.run_for(60),0);s.assertEqual(s.n(),(1,1));s.assertIn('正常關閉',s.lines()[-1]);naps=[]
+        def nap(t):
+            s.assertFalse(s.pages[0].closed,'頁面留著，不露出桌面');naps.append(t)
+            if len(naps)==5: s.pages[0].code=0
+        s.w.sleep=nap;s.w.close(0);s.assertEqual(len(naps),5);s.assertTrue(s.pages[0].closed,'有人關掉視窗後，設定檔要刪')
+    def test_server_lost_for_good_keeps_page_until_ctrl_c(s):
+        s.start();s.servers[0].code=1
+        def nap(t): raise KeyboardInterrupt
+        s.w.sleep=nap;s.w.close(1);s.assertTrue(s.pages[0].closed)
+    def test_page_alive_but_never_started(s):
+        s.start(limit=2);s.h={'page':1,'start':'try'};s.assertIsNone(s.run_for(590));s.assertEqual(s.n(),(1,1),'頁面自己還在試');s.run_for(20);s.assertEqual(s.n(),(1,2));s.assertTrue(s.pages[0].closed);s.assertRegex(''.join(s.lines()),r'\[頁面活著但沒開演\] 10 分鐘都沒開始')
+        s.h={'page':1,'start':''};s.assertIsNone(s.run_for(3600));s.assertEqual(s.n(),(1,2),'開演了就不管多久')
+    def test_page_gave_up_uses_the_same_limit(s):
+        s.start(limit=2);born=s.clock.t;code=None
+        def h(): t=s.clock.t-s.shown;return {'page':1 if t>=20 else t+1,'start':'stuck'}   # 新頁面 20 秒後才回報，之前看到的是舊頁面留下的
+        s.shown=s.clock.t-20;s.w.health=h;old=s.w.open_page
+        def page(): s.shown=s.clock.t;return old()
+        s.w.open_page=page;s.assertIsNone(s.run_for(2));s.assertEqual(s.n(),(1,2));s.assertIsNone(s.run_for(16));s.assertEqual(s.n(),(1,2),'把舊頁面留下的狀態算到新頁面頭上')
+        code=s.run_for(120);s.assertEqual(code,1);s.assertEqual(s.n(),(1,3));s.assertRegex(s.lines()[-1],r'\[看守結束\] 頁面已經重開 2 次還是不行，不再重開。最後一次：頁面活著但沒開演，頁面自己再試的次數用完了');s.w.close(code);s.assertTrue(s.pages[-1].closed)
+    def test_obs_page_never_started_is_only_logged(s):
+        s.start(page=False);s.h={'page':1,'start':'stuck'};s.assertIsNone(s.run_for(1200));s.assertEqual(sum('頁面活著但沒開演' in l for l in s.lines()),1);s.h={'page':1,'start':''};s.run_for(4);s.h={'page':1,'start':'stuck'};s.run_for(4);s.assertEqual(sum('頁面活著但沒開演' in l for l in s.lines()),2)
+    def test_browser_never_signs_in(s):
+        for f in('--guest','--allow-browser-signin=false','--disable-features=msImplicitSignin','--disable-sync','--disable-extensions'): s.assertIn(f,watch.FLAGS)
+    def test_browser_can_draw_again_after_gpu_reset(s): s.assertIn('--disable-domain-blocking-for-3d-apis',watch.FLAGS)
     def test_limits(s):
         for which in('伺服器','頁面'):
             s.servers.clear();s.pages.clear();s.killed.clear();s.h={'page':1};s.assertIsNone(s.start());code=None
@@ -141,6 +168,46 @@ class W(Tmp):
     def test_page_opened_by_obs(s):
         s.start(page=False);s.h={'page':300};s.assertIsNone(s.run_for(600));s.assertEqual(s.n(),(1,0));s.assertEqual(sum('頁面沒了' in l for l in s.lines()),1);s.h={'page':1};s.run_for(2);s.assertIn('頁面回來了',s.lines()[-1])
     def test_ctrl_c_closes_page(s): s.start();s.w.close(None);s.assertTrue(s.pages[0].closed)
+def browsers():
+    """這台電腦上有的 Edge 和 Chrome"""
+    return {n:p for n,f in(('Edge','Microsoft/Edge/Application/msedge.exe'),('Chrome','Google/Chrome/Application/chrome.exe')) for d in('ProgramFiles(x86)','ProgramFiles','LocalAppData') if (p:=Path(os.environ.get(d,'?'))/f).is_file()}
+def accounts(d):
+    """讀設定檔：登入了幾個帳號、同步開了沒、裝了幾個擴充功能。只數數量，不印內容。"""
+    n=sync=ext=0
+    for f in Path(d).glob('*/Preferences'):
+        j=json.loads(f.read_text(encoding='utf-8'));g=j.get('google',{}).get('services',{});y=j.get('sync',{})
+        n+=len(j.get('account_info',[]))+bool(g.get('account_id') or g.get('last_signed_in_username'))
+        sync+=bool(y.get('has_setup_completed') or y.get('requested') or y.get('feature_status_for_sync_to_signin') or y.get('keep_everything_synced'));ext+=sum(1 for _ in (f.parent/'Extensions').glob('*'))
+    for v in json.loads((Path(d)/'Local State').read_text(encoding='utf-8')).get('profile',{}).get('info_cache',{}).values(): n+=bool(v.get('gaia_id') or v.get('user_name'))
+    return {'帳號':n,'同步':sync,'擴充功能':ext}
+class P(Tmp):
+    """看守程式開的視窗和它的暫存設定檔"""
+    def setUp(s): super().setUp();p=mock.patch.object(tempfile,'tempdir',str(s.dir));p.start();s.addCleanup(p.stop)   # 只在自己的資料夾裡開和清
+    def old(s,name,*files):
+        d=s.dir/name;d.mkdir();[(d/f).write_text('{}') for f in files];os.utime(d,(time.time()-600,)*2);return d
+    def test_accounts_reader_sees_a_signed_in_profile(s):
+        d=s.old('x','Local State');(d/'Default').mkdir();w=lambda j:(d/'Default/Preferences').write_text(json.dumps(j));w({});s.assertEqual(accounts(d),{'帳號':0,'同步':0,'擴充功能':0})
+        w({'account_info':[{}],'sync':{'has_setup_completed':True}});(d/'Default/Extensions/a').mkdir(parents=True);s.assertEqual(accounts(d),{'帳號':1,'同步':1,'擴充功能':1})
+        w({});(d/'Local State').write_text(json.dumps({'profile':{'info_cache':{'Default':{'gaia_id':'1'}}}}));s.assertEqual(accounts(d)['帳號'],1)
+    def test_sweep(s):
+        a=s.old('ai-host-page-a','Local State','lockfile');b=s.old('ai-host-page-b');c=s.old('other-page-c','Local State');new=s.dir/'ai-host-page-new';new.mkdir();watch.sweep()
+        s.assertEqual([d.exists() for d in(a,b,c,new)],[False,False,True,True],'沒人用的要清，別人的和剛建好的不能動');s.assertIn('[清掉舊的暫存設定檔] 2 份',''.join(s.lines()))
+    @unittest.skipUnless(os.name=='nt' and browsers(),'要有 Windows 上的 Edge 或 Chrome')
+    def test_real_browser_has_no_account(s):
+        """真的開 45 秒再讀設定檔。Edge 曾經在 30 秒內自己登入 Windows 的帳號"""
+        h=server.Httpd(('127.0.0.1',0),server.H);threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown);pages={}
+        with mock.patch.object(watch,'FLAGS',watch.FLAGS+['--window-position=-32000,0','--mute-audio','--remote-debugging-port=0']):
+            for n,e in browsers().items(): pages[n]=watch.Page(str(e),f'http://127.0.0.1:{h.server_port}/health');s.addCleanup(pages[n].close)
+        seen={n:set() for n in pages};end=time.monotonic()+45
+        while time.monotonic()<end:
+            time.sleep(1)
+            for n,p in pages.items():
+                try: seen[n]|={t['url'] for t in json.load(urllib.request.urlopen('http://127.0.0.1:%s/json/list'%(Path(p.dir)/'DevToolsActivePort').read_text().split()[0],timeout=5)) if t['type']=='page'}
+                except (OSError,ValueError,IndexError): pass
+        s.assertTrue(all(p.poll() is None for p in pages.values()),'視窗自己關了');watch.sweep();s.assertTrue(all((Path(p.dir)/'Local State').exists() for p in pages.values()),'正在用的設定檔被清掉了')
+        for n,p in pages.items():
+            with s.subTest(n):
+                s.assertEqual(seen[n],{f'http://127.0.0.1:{h.server_port}/health'},'多跳出別的視窗');watch.kill_tree(p.p);time.sleep(1);s.assertEqual(accounts(p.dir),{'帳號':0,'同步':0,'擴充功能':0});p.close();s.assertFalse(os.path.exists(p.dir))
 class O2(unittest.TestCase):
     def test_ids_grow_across_restarts(s):
         code="import sys;sys.path.insert(0,sys.argv[1]);import server;server.chat.add('甲','嗨');print(server.chat.since(0)[0]['id'])"

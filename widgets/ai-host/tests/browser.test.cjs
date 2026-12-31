@@ -35,7 +35,7 @@ for(const [kind,name] of[['missing','檔案不存在'],['broken','檔案壞掉']
  await o.ready();const r=await o.p.evaluate(()=>window.__r);assert.strictEqual(r.hostAtGo,true);const say=await o.text('wait');assert(/代班/.test(say));assert(!/psd|HTTP|エラー|\//.test(say));await o.shot(kind+'-2-orange');
  assert(/model=host\.psd/.test(await o.p.locator('#host').getAttribute('src')));assert(/橘色短髮/.test(await o.look()));assert(o.errors.some(m=>m.includes('02/character.psd')),'主控台要有詳細原因');
  await o.p.click('#go');await lively(o);await o.shot(kind+'-3-talking');await o.close()};
-T['橘髮也壞：清楚的錯誤，不能開始，也不會自動開始']=async()=>{const o=await open('?host=02&autostart=1',{fault:p=>p.endsWith('.psd')?'missing':null});
+T['橘髮也壞：清楚的錯誤，不能開始，還沒好之前不會自動開始']=async()=>{const o=await open('?host=02&autostart=1',{fault:p=>p.endsWith('.psd')?'missing':null});
  await o.p.waitForFunction(()=>startGate.host.state==='failed',null,{timeout:60000});await o.p.waitForTimeout(2500);assert.strictEqual(await o.p.locator('#go').isDisabled(),true);assert(/不能開始/.test(await o.text('go')));
  assert(!/psd|HTTP|エラー/.test(await o.text('wait')));assert.strictEqual(await o.p.evaluate(()=>started),false);assert.strictEqual(o.s.log.says.length,0);await o.shot('failed');await o.close()};
 T['autostart=1：人物畫出來才自己開始，不接 YouTube']=async()=>{const o=await open('?obs=1&host=02&autostart=1');
@@ -52,9 +52,11 @@ T['都好了之後人物、遊戲的子頁壞掉：關上開始鈕，換人、�
 T['電腦很忙、頁面卡住 12 秒：不會誤判成清單讀不到而換人']=async()=>{const s=await serve(),p=await browser.newPage({viewport:VIEW});
  await p.addInitScript(()=>{if(top!==window)return;const f=window.fetch;window.fetch=(...a)=>{const r=f(...a);if(/list\.json/.test(a[0])){window.fetch=f;const t=performance.now();while(performance.now()-t<12000);}return r}});
  await p.goto(s.url+'live.html?host=10');await p.waitForFunction(()=>startGate.host.state!=='waiting',null,{timeout:60000});assert.strictEqual(await p.evaluate(()=>startGate.swapped()),false);await p.close();s.close()};
-T['遊戲載不到：重載一次後清楚說明，autostart 也不會開始']=async()=>{let n=0;const o=await open('?host=10&autostart=1',{fault:p=>p==='/snake.html'&&++n?'missing':null});
+T['遊戲載不到：重載一次後清楚說明，隔一下才自己再試，還沒好之前不會開始']=async()=>{let n=0;const o=await open('?host=10&autostart=1',{fault:p=>p==='/snake.html'&&++n?'missing':null});
  await o.p.waitForFunction(()=>startGate.game.state==='failed'&&startGate.host.state==='ready',null,{timeout:60000});await o.p.waitForTimeout(1000);assert.strictEqual(n,2,'遊戲只能重載一次');assert(/遊戲載入失敗，不能開始/.test(await o.text('go')));assert(/遊戲現在打不開/.test(await o.text('wait')));
  assert.strictEqual(await o.p.evaluate(()=>started),false);assert.strictEqual(o.s.log.says.length,0);await o.shot('game-missing');await o.close()};
+T['autostart 開演前失敗幾次：自己再試，好了就開演，不用重新整理']=async()=>{let n=0;const o=await open('?host=02&autostart=1',{fault:p=>/(character|host)\.psd$/.test(p)&&++n<=3?'missing':null});
+ await o.p.waitForFunction(()=>live,null,{timeout:120000});assert.strictEqual(n,4);assert.deepStrictEqual(o.s.log.events.filter(e=>e!=='up'),['swap','retry','retry','start']);assert.strictEqual(await o.p.evaluate(()=>performance.getEntriesByType('navigation')[0].type),'navigate');await o.shot('retry-ok');await o.close()};
 T['開始後人物、遊戲壞掉或停住：停說話、換橘髮、重載，好了接著演；救太多次就是安全畫面']=async()=>{const o=await open('?host=02&autostart=1'),js=f=>o.p.evaluate(f),on=()=>o.p.waitForFunction(()=>live,null,{timeout:60000}),off=n=>o.p.waitForFunction(n=>!live&&tries.host+tries.game===n,n,{timeout:60000,polling:20});await on();
  await o.p.waitForFunction(()=>cur?.src,null,{timeout:30000});await js(()=>document.getElementById('host').contentWindow.location.replace('/gone.html'));await off(1);assert.strictEqual(await js(()=>cur),null,'還在說話');assert.strictEqual(await o.p.locator('#cap').isVisible(),false);await on();
  assert.deepStrictEqual(await js(()=>[actor.model,stats.matches]),['host.psd',1]);await lively(o);

@@ -17,7 +17,7 @@ TONE={'joy':('+12%','+2Hz'),'wow':('+20%','+10Hz'),'oops':('+4%','-4Hz'),'calm':
 locks={};guard=threading.Lock();slots=threading.Semaphore(4);brain=Brain();chat=Chat(int(time.time()*1000));youtube=YouTube(chat)
 class Use:
     """上次有節目在演（show）、有直播頁開著（page）是多久以前。看守程式的 /health、別的程式送留言都不算有人用。"""
-    def __init__(self,clock=time.monotonic): self.clock=clock;self.at={}
+    def __init__(self,clock=time.monotonic): self.clock=clock;self.at={};self.start=''   # start：頁面要自動開演但還沒開始，try 還在試、stuck 試完了
     def touch(self,*kinds):
         for k in kinds: self.at[k]=self.clock()
     def ago(self,kind): return round(self.clock()-self.at[kind],1) if kind in self.at else None
@@ -61,7 +61,7 @@ def prompt(d):
         out.append('挑最好接的一則回，別念完整句留言。')
     else: out.append({'recap':'這局剛結束，用一兩句聊剛剛印象最深的事，像賽後閒聊。','chat':'現在沒大事。隨口講一句：吐槽戰況、自言自語、或閒聊都行。不要報分數流水帳。'}.get(d.get('kind'),'隨口講一句。'))
     return '\n'.join(out)
-EVENTS={'start':'節目開始','swap':'換人','reload':'重載遊戲','up':'接著演','safe':'安全畫面','lost':'斷線','back':'連線恢復'}   # 直播頁會回報的事
+EVENTS={'start':'節目開始','swap':'換人','reload':'重載遊戲','up':'接著演','safe':'安全畫面','lost':'斷線','back':'連線恢復','retry':'開演前再試','late':'晚到但能用','stuck':'一直沒開演'}   # 直播頁會回報的事
 class H(SimpleHTTPRequestHandler):
     def log_message(self,*a): pass
     def ok(self): return self.headers.get('Host','').split(':')[0] in('127.0.0.1','localhost')
@@ -73,9 +73,9 @@ class H(SimpleHTTPRequestHandler):
     def do_GET(self):
         if not self.ok(): return self.send_error(403)
         u=urllib.parse.urlparse(self.path);q={k:v[0] for k,v in urllib.parse.parse_qs(u.query).items()}
-        if u.path=='/health': return self.out({'show':use.ago('show'),'page':use.ago('page')})
-        if u.path=='/comments': use.touch('show','page')   # 開始之後才會問留言
-        if u.path=='/youtube': use.touch('page')           # 直播頁開著就會問
+        if u.path=='/health': return self.out({'show':use.ago('show'),'page':use.ago('page'),'start':use.start})
+        if u.path=='/comments': use.touch('show','page');use.start=''   # 開始之後才會問留言
+        if u.path=='/youtube': use.touch('page');use.start=q['at'] if q.get('at') in('try','stuck') else ''   # 直播頁開著就會問
         if u.path=='/comments': return self.out(chat.since(int(q['after']) if q.get('after','').isdigit() else 0))
         if u.path=='/stats': return self.out({**brain.stats,'ready':bool(brain.cur or brain.spare)})
         if u.path=='/youtube': return self.out(youtube.status())
@@ -95,6 +95,7 @@ class H(SimpleHTTPRequestHandler):
         if self.path=='/event':
             for e in (d.get('list') or [])[:50]:
                 if isinstance(e,dict) and e.get('what') in EVENTS:
+                    if e['what']=='retry': use.touch('show')   # 還在想辦法開演，不算沒人用；次數有上限
                     late=e.get('ago') if isinstance(e.get('ago'),(int,float)) else 0
                     LOG.write(EVENTS[e['what']],str(e.get('why') or '')[:120]+(f'（{late:.0f} 秒前）' if late>=5 else ''))
             return self.out({'ok':True})
