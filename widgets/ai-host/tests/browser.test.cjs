@@ -1,5 +1,5 @@
-// 用真的 Edge 開直播頁檢查：人物畫出來前不能開始、壞檔換橘髮、字幕不碰下巴、會眨眼和對嘴。語音和 AI 都是假的。
-// 用法：node browser.test.cjs [只跑哪幾項的字] 。要 playwright-core（或用 PLAYWRIGHT 指到它）和 Edge；SHOTS=資料夾 會存截圖
+// 用真的 Chrome 開直播頁檢查：人物畫出來前不能開始、壞檔換橘髮、字幕不碰下巴、會眨眼和對嘴。語音和 AI 都是假的。
+// 用法：node browser.test.cjs [只跑哪幾項的字] 。要 playwright-core（或用 PLAYWRIGHT 指到它）和 Chrome；SHOTS=資料夾 會存截圖
 const path=require('path'),assert=require('assert'),fs=require('fs'),{serve,without,WEB}=require('./page-server.cjs'),{chromium}=require(process.env.PLAYWRIGHT||'playwright-core');
 const HOSTS=require('../web/characters/list.json'),SHOTS=process.env.SHOTS,VIEW={width:1280,height:720};
 const CHIN={'01':657,'02':655,'03':665,'10':578};   // original.png（1024×1024）上量的下巴最低點
@@ -65,7 +65,7 @@ T['開始後人物、遊戲壞掉或停住：停說話、換橘髮、重載，�
  await js(()=>document.getElementById('game').contentWindow.location.replace('about:blank'));await o.p.waitForSelector('#safe',{timeout:20000});await o.shot('safe');assert.deepStrictEqual(o.s.log.events,['start','swap','up','reload','up','reload','up','reload','up','safe']);await o.close()};
 for(const id of['01','03'])T[`${id}：四行字幕不碰下巴`]=async()=>{const o=await open('?host='+id);await o.ready();await caption(o,id);await o.close()};
 // 一次開兩項，不把電腦塞滿
-(async()=>{browser=await chromium.launch({channel:'msedge',headless:true,args:['--use-angle=d3d11','--autoplay-policy=no-user-gesture-required']});let bad=0;
+(async()=>{browser=await chromium.launch({channel:'chrome',headless:true,args:['--use-angle=d3d11','--autoplay-policy=no-user-gesture-required']});let bad=0;
  const todo=Object.entries(T).filter(([n])=>{const w=process.argv.slice(2);return !w.length||w.some(w=>n.includes(w))});
  if(!todo.length){console.log('沒有符合的測試');bad=1}
  await Promise.all(Array.from({length:+process.env.JOBS||2},async()=>{while(todo.length){const[n,f]=todo.shift();try{await f();console.log('ok  ',n)}catch(e){bad++;console.log('FAIL',n,'-',e.message.split('\n').slice(0,3).join(' '))}}}));
