@@ -5,7 +5,7 @@
 ## 準備
 
 - 角色圖要是自己的，或確認可以公開使用，並記下來源。這個 repo 是公開的。
-- 在 repo 根目錄執行 `pip install -r tools/character/requirements.txt`。另外要 Node.js，檢查時還要 `playwright-core` 和 Edge。
+- 在 repo 根目錄執行 `pip install -r tools/character/requirements.txt`。另外要 Node.js，檢查時還要 `playwright-core` 和 Chrome。
 - 開一個工作資料夾（下面叫 `work/`），中間檔都放那裡，不要簽入。
 
 ## 步驟

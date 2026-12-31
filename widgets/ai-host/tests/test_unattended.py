@@ -168,9 +168,6 @@ class W(Tmp):
     def test_page_opened_by_obs(s):
         s.start(page=False);s.h={'page':300};s.assertIsNone(s.run_for(600));s.assertEqual(s.n(),(1,0));s.assertEqual(sum('頁面沒了' in l for l in s.lines()),1);s.h={'page':1};s.run_for(2);s.assertIn('頁面回來了',s.lines()[-1])
     def test_ctrl_c_closes_page(s): s.start();s.w.close(None);s.assertTrue(s.pages[0].closed)
-def browsers():
-    """這台電腦上有的 Edge 和 Chrome"""
-    return {n:p for n,f in(('Edge','Microsoft/Edge/Application/msedge.exe'),('Chrome','Google/Chrome/Application/chrome.exe')) for d in('ProgramFiles(x86)','ProgramFiles','LocalAppData') if (p:=Path(os.environ.get(d,'?'))/f).is_file()}
 def accounts(d):
     """讀設定檔：登入了幾個帳號、同步開了沒、裝了幾個擴充功能。只數數量，不印內容。"""
     n=sync=ext=0
@@ -180,6 +177,31 @@ def accounts(d):
         sync+=bool(y.get('has_setup_completed') or y.get('requested') or y.get('feature_status_for_sync_to_signin') or y.get('keep_everything_synced'));ext+=sum(1 for _ in (f.parent/'Extensions').glob('*'))
     for v in json.loads((Path(d)/'Local State').read_text(encoding='utf-8')).get('profile',{}).get('info_cache',{}).values(): n+=bool(v.get('gaia_id') or v.get('user_name'))
     return {'帳號':n,'同步':sync,'擴充功能':ext}
+class B(Tmp):
+    """選瀏覽器：全部用假的路徑，不會真的開"""
+    def setUp(s):
+        super().setUp();s.at={}
+        for n,f in(('chrome','Google/Chrome/Application/chrome.exe'),('edge','Microsoft/Edge/Application/msedge.exe')): s.at[n]=s.dir/'pf'/f
+        s.path={}   # 在 PATH 裡找得到的
+        for p in(mock.patch.object(record,'DIR',s.dir),mock.patch.dict(os.environ,{'ProgramFiles(x86)':str(s.dir/'none'),'ProgramFiles':str(s.dir/'pf'),'LocalAppData':str(s.dir/'none')}),mock.patch.object(watch.shutil,'which',lambda n:s.path.get(n))): p.start();s.addCleanup(p.stop)
+    def install(s,*names):
+        for n in names: s.at[n].parent.mkdir(parents=True);s.at[n].write_text('')
+    def run_main(s,*args):
+        """跑真的 main()，回傳（結束訊息或結束碼, 開了哪個瀏覽器）。伺服器和視窗是假的"""
+        used=[]
+        class Fake:
+            def __init__(self,server,page,limit): page and page()
+            def look(self): return 0
+            def close(self,*a): pass
+        with mock.patch.object(sys,'argv',['watch.py',*args]),mock.patch.object(watch,'Watch',Fake),mock.patch.object(watch,'Page',lambda exe,url:used.append(exe)),mock.patch.object(watch,'signal'),mock.patch.object(watch,'sweep'),mock.patch.object(watch.time,'sleep'):
+            with s.assertRaises(SystemExit) as e: watch.main()
+        return e.exception.code,used
+    def test_chrome_by_default_even_if_edge_is_there(s): s.install('chrome','edge');s.path={'msedge':'假的 Edge'};s.assertEqual(s.run_main(),(0,[str(s.at['chrome'])]))
+    def test_no_chrome_stops_and_never_opens_edge(s):
+        s.install('edge');s.path={'msedge':'假的 Edge','microsoft-edge':'假的 Edge'};why,used=s.run_main();s.assertEqual(used,[]);s.assertRegex(why,'找不到 Chrome.*安裝.*--browser edge');s.assertEqual(s.lines(),[])
+    def test_edge_only_when_asked(s): s.install('chrome','edge');s.assertEqual(s.run_main('--browser','edge'),(0,[str(s.at['edge'])]))
+    def test_asked_for_edge_but_missing(s): s.install('chrome');why,used=s.run_main('--browser','edge');s.assertEqual(used,[]);s.assertRegex(why,'找不到 Edge')
+    def test_obs_page_needs_no_browser(s): s.assertEqual(s.run_main('--no-page'),(0,[]))
 class P(Tmp):
     """看守程式開的視窗和它的暫存設定檔"""
     def setUp(s): super().setUp();p=mock.patch.object(tempfile,'tempdir',str(s.dir));p.start();s.addCleanup(p.stop)   # 只在自己的資料夾裡開和清
@@ -192,22 +214,18 @@ class P(Tmp):
     def test_sweep(s):
         a=s.old('ai-host-page-a','Local State','lockfile');b=s.old('ai-host-page-b');c=s.old('other-page-c','Local State');new=s.dir/'ai-host-page-new';new.mkdir();watch.sweep()
         s.assertEqual([d.exists() for d in(a,b,c,new)],[False,False,True,True],'沒人用的要清，別人的和剛建好的不能動');s.assertIn('[清掉舊的暫存設定檔] 2 份',''.join(s.lines()))
-    @unittest.skipUnless(os.name=='nt' and browsers(),'要有 Windows 上的 Edge 或 Chrome')
+    @unittest.skipUnless(os.name=='nt' and watch.find_browser('chrome'),'要有 Windows 上的 Chrome')
     def test_real_browser_has_no_account(s):
-        """真的開 45 秒再讀設定檔。Edge 曾經在 30 秒內自己登入 Windows 的帳號"""
-        h=server.Httpd(('127.0.0.1',0),server.H);threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown);pages={}
-        with mock.patch.object(watch,'FLAGS',watch.FLAGS+['--window-position=-32000,0','--mute-audio','--remote-debugging-port=0']):
-            for n,e in browsers().items(): pages[n]=watch.Page(str(e),f'http://127.0.0.1:{h.server_port}/health');s.addCleanup(pages[n].close)
-        seen={n:set() for n in pages};end=time.monotonic()+45
+        """用 Chrome 真的開 45 秒再讀設定檔。不開 Edge"""
+        h=server.Httpd(('127.0.0.1',0),server.H);threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown);url=f'http://127.0.0.1:{h.server_port}/health'
+        with mock.patch.object(watch,'FLAGS',watch.FLAGS+['--window-position=-32000,0','--mute-audio','--remote-debugging-port=0']): p=watch.Page(watch.find_browser('chrome'),url);s.addCleanup(p.close)
+        d=Path(p.dir);seen=set();end=time.monotonic()+45
         while time.monotonic()<end:
             time.sleep(1)
-            for n,p in pages.items():
-                try: seen[n]|={t['url'] for t in json.load(urllib.request.urlopen('http://127.0.0.1:%s/json/list'%(Path(p.dir)/'DevToolsActivePort').read_text().split()[0],timeout=5)) if t['type']=='page'}
-                except (OSError,ValueError,IndexError): pass
-        s.assertTrue(all(p.poll() is None for p in pages.values()),'視窗自己關了');watch.sweep();s.assertTrue(all((Path(p.dir)/'Local State').exists() for p in pages.values()),'正在用的設定檔被清掉了')
-        for n,p in pages.items():
-            with s.subTest(n):
-                s.assertEqual(seen[n],{f'http://127.0.0.1:{h.server_port}/health'},'多跳出別的視窗');watch.kill_tree(p.p);time.sleep(1);s.assertEqual(accounts(p.dir),{'帳號':0,'同步':0,'擴充功能':0});p.close();s.assertFalse(os.path.exists(p.dir))
+            try: seen|={t['url'] for t in json.load(urllib.request.urlopen('http://127.0.0.1:%s/json/list'%(d/'DevToolsActivePort').read_text().split()[0],timeout=5)) if t['type']=='page'}
+            except (OSError,ValueError,IndexError): pass
+        s.assertIsNone(p.poll(),'視窗自己關了');watch.sweep();s.assertTrue((d/'Local State').exists(),'正在用的設定檔被清掉了');s.assertEqual(seen,{url},'多跳出別的視窗')
+        watch.kill_tree(p.p);time.sleep(1);s.assertEqual(accounts(d),{'帳號':0,'同步':0,'擴充功能':0});p.close();s.assertFalse(d.exists())
 class O2(unittest.TestCase):
     def test_ids_grow_across_restarts(s):
         code="import sys;sys.path.insert(0,sys.argv[1]);import server;server.chat.add('甲','嗨');print(server.chat.since(0)[0]['id'])"

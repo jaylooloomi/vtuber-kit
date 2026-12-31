@@ -1,4 +1,4 @@
-"""真瀏覽器測試（約一到兩分鐘）：python tests/test_browser.py。要 Node.js、Edge，和 playwright-core 或 Python 的 playwright；缺了就略過。"""
+"""真瀏覽器測試（約一到兩分鐘）：python tests/test_browser.py。要 Node.js、Chrome，和 playwright-core 或 Python 的 playwright；缺了就略過。"""
 import importlib.util,os,shutil,subprocess,unittest
 from pathlib import Path
 def playwright():

@@ -2,7 +2,8 @@
 
 視窗用訪客模式開：不登入任何帳號、不同步、不載入擴充功能。
 
-用法：python watch.py [YouTube 直播網址] [--query "obs=1&autostart=1&host=02"] [--no-page] [--restarts 5]
+用法：python watch.py [YouTube 直播網址] [--query "obs=1&autostart=1&host=02"] [--no-page] [--restarts 5] [--browser edge]
+預設用 Chrome。找不到就停下來，不會自己改開 Edge；要用 Edge 得加 --browser edge。
 收工：在這個視窗按 Ctrl+C，頁面和伺服器會一起關。只關掉主持人頁面會被當成意外，會再打開。
 """
 import argparse,json,os,shutil,signal,subprocess,sys,tempfile,time,urllib.request
@@ -23,13 +24,14 @@ FLAGS=['--guest','--allow-browser-signin=false','--disable-features=msImplicitSi
     '--no-first-run','--no-default-browser-check','--disable-background-mode','--autoplay-policy=no-user-gesture-required','--window-size=1280,720',
     '--disable-domain-blocking-for-3d-apis',   # 顯示卡驅動重設兩次，瀏覽器就不再讓這個網站畫 3D，怎麼重載都沒用
     '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows']   # 沒人按過也能出聲；被別的視窗蓋住也照常演
-def find_browser():
-    for n in('msedge','google-chrome','chrome','chromium'):
+BROWSERS={'chrome':('Chrome',('google-chrome','chrome','chromium'),'Google/Chrome/Application/chrome.exe'),'edge':('Edge',('msedge','microsoft-edge'),'Microsoft/Edge/Application/msedge.exe')}
+def find_browser(which):
+    _,names,f=BROWSERS[which]
+    for n in names:
         if shutil.which(n): return shutil.which(n)
     for d in filter(os.environ.get,('ProgramFiles(x86)','ProgramFiles','LocalAppData')):
-        for f in('Microsoft/Edge/Application/msedge.exe','Google/Chrome/Application/chrome.exe'):
-            p=Path(os.environ[d])/f
-            if p.is_file(): return str(p)
+        p=Path(os.environ[d])/f
+        if p.is_file(): return str(p)
 class Page:
     """自己的瀏覽器視窗，每次都用新的暫存設定檔：不碰平常用的瀏覽器，當掉重開也不會跳出「還原分頁」。"""
     def __init__(self,exe,url):
@@ -132,9 +134,9 @@ class Watch:
             self.close_server(self.server)
 def main():
     a=argparse.ArgumentParser(description='開主持人並一直看著，沒了就重開');a.add_argument('url',nargs='?',help='YouTube 直播網址，可以不給')
-    a.add_argument('--query',default='obs=1&autostart=1',help='直播頁網址 ? 後面那段');a.add_argument('--no-page',action='store_true',help='頁面由 OBS 開，這裡只看著、不開也不重開');a.add_argument('--restarts',type=int,default=5,help='伺服器和頁面各自最多重開幾次')
-    a=a.parse_args();exe=None if a.no_page else find_browser()
-    if not a.no_page and not exe: sys.exit('找不到 Edge 或 Chrome。請加 --no-page，再自己打開直播頁。')
+    a.add_argument('--query',default='obs=1&autostart=1',help='直播頁網址 ? 後面那段');a.add_argument('--no-page',action='store_true',help='頁面由 OBS 開，這裡只看著、不開也不重開');a.add_argument('--restarts',type=int,default=5,help='伺服器和頁面各自最多重開幾次');a.add_argument('--browser',choices=list(BROWSERS),default='chrome',help='用哪個瀏覽器開主持人視窗，預設 chrome')
+    a=a.parse_args();exe=None if a.no_page else find_browser(a.browser)
+    if not a.no_page and not exe: sys.exit(f'找不到 {BROWSERS[a.browser][0]}，沒有開始。請先安裝再執行一次。'+('一定要用 Edge 的話，加 --browser edge。' if a.browser=='chrome' else '')+'頁面由 OBS 開的話，加 --no-page。')
     LOG.open('watch.log');LOG.write('看守開始','只看著，不開頁面' if a.no_page else '');sweep()
     def stop(*_): raise KeyboardInterrupt
     for n in('SIGTERM','SIGBREAK','SIGHUP'):

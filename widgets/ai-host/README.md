@@ -24,10 +24,11 @@ python server.py
 python watch.py                              # 自己開伺服器和主持人視窗，之後一直看著
 python watch.py <YouTube 直播網址>            # 同上，並接上留言
 python watch.py --query "obs=1&autostart=1&host=02"   # 換角色
+python watch.py --browser edge               # 改用 Edge，要自己加才會用
 python watch.py --no-page                    # 頁面由 OBS 開：只看著伺服器，頁面沒了只寫紀錄，不重開
 ```
 
-**收工要在這個視窗按 Ctrl+C**，頁面和伺服器會一起關。只關掉主持人視窗會被當成意外，會再打開。主持人視窗要有 Edge 或 Chrome；不要縮到最小，縮小時瀏覽器不會畫。
+**收工要在這個視窗按 Ctrl+C**，頁面和伺服器會一起關。只關掉主持人視窗會被當成意外，會再打開。主持人視窗用 Chrome 開，要先裝好；找不到就停下來說明，不會自己改開 Edge。視窗不要縮到最小，縮小時瀏覽器不會畫。
 
 視窗用訪客模式和暫存設定檔開：不登入帳號、不同步、不載入擴充功能，不影響平常的瀏覽器。收工、重開頁面時設定檔都會刪掉。看守程式自己被強制關掉時會留下，下次啟動會清掉沒有瀏覽器在用的。
 
@@ -134,4 +135,4 @@ python tests/test_unattended.py   # 紀錄、重開後補讀留言、自動關�
 
 有裝 Node.js 時，會一起跑留言（`live-page.test.js`）、角色切換和清單（`characters.test.js`）、等主持人就緒和開始後的看守（`host-ready.test.js`）的測試。
 
-`python tests/test_browser.py` 用真的 Edge 開直播頁檢查（約兩三分鐘，語音和 AI 都是假的，不連外面），要另外有 `playwright-core` 或 Python 的 `playwright`。
+`python tests/test_browser.py` 用真的 Chrome 開直播頁檢查（約兩三分鐘，語音和 AI 都是假的，不連外面），要另外有 `playwright-core` 或 Python 的 `playwright`。
