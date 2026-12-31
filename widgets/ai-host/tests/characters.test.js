@@ -13,8 +13,9 @@ async function open(query,answer=async()=>({ok:true,json:async()=>JSON.parse(rea
 const same=async(q,want,a)=>{const {model,fit,settings}=await open(q,a);assert.deepStrictEqual({model,fit},want,q);assert.strictEqual(settings,want===HAIR?null:STILL,q+' 的胸口設定不對')};
 const C02={model:'../characters/02/character.psd',fit:'wide'},C10={model:'../characters/10/character.psd',fit:'xwide'};
 const C01={model:'../characters/01/character.psd',fit:'xxwide'},C03={model:'../characters/03/character.psd',fit:'wide'};
+const C04={model:'../characters/04/character.psd',fit:'xxwide'},C05={model:'../characters/05/character.psd',fit:'wide'};
 const T={
- async '編號：01、02、03、10'(){await same('?host=01',C01);await same('?host=03',C03);await same('?host=02',C02);await same('?host=10',C10);await same('?obs=1&host=02',C02)},
+ async '編號：01 到 05、10'(){await same('?host=01',C01);await same('?host=03',C03);await same('?host=04',C04);await same('?host=05',C05);await same('?host=02',C02);await same('?host=10',C10);await same('?obs=1&host=02',C02)},
  async '舊名稱 pinkhood、neko 指到同一份檔案'(){await same('?host=pinkhood',C02);await same('?host=neko',C10)},
  async '沒指定就是橘髮，而且不用讀清單'(){await same('',HAIR);await same('?host=',HAIR);assert.strictEqual((await open('')).asked.length,0)},
  async '不在清單的名稱用橘髮'(){for(const h of ['99','2','nobody','PINKHOOD','../characters/02/character.psd','constructor','__proto__'])await same('?host='+encodeURIComponent(h),HAIR)},

@@ -78,6 +78,8 @@ AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留�
 | 01 | 音澪：青綠雙馬尾、貓耳耳機 | `live.html?host=01` | |
 | 02 | 緋碼：粉髮貓耳連帽 | `live.html?host=02` | `pinkhood` |
 | 03 | 琥星：金色短髮、護目鏡、耳麥 | `live.html?host=03` | |
+| 04 | 月輪：淡紫長髮、光環、機械頭飾 | `live.html?host=04` | |
+| 05 | 青檸：萊姆綠丸子頭、護目鏡、扳手 | `live.html?host=05` | |
 | 10 | 夜喵：黑髮紫光貓耳 | `live.html?host=10` | `neko` |
 
 沒列在清單裡的名稱一律用橘髮。只看角色、不開直播：`character.html?host=02`。
@@ -122,7 +124,7 @@ AI 暫時不能用時（還沒暖好、忙碌、逾時、斷線），觀眾留�
 | --- | --- | --- |
 | `web/rig/`（角色動畫程式） | [Anime2.5DRig](https://github.com/852wa/Anime2.5DRig) `d9c80ac`，未附鏡頭追蹤模型與範例角色；`lib/app.js` 改了一行，可以讀 `web/characters/` 的角色 | MIT，見 `web/rig/LICENSE` |
 | `web/rig/host.psd`、`host-original.png` | AI 生成的原創角色，以 [See-through](https://github.com/shitagaki-lab/see-through) 拆圖層後手動修整 | 本專案自有 |
-| `web/characters/`（01、02、03、10） | 立繪來自本專案 `feature/live2d-80` 分支的 `studio/art`（`1.png`、`2.png`、`3.png`、`10.png`），經 Codex 圖片生成重畫成大圖，以 See-through 拆圖層後用 `tools/character` 修整；影片由角色檔逐格擷取 | 本專案自有 |
+| `web/characters/`（01、02、03、04、05、10） | 立繪來自本專案 `feature/live2d-80` 分支的 `studio/art`（`1.png`、`2.png`、`3.png`、`4.png`、`5.png`、`10.png`），經 Codex 圖片生成重畫成大圖，以 See-through 拆圖層後用 `tools/character` 修整；影片由角色檔逐格擷取 | 本專案自有 |
 | `web/snake.html` | [vtuber-playbox](https://github.com/jaylooloomi/vtuber-playbox) 的 3D 貪食蛇，加了音量控制 | 本專案自有 |
 | 語音 | [edge-tts](https://github.com/rany2/edge-tts)，非官方的微軟語音介面 | 正式營利直播前建議換成 Azure 官方語音 |
 
