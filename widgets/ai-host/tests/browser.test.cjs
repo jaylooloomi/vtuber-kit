@@ -2,7 +2,7 @@
 // 用法：node browser.test.cjs [只跑哪幾項的字] 。要 playwright-core（或用 PLAYWRIGHT 指到它）和 Chrome；SHOTS=資料夾 會存截圖
 const path=require('path'),assert=require('assert'),fs=require('fs'),{serve,without,WEB}=require('./page-server.cjs'),{chromium}=require(process.env.PLAYWRIGHT||'playwright-core');
 const HOSTS=require('../web/characters/list.json'),SHOTS=process.env.SHOTS,VIEW={width:1280,height:720};
-const CHIN={'01':657,'02':655,'03':665,'10':578};   // original.png（1024×1024）上量的下巴最低點
+const CHIN={'01':657,'02':655,'03':665,'04':645,'05':668,'10':578};   // original.png（1024×1024）上量的下巴最低點
 const LONG='欸我跟你講，剛剛那個轉彎我真的以為小青要撞牆了，結果他居然閃過去，還順便吃到一顆，這什麼操作啦，我看不懂。';   // 53 字，1280×720 會排四行
 let browser;
 async function open(query,opt={},auto){const s=await serve(opt),c=await browser.newContext({viewport:VIEW}),p=await c.newPage(),errors=[];p.on('console',m=>m.type()==='error'&&errors.push(m.text()));
@@ -63,7 +63,7 @@ T['開始後人物、遊戲壞掉或停住：停說話、換橘髮、重載，�
  await js(()=>{document.getElementById('game').contentWindow.requestAnimationFrame=()=>0});await off(2);await on();assert.strictEqual(await js(()=>stats.matches),2);await lively(o);
  for(const n of[3,4]){await js(()=>document.getElementById('game').contentWindow.location.replace('about:blank'));await off(n);await on()}
  await js(()=>document.getElementById('game').contentWindow.location.replace('about:blank'));await o.p.waitForSelector('#safe',{timeout:20000});await o.shot('safe');assert.deepStrictEqual(o.s.log.events,['start','swap','up','reload','up','reload','up','reload','up','safe']);await o.close()};
-for(const id of['01','03'])T[`${id}：四行字幕不碰下巴`]=async()=>{const o=await open('?host='+id);await o.ready();await caption(o,id);await o.close()};
+for(const id of['01','03','04','05'])T[`${id}：四行字幕不碰下巴`]=async()=>{const o=await open('?host='+id);await o.ready();await caption(o,id);await o.close()};
 // 一次開兩項，不把電腦塞滿
 (async()=>{browser=await chromium.launch({channel:'chrome',headless:true,args:['--use-angle=d3d11','--autoplay-policy=no-user-gesture-required']});let bad=0;
  const todo=Object.entries(T).filter(([n])=>{const w=process.argv.slice(2);return !w.length||w.some(w=>n.includes(w))});

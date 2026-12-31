@@ -2,5 +2,7 @@
 {"id":"01","name":"音澪","fit":"xxwide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"青綠色雙馬尾，髮尾捲捲的；青藍色眼睛；戴黑色貓耳耳機，耳朵和耳罩發青光；瀏海別銀色叉叉髮夾，一邊臉頰有青綠色小星星；黑色外套配白色大翻領，袖子有發光圓圈；黑色頸圈掛圓環，衣服胸前有青色音量條圖案。"},
 {"id":"02","name":"緋碼","alias":["pinkhood"],"fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"粉紅色頭髮，一邊編成長辮子垂在胸前，用金色髮圈綁著；粉紅色眼睛；戴著黑色貓耳連帽，帽子有粉紅色霓虹光邊和像素圖案；頭髮兩邊夾黑色髮夾，兩邊臉頰有粉紅色像素十字；黑色拉鍊外套，掛著鍊子，胸前有粉紅色像素貓臉。"},
 {"id":"03","name":"琥星","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"金色短髮，髮尾往外翹；金黃色眼睛；頭上頂著琥珀色鏡片的護目鏡，一邊戴耳機麥克風；別著金色星星髮夾；咖啡色外套配白色毛領，肩上有金色小翅膀；裡面是黑色鑲金邊上衣，領口有琥珀色寶石。"},
+{"id":"04","name":"月輪","fit":"xxwide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"淡紫色長直髮，瀏海中間帶點粉紅；紫色眼睛；頭上飄著紫色光環；頭兩側有銀色機械頭飾，鑲紫色菱形寶石，上面各有一支紫色透明尖角；一邊別著黑色玫瑰，花心發紫光；銀白色機械風上衣，有紫色光線條和立領，領口下兩顆圓形紫色寶石；兩手有黑白條紋臂環和銀色長袖套。"},
+{"id":"05","name":"青檸","fit":"wide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"萊姆綠短髮，頭頂紮丸子頭，有幾絲翹起來；綠色眼睛；額頭上戴大片透明護目鏡；一邊夾兩支黑色髮夾，另一邊的髮夾夾著銀色扳手；脖子上掛黑綠色耳罩式耳機，戴黑色頸圈配綠色金屬扣；黑綠色工裝外套，手臂上有線路和齒輪圖案；裡面是黑色鑲綠邊上衣，胸前夾著識別證。"},
 {"id":"10","name":"夜喵","alias":["neko"],"fit":"xwide","psd":"character.psd","art":"original.png","idle":"idle.webm","talk":"talk.webm","look":"黑色長捲髮，兩邊綁粉紫色蝴蝶結；紫色眼睛；黑色貓耳，戴黑色耳機，耳罩有發紫光的貓掌；別著粉紫色貓掌髮夾；黑色項圈掛金色鈴鐺；黑色連帽外套，粉紫色抽繩，胸前有像素貓臉圖案。"}
 ]
