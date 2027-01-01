@@ -2,12 +2,14 @@
 
 視窗用訪客模式開：不登入任何帳號、不同步、不載入擴充功能。
 
-用法：python watch.py [YouTube 直播網址] [--query "obs=1&autostart=1&host=02"] [--no-page] [--restarts 5] [--browser edge]
+用法：python watch.py [YouTube 直播網址] [--query "obs=1&autostart=1&host=02"] [--no-page] [--restarts 5] [--browser edge] [--obs]
 預設用 Chrome。找不到就停下來，不會自己改開 Edge；要用 Edge 得加 --browser edge。
+--obs 會一起看 OBS 有沒有停住，只通報、不重開，見 obs_watch.py。
 收工：在這個視窗按 Ctrl+C，頁面和伺服器會一起關。只關掉主持人頁面會被當成意外，會再打開。
 """
 import argparse,json,os,shutil,signal,subprocess,sys,tempfile,time,urllib.request
 from pathlib import Path
+import obs_watch
 from brain import kill_tree
 from record import LOG
 HERE=Path(__file__).parent;PORT=int(os.environ.get('PORT','8766'));BUSY=3   # BUSY 和 server.py 的一樣
@@ -134,14 +136,14 @@ class Watch:
             self.close_server(self.server)
 def main():
     a=argparse.ArgumentParser(description='開主持人並一直看著，沒了就重開');a.add_argument('url',nargs='?',help='YouTube 直播網址，可以不給')
-    a.add_argument('--query',default='obs=1&autostart=1',help='直播頁網址 ? 後面那段');a.add_argument('--no-page',action='store_true',help='頁面由 OBS 開，這裡只看著、不開也不重開');a.add_argument('--restarts',type=int,default=5,help='伺服器和頁面各自最多重開幾次');a.add_argument('--browser',choices=list(BROWSERS),default='chrome',help='用哪個瀏覽器開主持人視窗，預設 chrome')
+    a.add_argument('--query',default='obs=1&autostart=1',help='直播頁網址 ? 後面那段');a.add_argument('--no-page',action='store_true',help='頁面由 OBS 開，這裡只看著、不開也不重開');a.add_argument('--restarts',type=int,default=5,help='伺服器和頁面各自最多重開幾次');a.add_argument('--browser',choices=list(BROWSERS),default='chrome',help='用哪個瀏覽器開主持人視窗，預設 chrome');a.add_argument('--obs',action='store_true',help='一起看 OBS 有沒有停住，只通報、不重開。OBS 裡要先裝 obs-watch.lua')
     a=a.parse_args();exe=None if a.no_page else find_browser(a.browser)
     if not a.no_page and not exe: sys.exit(f'找不到 {BROWSERS[a.browser][0]}，沒有開始。請先安裝再執行一次。'+('一定要用 Edge 的話，加 --browser edge。' if a.browser=='chrome' else '')+'頁面由 OBS 開的話，加 --no-page。')
     LOG.open('watch.log');LOG.write('看守開始','只看著，不開頁面' if a.no_page else '');sweep()
     def stop(*_): raise KeyboardInterrupt
     for n in('SIGTERM','SIGBREAK','SIGHUP'):
         if hasattr(signal,n): signal.signal(getattr(signal,n),stop)
-    w=code=None
+    w=code=None;end=obs_watch.start() if a.obs else None
     try:
         w=Watch(lambda:open_server([a.url] if a.url else []),None if a.no_page else lambda:Page(exe,f'http://127.0.0.1:{PORT}/live.html?{a.query}'),a.restarts)
         while code is None: time.sleep(STEP);code=w.look()
@@ -152,5 +154,6 @@ def main():
                 if hasattr(signal,n): signal.signal(getattr(signal,n),signal.SIG_IGN)   # 再按一次不打斷收尾
         if code is None: quiet()
         if w: w.close(code,quiet)
+        if end: end()
     sys.exit(code or 0)
 if __name__=='__main__': main()
