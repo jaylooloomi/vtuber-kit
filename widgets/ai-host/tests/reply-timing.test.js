@@ -39,6 +39,8 @@ const T={
   assert(!p.spoken.some(x=>x.text==='剩一分鐘啦'));assert.strictEqual(p.answers().length,1);assert.strictEqual(p.notes.length,0)},
  async '比賽結束後不講結束前的戰況，馬上用結果再問一次'(){for(const left of[3,7,13,16,19,24]){const p=show({left,say:d=>({say:'回答：'+d.state,mood:'joy',to:''})});await p.send('問題');await p.run(65);const a=p.answers();
   assert.strictEqual(a.length,1,`剩 ${left} 秒：講了 ${a.length} 次`);assert(a[0].status==='playing'||!/剩/.test(a[0].text),`剩 ${left} 秒送出，結束後還講「${a[0].text}」`)}},
+ async '重問時告訴 AI 上次沒講出來；它還是以為答過了而回空的，就再問，不當成不想回'(){let n=0;const p=show({left:14,say:d=>d.comments[0].again?++n<2?{say:''}:{say:'回答第二次',mood:'joy',to:''}:{say:'回答第一次',mood:'joy',to:''}});await p.send('問題');await p.run(65);
+  assert.deepStrictEqual(p.answers().map(x=>x.text),['回答第二次']);assert.strictEqual(p.notes.length,0)},
  async 'AI 決定不回：不念內容，但要讓觀眾知道有看到；紀錄寫原因'(){const p=show({left:60,say:()=>({say:'',mood:'calm',to:''})});await p.send('問題');await p.run(40);
   assert.strictEqual(p.asked,1);assert.strictEqual(p.spoken.filter(x=>/留言/.test(x.text)).length,1);assert.deepStrictEqual(p.notes.map(n=>n[0]),['skip']);assert(/^1 則：AI 看過後決定不回$/.test(p.notes[0][1]),p.notes[0][1])},
  async '台詞三次都不合格：也要有回應和原因'(){const p=show({left:80,say:()=>({rejected:true})});await p.send('問題');await p.run(50);

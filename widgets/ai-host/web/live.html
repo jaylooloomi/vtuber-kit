@@ -103,8 +103,8 @@ const FACT={bladeSlash:d=>`${nm(d.attackerId)}砍掉${nm(d.victimId)}${d.cutCoun
 async function think(kind,comments){if(AI.busy)return;AI.busy=true;AI.lastAt=now();const lead=C.leader,ends=AI.ends;
  try{const r=await post('think',{kind,comments,state:state(),recent:AI.recent,look:AI.look});
   if(comments){if(r.say){const c=comments.find(x=>x.name===r.to)||(comments.length===1?comments[0]:null),b=await clip(r.say,r.mood);AI.replies.push({kind:'reply',p:5,mood:r.mood,text:r.say,at:now(),until:ends===AI.ends?now()+20:0,ai:true,c,l:comments,sec:b?.duration||0})}
-   else if('say' in r)drop(comments,'AI 看過後決定不回')   // say 是空字串：AI 決定略過，不再問
-   else{if(r.rejected)comments.forEach(c=>{c.tries=(c.tries||0)+1});keep(comments,r.rejected?'AI 的台詞不合格':'AI 忙碌或沒有回應')}}
+   else if('say' in r&&!comments.some(c=>c.again))drop(comments,'AI 看過後決定不回')   // say 是空字串：AI 決定略過，不再問。重問的例外：它記得自己答過，會以為不用再回
+   else{if(r.rejected||'say' in r)comments.forEach(c=>{c.tries=(c.tries||0)+1});keep(comments,r.rejected||'say' in r?'AI 的台詞不合格':'AI 忙碌或沒有回應')}}
   else if(r.say){await clip(r.say,r.mood);AI.ready={kind,p:1,mood:r.mood,text:r.say,at:now(),until:now()+(kind==='recap'?8:9),ai:true,lead}}}
  catch(e){if(comments)keep(comments,'伺服器或語音連不上')}finally{AI.busy=false}}
 // 腦暫時不能用：留言放回去、隔幾秒再問，不算次數；AI 拒答三次才丟
@@ -115,7 +115,7 @@ function keep(l,why){const k=l.filter(c=>(c.tries||0)<3);l.forEach(c=>c.why=why)
 function tidy(){const old=AI.pending.filter(c=>now()-c.got>=180),l=AI.pending.filter(c=>!old.includes(c)),free=l.filter(c=>!c.paid);AI.pending=l.filter(c=>c.paid).concat(free.slice(-40));
  for(const c of old)drop([c],'超過三分鐘，'+(c.why||'還沒輪到'));if(free.length>40)miss('同時來太多，排不進去',free.length-40)}
 // 做好的回覆一直輪不到講（最後十秒不插話，前後又都有大事），或這一局已經結束：舊答案不講，用最新的戰況再問一次
-function askAgain(r,why){r.l.forEach(c=>c.why=why);AI.pending=r.l.concat(AI.pending)}
+function askAgain(r,why){r.l.forEach(c=>{c.why=why;c.again=true});AI.pending=r.l.concat(AI.pending)}
 function stale(g,t){if(quiet(g))return;const old=AI.replies.filter(r=>t>=r.until);if(!old.length)return;AI.replies=AI.replies.filter(r=>t<r.until);old.forEach(r=>r.l&&askAgain(r,'回覆做好了，但一直輪不到講'))}
 /** 最後十秒不講回覆。sec 是回覆多長：會被「最後十秒」蓋掉的也先不講 */
 const quiet=(g,sec=0)=>g.status==='playing'&&g.remaining<=11+sec;

@@ -155,6 +155,8 @@ class L(unittest.TestCase):
         t=(Path(server.__file__).parent/'persona.md').read_text(encoding='utf-8')
         s.assertIn('【你的外表】',t)
         for w in ['橘','短髮','耳機']: s.assertNotIn(w,t)
+    def test_asked_again_says_it_was_never_heard(s):
+        c={'name':'甲','text':'嗨','nth':1};s.assertNotIn('沒講出來',server.prompt({'kind':'reply','comments':[c]}));s.assertIn('沒講出來',server.prompt({'kind':'reply','comments':[{**c,'again':True}]}))
     def test_list_looks_fit_prompt(s):
         for c in json.loads((Path(server.__file__).parent/'web/characters/list.json').read_text(encoding='utf-8')): s.assertIn(c['look'],server.prompt({'kind':'chat','look':c['look']}))
 class P(unittest.TestCase):
