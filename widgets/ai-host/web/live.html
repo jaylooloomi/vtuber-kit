@@ -35,18 +35,18 @@ button[aria-pressed=true]{background:#ff7a1a;color:#2b1600;border-color:#ff7a1a}
 <div id="bar"><button data-v="xiaoyi" aria-pressed="true">曉伊</button><button data-v="xiaoxiao" aria-pressed="false">曉曉</button><button id="yt" aria-pressed="false">YouTube</button><button id="me" aria-pressed="false">我來玩</button></div></div>
 <div id="safe" role="status" hidden>主持人先休息一下，請稍候。</div>
 <button id="go" disabled>主持人載入中…</button>
-<script src="commentary.js"></script><script src="start-gate.js"></script>
+<script src="commentary.js?v=2"></script><script src="start-gate.js?v=2"></script><script src="frame-rate.js"></script>
 <script>
 const $=i=>document.getElementById(i),now=()=>performance.now()/1000,C=new Commentator(),ch=new BroadcastChannel('anime25d-camera');
 let voice='xiaoyi',human=false,G,W,ctx,an,buf,cur=null,last=0,started=false,again=0,level=0,mood='calm',moodAt=0,look=0,blink=3,blinkAt=0;
-const AI={look:'',ready:null,busy:false,lastAt:-99,replies:[],pending:[],seen:0,mids:new Set(),from:0,miss:0,recent:[],log:[],retryAt:0};let gap=3.5;
+const AI={look:'',ready:null,busy:false,lastAt:-99,replies:[],pending:[],seen:0,mids:new Set(),from:0,miss:0,recent:[],log:[],retryAt:0,ackAt:-99,ends:0};let gap=3.5;
 const limit=sec=>globalThis.AbortSignal?.timeout?.(sec*1000);   // 伺服器卡住時不要一直等
 const clips=new Map(),stats=window.stats={spoken:[],latency:[],fail:0,matches:0};
 async function clip(t,m='joy',v=voice){const k=v+m+t;if(!clips.has(k)){const p=fetch(`say?v=${v}&m=${m}&t=${encodeURIComponent(t)}`,{signal:limit(20)}).then(r=>{if(!r.ok)throw Error(r.status);return r.arrayBuffer()}).then(b=>ctx.decodeAudioData(b));p.catch(()=>clips.delete(k));clips.set(k,p);if(clips.size>700)clips.delete(clips.keys().next().value)}return clips.get(k)}
 async function speak(q){const me=cur={p:q.p,src:null,q},t0=now();try{const b=await clip(q.text,q.mood);if(cur!==me)return;if(now()-q.at>4&&q.p<9&&!q.ai){cur=null;return}
- const s=ctx.createBufferSource();s.buffer=b;s.connect(an);me.src=s;s.onended=()=>{if(cur===me){cur=null;last=now();gap=2+Math.random()*3.5;$('cap').style.visibility=$('bub').style.visibility='hidden';W.__vol(.45)}};s.start();stats.latency.push(+(now()-q.at).toFixed(2));stats.spoken.push(q.text);AI.recent.push(q.text);if(AI.recent.length>8)AI.recent.shift();if(q.ai)AI.log.push([q.kind,q.c?q.c.name+'：'+q.c.text:'',q.text]);AI.log.length>200&&AI.log.shift();bubble(q.c);if(stats.spoken.length>400){stats.spoken.shift();stats.latency.shift()}
+ const s=ctx.createBufferSource();s.buffer=b;s.connect(an);me.src=s;s.onended=()=>{if(cur===me){cur=null;last=now();gap=2+Math.random()*3.5;$('cap').style.visibility=$('bub').style.visibility='hidden';W.__vol(.45)}};s.start();if(q.kind==='heard')AI.ackAt=now();if(q.l?.length>1&&!q.told){q.told=true;miss('一次來好幾則，只挑一則回',q.l.length-1)}stats.latency.push(+(now()-q.at).toFixed(2));stats.spoken.push(q.text);AI.recent.push(q.text);if(AI.recent.length>8)AI.recent.shift();if(q.ai)AI.log.push([q.kind,q.c?q.c.name+'：'+q.c.text:'',q.text]);AI.log.length>200&&AI.log.shift();bubble(q.c);if(stats.spoken.length>400){stats.spoken.shift();stats.latency.shift()}
  mood=q.mood;moodAt=now();$('cap').textContent=q.text;$('cap').style.fontSize=q.text.length>36?'clamp(14px,1.35vw,23px)':'';$('cap').style.visibility='visible';$('warn').textContent='';W.__vol(.16)}
- catch(e){stats.fail++;if(cur===me){cur=null;last=now()}$('warn').textContent='語音暫時連不上，會自動再試';}}
+ catch(e){stats.fail++;if(cur===me){cur=null;last=now();if(q.l)askAgain(q,'回覆的語音連不上')}$('warn').textContent='語音暫時連不上，會自動再試';}}
 function bubble(c){const b=$('bub');b.replaceChildren();if(c){const n=document.createElement('b');n.textContent=c.name;b.append(n,c.text)}b.style.visibility=c?'visible':'hidden'}
 function cut(){if(cur&&cur.src){cur.src.onended=null;try{cur.src.stop()}catch{}}cur=null}
 function begin(){const u=G.ui;u.store.players='bot';u.players='bot';u.botDiff=Math.random()<.5?'medium':'hard';u.h.onStart(u.mode,'standard',true,u.botDiff);G.bot0.reset(u.botDiff);stats.matches++;again=0;rematch=false}
@@ -71,14 +71,18 @@ const gate=window.startGate=new StartGate({host,game,log:oops,run,auto,swapped:(
  audio:{running:()=>ctx?.state==='running',async resume(){ctx??=new AudioContext();await Promise.race([ctx.resume(),new Promise(r=>setTimeout(r,5000))]);return ctx.state==='running'}},
  paint(v){AI.look=actor?actor.look:'';const w=$('wait'),go=$('go'),put=(e,t)=>{if(e.textContent!==t)e.textContent=t};w.className=v.side;w.hidden=!v.say||gate.started&&v.brief&&!brief;put(w,v.say);if(go){go.disabled=!v.can;put(go,v.go)}}});
 hostPick.then(c=>{actor=c;swapped=!!c.missed;host.begin()});game.begin();
-document.addEventListener('visibilitychange',()=>seen.read());
+document.addEventListener('visibilitychange',()=>{seen.read();rate.cut()});
+// 實際每秒有幾張新畫面：start-gate.js 在數，這裡一秒讀一次。跟著問留言一起回報，伺服器寫紀錄、給看守程式看。載入中、在背景都不算
+const rate=new FrameRate(now),pageId=Math.random().toString(36).slice(2,10),seenOf=id=>{try{return $(id).contentWindow.__seen}catch{}};
+setInterval(()=>live&&document.visibilityState==='visible'?rate.read({host:seenOf('host')?.shown,game:seenOf('game')?.shown,all:seenOf('game')?.beat}):rate.cut(),1000);
+const draws=()=>'&page='+pageId+rate.report();
 // 關頁面的時候子頁會先被拆掉，那不是壞掉
 let leaving=false;addEventListener('pagehide',()=>leaving=true);addEventListener('pageshow',()=>leaving=false);
 setInterval(()=>leaving||gate.check(),100);
 function run(){an=ctx.createAnalyser();an.fftSize=1024;buf=new Float32Array(1024);an.connect(ctx.destination);begin();$('go').remove();started=live=brief=true;last=now();AI.from=Date.now()/1000;note('start',actor.model);warm();fetch('comments?after=0',{signal:limit(15)}).then(r=>r.json()).then(l=>{AI.seen=l.length?l[l.length-1].id:0}).catch(()=>{}).finally(poll);setTimeout(()=>{brief=false;$('wait').hidden=true},8000)}
 function setup(A){W=$('game').contentWindow;G=A;const g=A.game;A.bot0=new g.bot.constructor(0,'medium');const up=g.bot.update.bind(g.bot);
  g.bot.update=(x,dt)=>{up(x,dt);if(!human)A.bot0.update(x,dt)};
- const ev=g.onEvent;g.onEvent=(t,d)=>{ev(t,d);try{C.event(t,d||{},g,now());if(t==='start')AI.facts=[];if(FACT[t])(AI.facts??=[]).push(FACT[t](d));if(t==='matchEnd'){again=now()+13;AI.ready=null;setTimeout(()=>think('recap'),300)}}catch(e){console.error(e)}};
+ const ev=g.onEvent;g.onEvent=(t,d)=>{ev(t,d);try{C.event(t,d||{},g,now());if(t==='start')AI.facts=[];if(FACT[t])(AI.facts??=[]).push(FACT[t](d));if(t==='matchEnd'){again=now()+13;AI.ready=null;AI.ends++;AI.replies.forEach(r=>{if(r.l)r.until=0});setTimeout(()=>think('recap'),300)}}catch(e){console.error(e)}};
  g.pause=()=>{};
  // 掉幀時補足時間，遊戲速度維持正常
  const gu=g.update.bind(g);let gl=0;g.update=()=>{const t=now();let d=Math.min(.3,gl?t-gl:.016);gl=t;while(d>1e-4){const h=Math.min(.05,d);gu(h);d-=h}};
@@ -96,24 +100,38 @@ async function sendNotes(){if(noting||!notes.length)return;noting=true;const l=[
 function state(){const g=G.game,[a,b]=g.players;return `小青${a.score}分${a.cells.length}節，小粉${b.score}分${b.cells.length}節，`+(g.status==='playing'?`剩${Math.ceil(g.remaining)}秒`:'這局打完了')+(human?'。小青現在由真人觀眾操控':'')+'。剛發生：'+(AI.facts||[]).slice(-5).join('、')}
 const FACT={bladeSlash:d=>`${nm(d.attackerId)}砍掉${nm(d.victimId)}${d.cutCount}節`,bladeHeadCut:d=>`${nm(d.attackerId)}正面砍倒${nm(d.victimId)}`,crash:d=>nm(d.playerId)+({wall:'撞牆',self:'咬到自己',rival:'撞到對手',hazard:'撞水晶',headOn:'跟對手頭對頭撞上'}[d.cause]||'撞毀'),matchEnd:d=>d.winner==='draw'?'平手':nm(d.winner)+'贏了'},nm=i=>['小青','小粉'][i];
 // AI 在背景想，想好才放進來；想不出來就用內建台詞，節目不會停
-async function think(kind,comments){if(AI.busy)return;AI.busy=true;AI.lastAt=now();const lead=C.leader;
+async function think(kind,comments){if(AI.busy)return;AI.busy=true;AI.lastAt=now();const lead=C.leader,ends=AI.ends;
  try{const r=await post('think',{kind,comments,state:state(),recent:AI.recent,look:AI.look});
-  if(comments){if(r.say){const c=comments.find(x=>x.name===r.to)||(comments.length===1?comments[0]:null);await clip(r.say,r.mood);AI.replies.push({kind:'reply',p:5,mood:r.mood,text:r.say,at:now(),until:now()+20,ai:true,c})}
-   else if(!('say' in r)){if(r.rejected)comments.forEach(c=>{c.tries=(c.tries||0)+1});keep(comments)}}   // say 是空字串：AI 決定略過，就此結束
+  if(comments){if(r.say){const c=comments.find(x=>x.name===r.to)||(comments.length===1?comments[0]:null),b=await clip(r.say,r.mood);AI.replies.push({kind:'reply',p:5,mood:r.mood,text:r.say,at:now(),until:ends===AI.ends?now()+20:0,ai:true,c,l:comments,sec:b?.duration||0})}
+   else if('say' in r&&!comments.some(c=>c.again))drop(comments,'AI 看過後決定不回')   // say 是空字串：AI 決定略過，不再問。重問的例外：它記得自己答過，會以為不用再回
+   else{if(r.rejected||'say' in r)comments.forEach(c=>{c.tries=(c.tries||0)+1});keep(comments,r.rejected||'say' in r?'AI 的台詞不合格':'AI 忙碌或沒有回應')}}
   else if(r.say){await clip(r.say,r.mood);AI.ready={kind,p:1,mood:r.mood,text:r.say,at:now(),until:now()+(kind==='recap'?8:9),ai:true,lead}}}
- catch(e){if(comments)keep(comments)}finally{AI.busy=false}}
+ catch(e){if(comments)keep(comments,'伺服器或語音連不上')}finally{AI.busy=false}}
 // 腦暫時不能用：留言放回去、隔幾秒再問，不算次數；AI 拒答三次才丟
-function keep(l){const k=l.filter(c=>(c.tries||0)<3);AI.retryAt=now()+4;AI.pending=k.concat(AI.pending);tidy();
+function keep(l,why){const k=l.filter(c=>(c.tries||0)<3);l.forEach(c=>c.why=why);AI.retryAt=now()+4;AI.pending=k.concat(AI.pending);tidy();drop(l.filter(c=>!k.includes(c)),'AI 的台詞連續三次不合格');
  // 「有看到留言」每則最多聽一次
  if(k.some(c=>AI.pending.includes(c))&&!k.some(c=>c.heard)){C.put('heard','heard',{},now());k.forEach(c=>c.heard=true)}}
 // 贊助排前面；放超過三分鐘的不回了；一般留言最多排 40 則
-function tidy(){const l=AI.pending.filter(c=>now()-c.got<180);AI.pending=l.filter(c=>c.paid).concat(l.filter(c=>!c.paid).slice(-40))}
-async function poll(){if(gate.dead)return;try{const l=await(await fetch('comments?after='+AI.seen,{signal:limit(15)})).json();
+function tidy(){const old=AI.pending.filter(c=>now()-c.got>=180),l=AI.pending.filter(c=>!old.includes(c)),free=l.filter(c=>!c.paid);AI.pending=l.filter(c=>c.paid).concat(free.slice(-40));
+ for(const c of old)drop([c],'超過三分鐘，'+(c.why||'還沒輪到'));if(free.length>40)miss('同時來太多，排不進去',free.length-40)}
+// 做好的回覆一直輪不到講（最後十秒不插話，前後又都有大事），或這一局已經結束：舊答案不講，用最新的戰況再問一次
+function askAgain(r,why){r.l.forEach(c=>{c.why=why;c.again=true});AI.pending=r.l.concat(AI.pending)}
+function stale(g,t){if(quiet(g))return;const old=AI.replies.filter(r=>t>=r.until);if(!old.length)return;AI.replies=AI.replies.filter(r=>t<r.until);old.forEach(r=>r.l&&askAgain(r,'回覆做好了，但一直輪不到講'))}
+/** 最後十秒不講回覆。sec 是回覆多長：會被「最後十秒」蓋掉的也先不講 */
+const quiet=(g,sec=0)=>g.status==='playing'&&g.remaining<=11+sec;
+/** 這幾則不回了：寫下原因，再讓觀眾知道有看到。留言來了以後已經說過、或 25 秒內剛說過就不重複 */
+function drop(l,why){if(!l.length)return;miss(why,l.length);const t=now();
+ if(t-AI.ackAt>25&&l.some(c=>!(AI.ackAt>c.got))){AI.ackAt=t;AI.replies.push({kind:'heard',p:5,mood:'joy',text:Commentator.SEEN,at:t,until:t+60,ai:true})}}
+// 沒回的留言寫進伺服器的紀錄：只有幾則和原因，沒有內容和名字。第一次馬上寫，之後一分鐘最多一行
+const missed=new Map();let missedAt=-99;
+function miss(why,n){missed.set(why,(missed.get(why)||0)+n);tellMissed()}
+function tellMissed(){if(!missed.size||now()-missedAt<60)return;missedAt=now();note('skip',[...missed].map(([w,n])=>`${n} 則：${w}`).join('；'));missed.clear()}
+async function poll(){if(gate.dead)return;try{const l=await(await fetch('comments?after='+AI.seen+draws(),{signal:limit(15)})).json();
   // 伺服器重開後會重讀前一兩分鐘的留言：看過的（平台編號一樣）和開始之前的都不要
   for(const c of l){AI.seen=Math.max(AI.seen,c.id);if(AI.mids.has(c.mid)||c.at<AI.from)continue;if(c.mid)AI.mids.add(c.mid);if(AI.mids.size>4000)AI.mids.delete(AI.mids.values().next().value);
    c.got=now();c.paid?AI.pending.unshift(c):AI.pending.push(c)}
   if(AI.miss>2)note('back',`斷了約 ${Math.round(now()-AI.lostAt)} 秒`);AI.miss=0}
- catch(e){if(!AI.miss++)AI.lostAt=now();if(AI.miss===3)note('lost','連不上伺服器')}tidy();setTimeout(poll,700)}
+ catch(e){if(!AI.miss++)AI.lostAt=now();if(AI.miss===3)note('lost','連不上伺服器')}tidy();tellMissed();setTimeout(poll,700)}
 // 從這一頁接上的直播，伺服器重開後要幫它再接一次
 let ytUrl='';
 async function yt(d){try{let s=d?await post('youtube',d):await(await fetch('youtube'+(auto&&!gate.started?'?at='+(gate.stuck?'stuck':'try'):''),{signal:limit(15)})).json();if(d)ytUrl=s.video?d.url:'';else if(ytUrl&&!s.video)s=await post('youtube',{url:ytUrl});$('ys').textContent=s.text+(s.on?`，收到 ${s.got} 則`:'');$('yt').setAttribute('aria-pressed',s.on);}catch{}}
@@ -124,9 +142,11 @@ let warmId=0;async function warm(){const id=++warmId,v=voice,list=Commentator.wa
 document.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>{voice=b.dataset.v;document.querySelectorAll('[data-v]').forEach(x=>x.setAttribute('aria-pressed',x===b));if(started)warm()});
 $('me').onclick=()=>{human=!human;$('me').setAttribute('aria-pressed',human);if(started){cut();begin()}$('game').focus()};
 setInterval(()=>{const t=now();if(live){const g=G.game;
- let q=C.take(t,cur);if(q&&!cur&&q.p<=2&&AI.ready&&AI.ready.kind==='chat'&&t<AI.ready.until&&AI.ready.lead===C.leader){q=AI.ready;AI.ready=null}AI.replies=AI.replies.filter(r=>t<r.until);
+ // 等超過 4 秒的回覆先講：這時只有最後十秒、結束這種大事能排在前面，和插話的標準一樣
+ stale(g,t);const due=AI.replies[0],can=due&&!quiet(g,due.sec);
+ let q=C.take(t,cur||(can&&t-due.at>4?due:null));if(q&&!cur&&q.p<=2&&AI.ready&&AI.ready.kind==='chat'&&t<AI.ready.until&&AI.ready.lead===C.leader){q=AI.ready;AI.ready=null}
  if(q){cut();bubble();speak(q)}
- else if(!cur&&AI.replies.length&&!(g.status==='playing'&&g.remaining<=11)&&t-last>.35)speak(AI.replies.shift());
+ else if(!cur&&can&&t-last>.35)speak(AI.replies.shift());
  else if(!cur&&!C.q&&AI.ready&&t-last>(AI.ready.kind==='recap'?.5:gap)){const r=AI.ready;AI.ready=null;if(t<r.until&&(r.kind==='recap'?again>0:g.status==='playing'&&g.remaining>12&&r.lead===C.leader))speak(r)}
  else if(!cur&&!C.q&&g.status==='playing'&&g.remaining>12&&t-last>gap+1.5)C.idle(g,t);
  if(!AI.busy&&AI.pending.length&&AI.replies.length<2&&t>=AI.retryAt)think('reply',AI.pending.splice(0,AI.pending.length>3&&!AI.pending[0].paid?4:1));

@@ -69,15 +69,19 @@ class StartGate{
    say:h==='failed'?'主持人現在沒辦法上場'+next:h!=='ready'?(sub?'換一位主持人上場，請稍等…':'主持人準備中，請稍等…'):g==='failed'?'遊戲現在打不開'+next:this.started&&g!=='ready'?'遊戲重新載入中，請稍等…':sub?'原本的主持人暫時不能上場，先由橘髮主持人代班。':'',brief:h==='ready'&&g==='ready'}}
 }
 function open(frame){try{const w=frame.contentWindow;return !w||w.location.href==='about:blank'?{r:{gone:'變成空白頁'}}:{w,d:w.document}}catch{return {r:{error:'子頁打不開'}}}}
+/** 又畫了一格。beat 是全部；shown 是看得出來的新畫面：離上一張不到 25 毫秒的不算。
+ *  觀眾看的是每秒 30 格，顯示卡被搶走時會連畫好幾格再停 0.1 秒，只數次數會以為很順。實測 shown 和錄影裡的新畫面對得上 */
+const GAP=25;
+function beat(seen,t){seen.beat++;if(!(t-seen.last<GAP)){seen.last=t;seen.shown++}}
 /** 看主持人 iframe 載到哪、現在還有沒有畫面。順便把它降到 30 fps，把顯示卡留給遊戲。 */
 function probeRig(frame){
  const {w,d,r}=open(frame);if(r)return r;
  const note=d.getElementById('dropStatus')?.textContent||'';
  if(!w.Anime25D)return d.readyState==='complete'?{error:note||'角色程式沒有啟動'}:null;
  const time=()=>w.performance.now();
- if(!w.__seen){const seen=w.__seen={drawn:false,at:0,beat:0},raf=w.requestAnimationFrame.bind(w);
+ if(!w.__seen){const seen=w.__seen={drawn:false,at:0,beat:0,shown:0},raf=w.requestAnimationFrame.bind(w);
   // 一定要在剛畫完的那一刻看，晚一點畫布就被清掉了。畫出來以後每秒看一次
-  w.requestAnimationFrame=cb=>raf(()=>raf(t=>{cb(t);seen.beat++;const n=time();if((!seen.drawn||n-seen.at>1000)&&w.Anime25D.state().layers>0){seen.at=n;const cv=d.getElementById('cv');seen.drawn=!!cv&&drawn(cv)}}))}
+  w.requestAnimationFrame=cb=>raf(()=>raf(t=>{cb(t);const n=time();beat(seen,n);if((!seen.drawn||n-seen.at>1000)&&w.Anime25D.state().layers>0){seen.at=n;const cv=d.getElementById('cv');seen.drawn=!!cv&&drawn(cv)}}))}
  if(w.Anime25D.state().layers===0)return note.startsWith('エラー')?{error:note}:null;
  // rig 自己的檢查表：臉、眼白、瞳孔、張嘴的圖層整個不見會標成 bad
  const bad=[...d.querySelectorAll('#diagnostics .bad')].map(e=>e.textContent);if(bad.length)return {error:'缺少必要圖層：'+bad.join('、')};
@@ -89,7 +93,7 @@ function probeGame(frame){
  const {w,d,r}=open(frame);if(r)return r;const api=w.__APEX__;
  if(!api||!d.querySelector('#hud'))return d.readyState==='complete'?{error:'遊戲程式沒有啟動'}:null;
  // 數它畫了幾格；那一格中途出錯就不算，畫面其實已經停了
- if(!w.__seen&&w.requestAnimationFrame){const seen=w.__seen={beat:0},raf=w.requestAnimationFrame.bind(w);w.requestAnimationFrame=cb=>raf(t=>{cb(t);seen.beat++})}
+ if(!w.__seen&&w.requestAnimationFrame){const seen=w.__seen={beat:0,shown:0},raf=w.requestAnimationFrame.bind(w);w.requestAnimationFrame=cb=>raf(t=>{cb(t);beat(seen,w.performance.now())})}
  return api.world.renderer.getContext().isContextLost()?null:{ready:true,api,beat:w.__seen?.beat}}
 const all={LIMIT,STALL,WAITS,LAST,ForegroundClock,PaintClock,Loader,StartGate,probeRig,probeGame,drawn};
 if(typeof module==='object'&&module.exports)module.exports=all;else Object.assign(root,all);

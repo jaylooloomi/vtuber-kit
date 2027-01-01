@@ -1,5 +1,6 @@
 """無人值守：紀錄、重開後接著讀留言、沒人用就關、一個埠只能開一個、看守程式。假時鐘、假回應，不連外面：python tests/test_unattended.py"""
-import io,json,os,signal,subprocess,sys,tempfile,threading,time,unittest,urllib.request
+import io,json,os,signal,subprocess,sys,tempfile,threading,time,unittest,urllib.error,urllib.request
+from functools import partial
 from contextlib import redirect_stdout
 from datetime import datetime,timezone
 from pathlib import Path
@@ -87,13 +88,43 @@ class I(Tmp):
         use=server.Use();h=server.Httpd(('127.0.0.1',0),server.H);threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown)
         def get(p,d=None): return json.load(urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{h.server_port}{p}',d and json.dumps(d).encode(),{'X-Live':'1'}),timeout=5))
         with mock.patch.object(server,'use',use):
-            get('/health');get('/comment',{'name':'甲','text':'秘密留言'});s.assertEqual(get('/health'),{'show':None,'page':None,'start':''})
+            get('/health');get('/comment',{'name':'甲','text':'秘密留言'});s.assertEqual(get('/health'),{'show':None,'page':None,'start':'','draw':None})
             get('/youtube');s.assertIsNone(use.ago('show'));s.assertIsNotNone(use.ago('page'));s.assertEqual(use.start,'','手動模式不算在等開演')
             for at in('try','stuck'): get('/youtube?at='+at);s.assertEqual(get('/health')['start'],at);s.assertIsNone(use.ago('show'))
             get('/youtube?at=x');s.assertEqual(use.start,'');get('/youtube?at=try');get('/comments?after=0');s.assertIsNotNone(use.ago('show'));s.assertEqual(use.start,'','開演了')
             get('/event',{'list':[{'what':'swap','why':'角色檔壞了','ago':40},{'what':'亂寫的','why':'x'},'壞的']});s.assertEqual(len(s.lines()),1);s.assertRegex(s.lines()[0],r'\[換人\] 角色檔壞了（40 秒前）$')
             use.at.clear();get('/event',{'list':[{'what':'stuck','why':'x'}]});s.assertIsNone(use.ago('show'));get('/event',{'list':[{'what':'retry','why':'x'}]});s.assertIsNotNone(use.ago('show'),'還在想辦法開演，伺服器不能先關')
         s.assertNotIn('秘密留言',''.join(s.lines()))
+class D(Tmp):
+    """每秒畫幾張：伺服器只在變慢、恢復時各寫一次；/health 看得到現在的數字"""
+    def setUp(s): super().setUp();s.d=server.Draw(s.clock)
+    def say(s,sec,page='a',**q):
+        for _ in range(int(sec)): s.clock.t+=1;s.d.take({'page':page,**q})
+        return s.d.read()
+    def test_slow_then_back_is_two_lines(s):
+        s.assertIsNone(s.d.read());s.say(20,host='30',game='60');s.assertEqual(s.d.read(),{'host':30,'game':60,'slow':None,'why':''});s.say(3600,host='30',game='60',slow='none');s.assertEqual(s.lines(),[])
+        r=s.say(4*3600,host='6',game='12',slow='host game');s.assertTrue(r['slow']);s.assertEqual((r['host'],r['game']),(6,12));s.assertEqual(len(s.lines()),1);s.assertRegex(s.lines()[0],r'\[畫面變慢\] 慢的是人物、遊戲，已經持續約 30 秒。每秒新畫面：人物 6 張、遊戲 12 張（正常約 30）$')
+        s.assertFalse(s.say(600,host='30',game='60',slow='none')['slow']);s.assertEqual(len(s.lines()),2);s.assertRegex(s.lines()[1],r'\[畫面恢復\] 從通報到恢復 240 分鐘。每秒新畫面：人物 30 張、遊戲 60 張（正常約 30）$')
+    def test_says_which_one(s): s.say(1,host='20',game='40',slow='host');s.assertIn('慢的是人物，',s.lines()[0])
+    def test_page_reloaded_or_hidden_keeps_the_last_answer(s):
+        s.say(5,host='6',game='12',slow='host game');s.clock.t+=60;r=s.d.read();s.assertEqual((r['host'],r['slow']),(None,True));s.say(25,'b',host='30',game='60');s.say(5,'b',slow='none');s.assertEqual(['變慢' in l for l in s.lines()],[True,False]);s.assertIn('在背景',s.lines()[1])
+    def test_two_pages_do_not_flap(s):
+        for _ in range(300): s.say(1,'a',host='6',game='12',slow='host game');s.say(1,'b',host='30',game='60',slow='none')
+        s.assertEqual(len(s.lines()),1);s.assertEqual(s.d.read()['game'],12);s.say(30,'b',host='30',game='60',slow='none');s.assertEqual(len(s.lines()),2)
+    def test_browser_always_asks_for_the_newest_files(s):
+        """OBS 會留著網頁檔：沒有講明要重新確認，更新後就變成新的頁面配舊的程式"""
+        h=server.Httpd(('127.0.0.1',0),partial(server.H,directory=str(AI/'web')));threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown);u=f'http://127.0.0.1:{h.server_port}/start-gate.js'
+        with urllib.request.urlopen(u,timeout=5) as r: s.assertEqual(r.headers['Cache-Control'],'no-cache');at=r.headers['Last-Modified']
+        with s.assertRaises(urllib.error.HTTPError) as e: urllib.request.urlopen(urllib.request.Request(u,headers={'If-Modified-Since':at}),timeout=5)
+        s.assertEqual(e.exception.code,304,'沒改過就不用重傳')
+        t=(AI/'web/live.html').read_text(encoding='utf-8')
+        for f in('start-gate.js','commentary.js'): s.assertIn(f'src="{f}?v=',t,'以前的版本沒有講明要重新確認，換個網址才不會拿到舊的')
+    def test_bad_values(s):
+        for q in({'host':'x','game':'-1','slow':'亂寫'},{'host':'5'},{'game':'9'*50},{}): s.say(2,**q)
+        s.say(1,'c'*500,host='5',game='7');s.d.take({'host':'1','game':'1','slow':'host'});s.assertEqual(s.lines(),[]);s.assertLess(len(str(s.d.pages)),400)
+    def test_comes_in_with_the_comments_request(s):
+        h=server.Httpd(('127.0.0.1',0),server.H);threading.Thread(target=h.serve_forever,daemon=True).start();s.addCleanup(h.server_close);s.addCleanup(h.shutdown);get=lambda p:json.load(urllib.request.urlopen(f'http://127.0.0.1:{h.server_port}{p}',timeout=5))
+        with mock.patch.object(server,'draw',s.d): get('/comments?after=0&page=a&host=6&game=12&slow=host%20game');d=get('/health')['draw'];s.assertEqual((d['host'],d['game'],d['slow']),(6,12,True));s.assertEqual(len(s.lines()),1)
 class Proc:
     def __init__(s): s.code=None;s.closed=False
     def poll(s): return s.code
@@ -167,6 +198,12 @@ class W(Tmp):
     def test_port_taken(s): s.h=None;s.start();s.servers[0].code=watch.BUSY;s.assertEqual(s.run_for(60),watch.BUSY);s.assertEqual(s.n(),(1,0));s.assertEqual(watch.BUSY,server.BUSY)
     def test_page_opened_by_obs(s):
         s.start(page=False);s.h={'page':300};s.assertIsNone(s.run_for(600));s.assertEqual(s.n(),(1,0));s.assertEqual(sum('頁面沒了' in l for l in s.lines()),1);s.h={'page':1};s.run_for(2);s.assertIn('頁面回來了',s.lines()[-1])
+    def test_slow_picture_is_told_once_and_nothing_is_restarted(s):
+        for page in(True,False):
+            (s.dir/'t.log').unlink(missing_ok=True);s.servers.clear();s.pages.clear();s.h={'page':1};s.start(page=page);ok={'host':30,'game':60,'slow':False,'why':'好了'};bad={'host':6,'game':12,'slow':True,'why':'慢的是人物'}
+            for d in(None,{**ok,'slow':None},ok,ok): s.h={'page':1,'draw':d};s.assertIsNone(s.run_for(60))
+            s.assertEqual(s.lines(),[]);s.h={'page':1,'draw':bad};s.assertIsNone(s.run_for(3600));s.h={'page':1,'draw':None};s.run_for(60);s.h={'page':1,'draw':bad};s.run_for(60);s.h={'page':1,'draw':ok};s.run_for(600)   # 中間伺服器重開過
+            s.assertEqual([l[20:] for l in s.lines()],['[畫面變慢] 慢的是人物','[畫面恢復] 好了']);s.assertEqual(s.n(),(1,1 if page else 0))
     def test_ctrl_c_closes_page(s): s.start();s.w.close(None);s.assertTrue(s.pages[0].closed)
 def accounts(d):
     """讀設定檔：登入了幾個帳號、同步開了沒、裝了幾個擴充功能。只數數量，不印內容。"""
