@@ -164,6 +164,10 @@ class P(unittest.TestCase):
     def test_characters(s): s.js('characters.test.js')
     @unittest.skipUnless(shutil.which('node'),'沒有 node，略過主持人就緒測試')
     def test_ready(s): s.js('host-ready.test.js')
+    @unittest.skipUnless(shutil.which('node'),'沒有 node，略過回覆時機測試')
+    def test_reply_timing(s): s.js('reply-timing.test.js')
+    @unittest.skipUnless(shutil.which('node'),'沒有 node，略過每秒畫幾張測試')
+    def test_frame_rate(s): s.js('frame-rate.test.js')
     def js(s,name):
         r=subprocess.run([shutil.which('node'),str(Path(__file__).with_name(name))],capture_output=True,text=True,encoding='utf-8',timeout=60)
         s.assertEqual(r.returncode,0,r.stdout+r.stderr)

@@ -70,5 +70,6 @@ class Commentator{
 const big=n=>n<1000?n:(n>=10000?Math.floor(n/10000)+'萬':'')+(Math.floor(n/1000)%10?Math.floor(n/1000)%10+'千':'')+'多';
 const close=s=>Math.max(25,Math.max(...s)*.06);
 const f=(t,i,n)=>t.replace(/\{a\}/g,N[i]).replace(/\{b\}/g,N[1-i]).replace(/\{n\}/g,n);
+Commentator.SEEN=L.heard[1];   // 留言最後沒有回的時候說：三句裡只有這句沒有答應等等會回
 if(typeof module==='object'&&module.exports)module.exports=Commentator;else root.Commentator=Commentator;
 })(typeof self!=='undefined'?self:globalThis);

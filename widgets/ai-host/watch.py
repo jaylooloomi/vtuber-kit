@@ -71,7 +71,7 @@ def close_server(p):
     try: p.send_signal(getattr(signal,'CTRL_BREAK_EVENT',signal.SIGTERM));p.wait(30)   # 請它自己收尾
     except (OSError,subprocess.TimeoutExpired): kill_tree(p)
 def health():
-    """伺服器說的 {show,page}；沒有回應是 None。"""
+    """伺服器說的 {show,page,start,draw}；沒有回應是 None。"""
     try:
         with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/health',timeout=5) as f: return json.load(f)
     except (OSError,ValueError): return None
@@ -79,7 +79,7 @@ class Watch:
     """look() 看一次，回傳 None 繼續，或結束碼：0 正常收工，1 重開次數用完，BUSY 埠被佔用。open_page 是 None 代表頁面由別人開（例如 OBS），只記錄、不重開。"""
     def __init__(self,open_server,open_page,limit,health=health,close_server=close_server,clock=time.monotonic,sleep=time.sleep):
         self.open_server,self.open_page,self.limit,self.health,self.close_server,self.clock,self.sleep=open_server,open_page,limit,health,close_server,clock,sleep
-        self.count={'伺服器':0,'頁面':0};self.page=None;self.last=clock();self.run_server()
+        self.count={'伺服器':0,'頁面':0};self.page=None;self.slow=False;self.last=clock();self.run_server()
     def run_server(self): self.server=self.open_server();self.up=False;self.deaf=0;self.silent=0
     def run_page(self): self.page=self.open_page() if self.open_page else None;self.born=self.clock();self.seen=False;self.silent=self.idle=0;self.gone=self.told=False
     def look(self):
@@ -93,7 +93,8 @@ class Watch:
         if h is None:
             self.deaf+=gap;most=HUNG if self.up else START
             return self.lost('伺服器',f'{most} 秒沒有回應') if self.deaf>=most else None
-        self.deaf=0
+        self.deaf=0;d=h.get('draw') or {}
+        if d.get('slow') is not None and d['slow']!=self.slow: self.slow=d['slow'];LOG.write('畫面變慢' if self.slow else '畫面恢復',d.get('why') or '')   # 只通報，不重開
         if not self.up:
             self.up=True
             if not hasattr(self,'seen'): self.run_page()   # 頁面只在第一次跟著開；伺服器重開時頁面還在演，不動它
