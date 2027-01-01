@@ -22,21 +22,21 @@ class Obs:
     """look() 每秒看一次。狀態：沒開、準備中、正常、畫面停住、輸出停住、關掉了、讀不到數字。"""
     def __init__(self,read=read,alive=alive,clock=time.monotonic,wall=time.time):
         self.read,self.alive,self.clock,self.wall=read,alive,clock,wall
-        self.last=clock();self.old=read() or {}   # 一開始就在的檔案可能是上次留下的，有變才算數
+        self.last=clock();self.old=self.base=read() or {}   # 一開始就在的檔案可能是上次留下的，有變才算數
         self.state='';self.still=self.wait=0;self.seen=False;self.out={'錄影':0,'直播':0}
     def look(self):
         t=self.clock();gap=min(t-self.last,3);self.last=t   # 電腦睡著的時間不算
         d=self.read() or self.old;new=d!=self.old and 'n' in d;moved=new and d.get('frames')!=self.old.get('frames')
-        if new:
-            self.seen=True
-            for name,on,size in(('錄影',d.get('rec') and not d.get('paused'),'rec_bytes'),('直播',d.get('live'),'live_bytes')):
-                self.out[name]=self.out[name]+gap if on and d.get(size)==self.old.get(size) else 0
-        self.old=d;self.still=0 if moved else self.still+gap
+        self.old=d;self.still+=gap
+        if new: self.seen=True
         if d.get('closed'): self.seen=False
         if moved:
-            self.wait=0;bad=[n for n,s in self.out.items() if s>=STALL]
-            if bad: self.say('輸出停住','和'.join(bad)+'的檔案大小或送出的資料沒有再增加，畫面還在動',self.out[bad[0]])
-            elif not any(self.out.values()) or self.state!='輸出停住': self.say('正常')
+            for name,on,size in(('錄影',lambda x:x.get('rec') and not x.get('paused'),'rec_bytes'),('直播',lambda x:x.get('live'),'live_bytes')):
+                if not on(d) or not on(self.base) or d.get(size)!=self.base.get(size): self.out[name]=0   # 有前進就歸零，沒前進就一直留著，所以真的停住時不會來回跳
+                elif self.state in('正常','輸出停住'): self.out[name]+=self.still   # 和上一次畫面有動的數字比，中間的時間全部算；整個畫面停住的時間不算輸出的
+            self.base=d;self.still=self.wait=0;bad=[n for n,s in self.out.items() if s>=STALL]
+            if bad: self.say('輸出停住','和'.join(bad)+'的檔案大小或送出的資料沒有再增加，畫面還在動',max(self.out.values()))
+            else: self.say('正常')
         elif self.still<2: return self.save()
         elif not self.alive():
             self.wait=0;self.seen=False
@@ -50,7 +50,7 @@ class Obs:
             elif self.state!='讀不到數字': self.say('準備中')
         self.save()
     def say(self,state,why='',ago=0):
-        if state==self.state: return
+        if state==self.state and(state!='輸出停住' or why==self.why): return   # 停住的換成另一個輸出，要再說一次
         was,began=self.state,getattr(self,'since',0);self.state=state;self.since=self.wall()-ago;self.why=why or NOTE[state]
         if state in('畫面停住','輸出停住'): LOG.write('OBS '+state,f'從 {time.strftime("%H:%M:%S",time.localtime(self.since))} 起，{why}。已經 {ago:.0f} 秒。不會自己重開，要請人去看')
         elif state=='正常' and was in('畫面停住','輸出停住'): LOG.write('OBS 恢復',f'{was}了約 {self.since-began:.0f} 秒')

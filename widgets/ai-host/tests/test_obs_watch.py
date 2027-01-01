@@ -47,6 +47,35 @@ class T(Tmp):
     def test_output_stall(s):
         for k,name in(('rec','錄影'),('live','直播')):
             with s.subTest(k): s.f=Fake();s.make();s.up(**{k:True});s.f.stuck=True;s.assertLessEqual(s.run_for(15,'輸出停住'),12);s.assertRegex(s.lines()[-1],r'\[OBS 輸出停住\].*'+name+'.*畫面還在動');s.f.stuck=False;s.run_for(3,'正常');s.assertIn('輸出停住了約',s.lines()[-1])
+    def outputs(s,rec,live=None,every=1):
+        """同時錄影和直播的假 OBS：rec(i)、live(i) 說第 i 次更新時有沒有前進，live 不給就是沒在直播；every 秒才更新一次數字"""
+        s.f=Fake();s.make();s.f.on=True;v={'i':0,'t':0,'n':0,'rec':0,'live':0}
+        def tick():
+            v['t']+=1
+            if s.f.frozen or v['t']%every: return
+            v['i']+=1;v['n']+=1;v['rec']+=s.rec(v['i']);v['live']+=bool(s.live and s.live(v['i']));s.f.file={'n':v['n'],'frames':v['n']*30,'rec':True,'paused':False,'rec_bytes':v['rec'],'live':bool(s.live),'live_bytes':v['live']}
+        s.rec,s.live,s.f.tick=rec,live,tick;s.run_for(20);s.assertEqual(s.o.state,'正常')
+    def test_output_stall_with_slow_numbers(s):
+        """數字 2、3 秒才更新一次，中間的時間也要算；起算時間要對"""
+        for every in(2,3):
+            with s.subTest(every=every):
+                s.outputs(lambda i:True,every=every);t=s.clock.t;s.rec=lambda i:False;s.assertLessEqual(s.run_for(30,'輸出停住'),10+every+1);s.assertLessEqual(abs(s.o.since-t),every)
+    def test_output_stall_when_reads_are_missed(s):
+        s.outputs(lambda i:True);t=s.clock.t;s.rec=lambda i:False;old=s.o.read;s.o.read=lambda:old() if int(s.clock.t)%3==0 else None;s.assertLessEqual(s.run_for(30,'輸出停住'),14);s.assertLessEqual(abs(s.o.since-t),3)
+    def test_slow_numbers_and_sleep(s):
+        s.outputs(lambda i:True,every=2);n=len(s.lines())
+        for _ in range(3): s.rec=lambda i:False;s.run_for(4);s.clock.t+=8*3600;s.o.look();s.run_for(1);s.rec=lambda i:True;s.run_for(6)
+        s.assertEqual(s.o.state,'正常');s.assertEqual(len(s.lines()),n,'睡著的時間不能算')
+    def test_picture_back_before_output(s):
+        """整個停住再回來，輸出晚兩秒才跟上：說恢復就好，不要馬上又說輸出停住"""
+        s.outputs(lambda i:True);s.f.frozen=True;s.run_for(60);s.rec=lambda i:False;s.f.frozen=False;s.run_for(2);s.rec=lambda i:True;s.run_for(30);s.assertEqual(s.log_has('輸出停住'),0);s.assertEqual(s.log_has('恢復'),1)
+    def test_recording_and_live_take_turns(s):
+        """錄影停住又恢復，之後兩邊輪流前進：算恢復，而且不來回跳"""
+        s.outputs(lambda i:True,lambda i:True);s.rec=lambda i:False;s.run_for(300);s.assertEqual((s.o.state,s.log_has('輸出停住'),s.log_has('恢復')),('輸出停住',1,0),'真的停住就一直是停住')
+        s.rec,s.live=lambda i:i%2==0,lambda i:i%2==1;s.run_for(4,'正常');s.run_for(300);s.assertEqual((s.o.state,s.log_has('輸出停住 從')+s.log_has('[OBS 輸出停住]'),s.log_has('恢復')),('正常',1,1))
+    def test_one_recovers_while_the_other_is_stuck(s):
+        s.outputs(lambda i:True,lambda i:True);s.rec=lambda i:False;s.run_for(15,'輸出停住');s.assertNotIn('直播',s.o.why.split('的')[0]);s.live=lambda i:False;s.run_for(15);s.assertIn('錄影和直播',s.o.why);s.rec=lambda i:True;s.run_for(60);s.assertEqual(s.o.state,'輸出停住');s.assertTrue(s.o.why.startswith('直播'),s.o.why);s.assertEqual(s.log_has('恢復'),0)
+        s.live=lambda i:True;s.run_for(3,'正常');s.run_for(60);s.assertEqual(s.log_has('恢復'),1)
     def test_recording_never_writes_anything(s): s.up();s.f.stuck=True;s.f.rec=True;s.assertLessEqual(s.run_for(15,'輸出停住'),12)
     def test_short_hiccups_scene_change(s):
         s.up(rec=True)
