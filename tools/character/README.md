@@ -139,7 +139,7 @@ node tools/character/check.cjs 10 work
    ffmpeg -c:v libvpx-vp9 -i work/idle.webm -c:v libvpx-vp9 -pix_fmt yuva420p -b:v 0 -crf 26 -auto-alt-ref 0 -g 240 -row-mt 1 -cpu-used 2 -metadata:s:v:0 alpha_mode=1 idle.webm
    ```
 
-   02 和 10 用 `-crf 26`，和壓之前逐格比，PSNR 最低 40 dB，看不出差別。
+   02 和 10 用 `-crf 26`，和壓之前逐格比，PSNR 最低 40 dB，看不出差別。07 的髮絲多，這樣還是超過 10 MB，改用 `-crf 28 -cpu-used 1`，PSNR 最低 39.5 dB。
 
 3. 在 `widgets/ai-host/web/characters/list.json` 加一行（前一行結尾記得補逗號）：
 
@@ -149,7 +149,7 @@ node tools/character/check.cjs 10 work
 
    `look` 是給 AI 看的外表描述，20 到 200 字，**看著 `original.png` 如實寫**髮型、眼睛、頭飾、衣服；觀眾問外表時 AI 照這個講。沒寫會測試失敗。
 
-   `fit` 是在直播頁側欄的大小，一定要寫。新角色先用 `wide`；頭髮、耳機或翅膀在兩側被切掉，就改用再小一點的 `xwide`（10 夜喵用這個）；雙馬尾往兩側張開、`xwide` 還是會切到，再改用 `xxwide`（01 音澪、04 月輪用這個）。`alias` 是舊名稱，新角色不用寫。胸口擺動不用設定，清單裡的角色一律關掉；錄影片時也要關（`bust` 設 0），兩邊才一致。
+   `fit` 是在直播頁側欄的大小，一定要寫。新角色先用 `wide`；頭髮、耳機或翅膀在兩側被切掉，就改用再小一點的 `xwide`（10 夜喵用這個）；雙馬尾往兩側張開、`xwide` 還是會切到，再改用 `xxwide`（01 音澪、04 月輪、06 橘速、07 雪析用這個）。`alias` 是舊名稱，新角色不用寫。胸口擺動不用設定，清單裡的角色一律關掉；錄影片時也要關（`bust` 設 0），兩邊才一致。
 
 4. 跑 `python widgets/ai-host/tests/test_host.py`。編號寫錯、檔案漏放或多放都會失敗。
 5. **放進專案前一定要看構圖**。打開 `live.html?host=07`，一般和 `obs=1`、1280×720 和 1920×1080 都看：
